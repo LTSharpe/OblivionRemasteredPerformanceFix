@@ -936,8 +936,164 @@ inline void CreateAheadSelfTest(const opf::GameModule& game)
         frames(120, 18.0);
         c = CreateAheadTestRead();
         Check(c.dueHeld == 8 && c.dueBuilt == 18 && c.dueSkipRoom > 0, "createahead due: at most 8 due-built actors held at once");
+        // (r) CreateAheadMenuKeep's bound (review dlgclose2 finding 4): with CreateAheadDueMs=0, actors kept through a menu stay while
+        // no frame has slack for 20 s after the close; after that they go under the due guards with a 25 ms target, one per gap
+        SetCreateAheadDue(0);
+        SetCreateAheadMenuKeep(1);
+        const int hr0 = CreateAheadTestRead().held;
+        freeze = 2;
+        frame(18.0, 0);
+        freeze = 0;
+        const int dr0 = destroys;
+        frames(1000, 18.0);  // 18 s without slack
+        const int dr1 = destroys;
+        frames(400, 18.0);   // past 20 s: one per 10 frames / 0.25 s
+        c = CreateAheadTestRead();
+        Check(hr0 > 0 && dr1 == dr0 && destroys == dr0 + hr0 && c.held == 0,
+              "createahead menukeep: kept actors stay 20 s after the close without slack (CreateAheadDueMs=0), then go under the due "
+              "guards with a 25 ms target");
+        SetCreateAheadMenuKeep(0);
         gcBitsV = uncappedV = 0;
         player[0] = 1000.0, player[1] = 2000.0, player[2] = 300.0;
+    }
+    // CreateAheadMenuKeep (dlgclose2, S-050): an in-game menu / conversation keeps the held actors (no destroy in it); after
+    // the close they are never taken by a create and are destroyed one per slack frame, not in the first 8 frames; a loading
+    // screen still destroys everything at once; 0 = as before
+    {
+        CreateAheadTestSetup(&fakes);
+        SetCreateAheadPool(0);
+        SetCreateAheadMenuKeep(1);
+        clockS = 9000.0;
+        gcClass = purgeFlag = 0;
+        freeze = 0;
+        for (uint32_t b = 0xC0; b < 0xC2; ++b) Stock(world, 0xFF000300 + b, b, &clsC, 1.0, tmpl, &got, &took);  // 2 forms: 6 spares
+        for (int i = 0; i < 10; ++i) CreateAheadFrame(8000, false, false);
+        auto k = CreateAheadTestRead();
+        const int kd0 = destroys, kh0 = k.held;
+        freeze = 2;  // a conversation
+        for (int i = 0; i < 5; ++i) CreateAheadFrame(8000, false, false);
+        k = CreateAheadTestRead();
+        Check(kh0 == 6 && k.held == 6 && destroys == kd0, "createahead menukeep: a menu or conversation destroys nothing (6 held kept)");
+        freeze = 0;
+        for (int i = 0; i < 8; ++i) CreateAheadFrame(8000, false, false);
+        const bool kWaited = destroys == kd0;
+        const int ksa0 = CreateAheadTestRead().spareAdopted;
+        Stock(world, 0xFF000400, 0xC0, &clsC, 1.0, tmpl, &got, &took);  // a create of a kept actor's form right after the close
+        const bool kNotTaken = !took && destroys == kd0 && CreateAheadTestRead().spareAdopted == ksa0;
+        CreateAheadFrame(1000, false, false);  // no slack: nothing
+        const bool kNoSlack = destroys == kd0;
+        CreateAheadFrame(8000, false, false);
+        const bool kOne = destroys == kd0 + 1;
+        for (int i = 0; i < 5; ++i) CreateAheadFrame(8000, false, false);
+        k = CreateAheadTestRead();
+        Check(kWaited && kNotTaken && kNoSlack && kOne && destroys == kd0 + 6,
+              "createahead menukeep: after the close nothing for 8 frames, a kept actor is never taken by a create, then one destroy "
+              "per slack frame");
+        for (int i = 0; i < 10; ++i) CreateAheadFrame(8000, false, false);  // spares again for the form the create used
+        k = CreateAheadTestRead();
+        const int kd1 = destroys, kh1 = k.held;
+        freeze = 1;  // a loading screen: all at once, as before
+        CreateAheadFrame(8000, false, false);
+        k = CreateAheadTestRead();
+        Check(kh1 > 0 && k.held == 0 && destroys == kd1 + kh1, "createahead menukeep: a loading screen still destroys every held actor at once");
+        freeze = 0;
+        SetCreateAheadMenuKeep(0);
+    }
+    // CreateAheadMenuKeep (review dlgclose2 findings 3 and 7): nothing is destroyed to make room right after a close; a second
+    // menu starts the wait again; a slot a kept actor had is not kept when reused; a placed reference built before a menu is not
+    // taken by its create after it; a fast travel pending in a menu, a save and the key off during a keep destroy everything
+    {
+        CreateAheadTestSetup(&fakes);
+        SetCreateAheadPool(24);
+        SetCreateAheadMenuKeep(1);
+        clockS = 9500.0;
+        gcClass = purgeFlag = 0;
+        freeze = 0;
+        const auto run = [&](int n) {
+            for (int i = 0; i < n; ++i) CreateAheadFrame(8000, false, false);
+        };
+        const auto menu = [&](bool travel) {
+            freeze = 2;
+            CreateAheadFrame(8000, false, travel);
+            freeze = 0;
+        };
+        for (uint32_t b = 0xC0; b < 0xC5; ++b) Stock(world, 0xFF000500 + b, b, &clsC, 1.0, tmpl, &got, &took);  // 5 forms: 15 spares
+        run(20);
+        const int mk_e0 = CreateAheadTestRead().held;
+        // (a) the pool lowered right after a close: nothing destroyed in the first 8 frames; then one per slack frame
+        menu(false);
+        int mk_d0 = destroys;
+        SetCreateAheadPool(12);
+        run(8);
+        const bool waitPool = destroys == mk_d0;
+        run(1);
+        Check(mk_e0 == 15 && waitPool && destroys == mk_d0 + 1,
+              "createahead menukeep: nothing is destroyed to make room in the first 8 frames after a close; then one per slack frame");
+        // (b) a second menu while the kept actors drain: the 8-frame wait starts again
+        menu(false);
+        mk_d0 = destroys;
+        run(8);
+        const bool wait2 = destroys == mk_d0;
+        run(1);
+        Check(wait2 && destroys == mk_d0 + 1, "createahead menukeep: a second menu while kept actors drain starts the 8-frame wait again");
+        // (c) drained, spares built again in the freed slots: a create takes one (a reused slot is not kept)
+        run(20);
+        Stock(world, 0xFF0005FF, 0xC4, &clsC, 1.0, tmpl, &got, &took);  // after a menu: the world and the parameters again
+        run(40);
+        const int mk_sa0 = CreateAheadTestRead().spareAdopted;
+        Stock(world, 0xFF000600, 0xC0, &clsC, 1.0, tmpl, &got, &took);
+        Check(took && CreateAheadTestRead().spareAdopted == mk_sa0 + 1,
+              "createahead menukeep: after the drain a spare built in a slot a kept actor had is taken by a create");
+        // (d) a placed reference built before a menu: its create after the menu does not take it (Find passes kept entries over)
+        static FakeRef rk{};
+        rk = {};
+        rk.vt = refVtable;
+        rk.type = 0x32;
+        rk.id = 0x100D;
+        rk.base = &formB1;
+        rk.scale = 1.0f;
+        FakeNode hk{&rk, nullptr};
+        memcpy(cell + 0xB8, &hk, sizeof hk);
+        run(10);
+        const int hk0 = CreateAheadTestRead().held;
+        CreateAheadCell(cell);
+        run(3);
+        const int hk1 = CreateAheadTestRead().held;
+        menu(false);
+        const int ad0 = CreateAheadTestRead().adopted;
+        Stock(world, 0x100D, 0xB1, &clsA, 1.0, tmpl, &got, &took);
+        Check(hk1 == hk0 + 1 && !took && CreateAheadTestRead().adopted == ad0,
+              "createahead menukeep: a placed reference built before a menu is not taken by its create after it");
+        // (e) a fast travel pending in a menu, (f) a save during a keep, (g) the key off during a keep: everything at once
+        run(40);
+        int hh = CreateAheadTestRead().held;
+        mk_d0 = destroys;
+        freeze = 2;
+        CreateAheadFrame(8000, false, true);
+        freeze = 0;
+        const bool mkTravelOk = hh > 0 && CreateAheadTestRead().held == 0 && destroys == mk_d0 + hh;
+        Stock(world, 0xFF000601, 0xC0, &clsC, 1.0, tmpl, &got, &took);  // the world and the parameters again
+        run(40);
+        menu(false);
+        run(2);
+        hh = CreateAheadTestRead().held;
+        mk_d0 = destroys;
+        CreateAheadDropAll(0);
+        const bool mkSaveOk = hh > 0 && CreateAheadTestRead().held == 0 && destroys == mk_d0 + hh;
+        Stock(world, 0xFF000602, 0xC0, &clsC, 1.0, tmpl, &got, &took);
+        run(40);
+        menu(false);
+        hh = CreateAheadTestRead().held;
+        mk_d0 = destroys;
+        SetCreateAhead(0, 4);
+        CreateAheadFrame(8000, false, false);
+        const bool mkOffOk = hh > 0 && CreateAheadTestRead().held == 0 && destroys == mk_d0 + hh;
+        SetCreateAhead(1, 4);
+        Check(mkTravelOk && mkSaveOk && mkOffOk,
+              "createahead menukeep: a fast travel pending in a menu, a save and the key off during a keep each destroy every held actor at once");
+        freeze = 0;
+        SetCreateAheadMenuKeep(0);
+        SetCreateAheadPool(0);
     }
     gcClass = purgeFlag = 0;
     CreateAheadTestSetup(nullptr);

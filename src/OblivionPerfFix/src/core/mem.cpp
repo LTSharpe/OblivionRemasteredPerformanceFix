@@ -1120,4 +1120,69 @@ ThreadCensus TakeThreadCensus(const uint8_t* exeBase, size_t exeSize, const uint
     return c;
 }
 
+// ---- safe reads and the FName pool scan (S-103, 2026-12-01) ----
+bool ReadableRange(const void* p, size_t n)
+{
+    const uint8_t* a = static_cast<const uint8_t*>(p);
+    const uint8_t* const e = a + n;
+    if (!a || e < a) return false;
+    while (a < e) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery(a, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+            return false;
+        const DWORD prot = mbi.Protect & 0xFF;
+        if (prot != PAGE_READONLY && prot != PAGE_READWRITE && prot != PAGE_WRITECOPY && prot != PAGE_EXECUTE_READ &&
+            prot != PAGE_EXECUTE_READWRITE && prot != PAGE_EXECUTE_WRITECOPY && prot != PAGE_EXECUTE)
+            return false;  // PAGE_EXECUTE too: x64 pages that can run can be read, so the old plain read succeeded there
+        a = static_cast<const uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
+    }
+    return true;
+}
+
+// FNamePool: FNameEntryAllocator {FRWLock (8), uint32 CurrentBlock, uint32 CurrentByteCursor, uint8* Blocks[8192]};
+// block 0 starts with the entry "None" (header: bit 0 wide, bits 6.. length). p = the qword {CurrentBlock, CurrentByteCursor}
+// inside a readable region that ends at regionEnd. The tests are the ones the six earlier copies made, in the same order;
+// what used to fault (a false candidate whose first block pointer is unmapped: 8 per launch, or a Blocks[] span past the
+// region) is now checked first and answered false, the same answer the caught fault gave. The __try stays for a page
+// that goes away between the check and the read.
+bool FNamePoolAt(const uint8_t* p, const uint8_t* regionEnd)
+{
+    __try {
+        const uint64_t q = *reinterpret_cast<const uint64_t*>(p);
+        const uint32_t lo = static_cast<uint32_t>(q), hi = static_cast<uint32_t>(q >> 32);
+        if (lo < 1 || lo >= 8192 || hi == 0 || hi >= (1u << 18) || (hi & 1)) return false;
+        const uint64_t* const blocks = reinterpret_cast<const uint64_t*>(p + 8);
+        const size_t span = 8 * (static_cast<size_t>(lo) + 2);  // Blocks[0 .. lo + 1]
+        if (p + 8 + span > regionEnd && !ReadableRange(p + 8, span)) return false;
+        if (blocks[lo + 1] != 0) return false;
+        for (uint32_t i = 0; i <= lo; ++i)
+            if (blocks[i] <= 0x10000) return false;
+        const uint8_t* const b0 = reinterpret_cast<const uint8_t*>(blocks[0]);
+        if (!ReadableRange(b0, 6)) return false;
+        return (*reinterpret_cast<const uint16_t*>(b0) >> 6) == 4 && memcmp(b0 + 2, "None", 4) == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+const uint8_t* FindFNamePool(const GameModule& game)
+{
+    for (const uint8_t* r = game.data.begin; r < game.data.end;) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(r, &mbi, sizeof mbi)) break;
+        const uint8_t* const end = static_cast<const uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
+        const DWORD prot = mbi.Protect & 0xFF;
+        const bool readable = mbi.State == MEM_COMMIT && !(mbi.Protect & PAGE_GUARD) &&
+                              (prot == PAGE_READWRITE || prot == PAGE_READONLY || prot == PAGE_WRITECOPY);
+        if (readable)
+            for (const uint8_t* p = r < game.data.begin + 8 ? game.data.begin + 8 : r; p + 16 <= end && p + 16 <= game.data.end; p += 8) {
+                const uint64_t q = *reinterpret_cast<const uint64_t*>(p);
+                const uint32_t lo = static_cast<uint32_t>(q);
+                if (lo >= 1 && lo < 8192 && (q >> 32) && FNamePoolAt(p, end)) return p - 8;
+            }
+        r = end;
+    }
+    return nullptr;
+}
+
 }  // namespace opf

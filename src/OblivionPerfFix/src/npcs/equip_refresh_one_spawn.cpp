@@ -13,7 +13,7 @@
 // component's, no template argument, the component's template null or of that class, a live child actor (not garbage /
 // pending kill, the refresh's own flag test) of exactly that class. The refresh's own CreateChildActor() then destroys the
 // old actor and builds the new one as in stock, from the same class with the instance data of the actor before it, and the
-// rest of the refresh (visibility (DirtyOnly), the child's flag, the three Blueprint events) runs on it unchanged. The clothing actor is
+// rest of the refresh (visibility (DirtyOnly), SetCastShadow(false) on the piece's mesh, the three Blueprint events) runs on it unchanged. The clothing actor is
 // built once instead of twice; the final actor is still freshly built (its cloth starts from the reference pose as in
 // stock). Anything else (another class, a template, no or a dying child): the game's call. Measured (bench, robe +
 // gauntlets, third person, n = 8 ABBA): a view switch 13.6-16.0 ms -> 8.4-10.7 ms on the game thread; lab verify 73 slots
@@ -35,7 +35,7 @@
 // skip, same thread and component): the clothing actor that is already there stays (no EndPlay / BeginPlay, no
 // construction script, no spawn cloth build). The rest of the refresh runs on it as in stock: SetVisibility(view, DirtyOnly:
 // r8b = 1 is EVisibilityPropagation::DirtyOnly, only the component's own flag changes),
-// the child's flag 0x3043CA0, the three Blueprint events (leader pose for the view, OnAttachedToPhenotype, the third; a
+// SetCastShadow(false) on the piece's mesh (exe+0x3043CA0), the three Blueprint events (leader pose for the view, OnAttachedToPhenotype, the third; a
 // robe's OnAttachedToPhenotype rebuilds its cloth proxy itself, so such a piece's cloth still starts again).
 // UE 5.3 SetChildActorClass / CreateChildActor for a same class without a template only destroy the actor and spawn one of
 // the same class at the component, attached SnapToTargetNotIncludingScale, with the old actor's component instance data
@@ -44,6 +44,14 @@
 // refresh), so not calling it leaves nothing to destroy. Outside SwitchPOV (equip, scene set-up, NPCs) nothing changes.
 // Keys ([Fixes], optional tweaks): EquipRefreshKeepActor 0 = the game's way (not installed), 1 = on; read at start-up,
 // then live. Works with or without EquipRefreshOneSpawn (it uses the same call-site hook).
+// Mesh guard (worker fix102, 2026-12-01; S-102; evidence: findings tags crash1201 and fix102): our bug in 1.7.0-beta. The
+// refresh ends, for a body part (VModularBodyPartBase), with SetCastShadow(false) on the piece's "Root Skeletal Mesh" (+0x330
+// on build 19115871, read here from that instruction). A piece built by this refresh always has it (its constructor makes it),
+// so stock never meets a null there; but when a ring is equipped the game itself removes it from the ring pieces that exist
+// then (live read, stock: 32 of 33 ring models, no amulet; pieces the refresh rebuilds later keep it), and keeping such a
+// piece made the refresh call SetCastShadow on null (crash at the next real view switch).
+// A same-class piece is now kept only while that mesh is there and not dying; otherwise the refresh runs as without the key
+// (the piece is rebuilt; counted in the stats line). The offset not found = EquipRefreshKeepActor not installed, with a log line.
 #include "common.h"
 
 #include <atomic>
@@ -70,6 +78,15 @@ constexpr size_t kTailTpl1 = 3, kTailTpl2 = 15, kTailVcall = 37, kTailTpl3 = 44;
 constexpr char kStoreClass[] = "48 89 91 ?? ?? 00 00";           // SetChildActorClass's first store: ChildActorClass
 constexpr char kLoadChild[] = "48 8B BF ?? ?? 00 00 48 85 FF";  // refresh: mov rdi,[rdi+ChildActor]; test rdi,rdi
 constexpr char kDeadTest[] = "8B 47 08 A9 00 00 00 60 75";      // refresh: mov eax,[rdi+8]; test eax,60000000h; jne
+// EquipRefreshKeepActor's mesh guard (fix102, S-102): the refresh's body-part tail after the dead test: jne <end>;
+// mov rcx,[rdi+mesh]; xor edx,edx; call SetCastShadow (the piece's "Root Skeletal Mesh", +0x330 on build 19115871); then its
+// three event calls on the piece (OnAttachToLeaderComponent, OnAttachedToPhenotype, OnAttachedInFirstPerson; field
+// displacements left open). Review fix102rev: the jne must skip exactly this tail, so a changed tail turns the key off.
+constexpr char kMeshUse[] =
+    "8B 47 08 A9 00 00 00 60 75 ?? 48 8B 8F ?? ?? 00 00 33 D2 E8 ?? ?? ?? ?? "
+    "48 8B 93 ?? ?? 00 00 48 8B CF E8 ?? ?? ?? ?? 44 0F B6 8B ?? ?? 00 00 48 8B CF 4C 8B 83 ?? ?? 00 00 "
+    "48 8B 93 ?? ?? 00 00 E8 ?? ?? ?? ?? 48 8B CF E8";
+constexpr size_t kMeshDisp = 13, kMeshJne = 8;
 constexpr uint32_t kDeadFlags = 0x60000000u;
 // EquipRefreshKeepActor: SwitchPOV exe+0x4899380 from +0x0A (its first 10 bytes, two stores, are relocated into the trampoline)
 constexpr char kSwitchBody[] =
@@ -93,6 +110,7 @@ SwitchFn g_switchOrig = nullptr;      // trampoline: SwitchPOV's relocated first
 uint8_t* g_switch = nullptr;          // SwitchPOV (patched)
 uint8_t* g_vcallSite = nullptr;       // the refresh's CreateChildActor call (patched)
 uint32_t g_vslot = 0;
+uint32_t g_meshOff = 0;               // the body part's mesh the refresh hands to SetCastShadow (from its code)
 std::atomic<bool> g_keepOn{false};
 std::atomic<bool> g_povLab{false};    // lab: PovSwitchLab wraps the game's SwitchPOV
 // game thread only (SwitchPOV and the refresh run there; any other thread is left to the game)
@@ -103,7 +121,7 @@ bool g_lastScope = false;             // the last SwitchPOV entry on the game th
 void* g_lastCaller = nullptr;         // the game's caller of that SwitchPOV call (lab probe line)
 DWORD g_skipThread = 0;
 const uint8_t* g_skipCac = nullptr;   // the component whose next CreateChildActor() call from the refresh is skipped
-std::atomic<uint64_t> s_kept{0}, s_keepNot{0};
+std::atomic<uint64_t> s_kept{0}, s_keepNot{0}, s_keepNoMesh{0}, s_keepNoMeshTotal{0};
 // EquipRefreshKeepCloth (dlgedge): the clothing actors kept inside the current outermost SwitchPOV call (game thread only)
 constexpr int kMaxKept = 16;
 const uint8_t* g_keptActors[kMaxKept];
@@ -182,17 +200,38 @@ const uint8_t* Within(const uint8_t* from, size_t len, const Pattern& p, int* co
     return first;
 }
 
+// EquipRefreshKeepActor's mesh guard (fix102, S-102): the child actor still has the mesh the refresh's SetCastShadow uses. A
+// fresh actor always has it (the body part's constructor makes it); a kept one can have lost it (the game removes it from a
+// ring's pieces when the ring is equipped), and the refresh would then call SetCastShadow on null.
+bool KeepMeshOk(const uint8_t* cac)
+{
+    if (!g_meshOff || !g_childOff) return false;
+    const uint8_t* const child = ReadAt<const uint8_t*>(cac, g_childOff);
+    if (!child) return false;
+    const uint8_t* const mesh = ReadAt<const uint8_t*>(child, g_meshOff);
+    if (!mesh) return false;
+    return (ReadAt<uint32_t>(mesh, 8) & kDeadFlags) == 0;
+}
+
 void Hook(uint8_t* cac, void* cls, void* tmpl)
 {
     const bool redundant = EquipRefreshOneSpawnRedundant(cac, cls, tmpl);
     const bool keepOn = g_vcallSite && g_keepOn.load(std::memory_order_relaxed) && InViewSwitch();
-    if (redundant && keepOn) {
+    bool noMesh = false;
+    if (redundant && keepOn && !KeepMeshOk(cac)) {
+        noMesh = true;  // the piece has lost its mesh: not kept, rebuilt below as without the key (S-102)
+        s_keepNoMesh.fetch_add(1, std::memory_order_relaxed);
+        if (s_keepNoMeshTotal.fetch_add(1, std::memory_order_relaxed) == 0)
+            Log("[onespawn] EquipRefreshKeepActor: a clothing piece without its mesh is rebuilt instead of kept (first case; counted "
+                "in the stats line)");
+    }
+    if (redundant && keepOn && !noMesh) {
         ArmSkip(cac);  // and the refresh's CreateChildActor() right after: the actor already there stays
         s_kept.fetch_add(1, std::memory_order_relaxed);
         if (g_numKept < kMaxKept) g_keptActors[g_numKept++] = ReadAt<const uint8_t*>(cac, g_childOff);  // EquipRefreshKeepCloth
         return;
     }
-    if (keepOn) s_keepNot.fetch_add(1, std::memory_order_relaxed);
+    if (keepOn && !noMesh) s_keepNot.fetch_add(1, std::memory_order_relaxed);
     if (g_on.load(std::memory_order_relaxed) && redundant) {
         s_once.fetch_add(1, std::memory_order_relaxed);
         return;  // the refresh's own CreateChildActor() right after builds the actor (once)
@@ -255,6 +294,13 @@ bool EquipRefreshOneSpawnLocate(const GameModule& game, EquipOneSpawnSites* out,
     const uint8_t* const lc = Within(call, 0x90, ParsePattern(kLoadChild));
     if (!lc || !Within(lc, 0x40, ParsePattern(kDeadTest))) { *why = "the refresh's child actor test not found"; return false; }
     memcpy(&child, lc + 3, 4);
+    int meshUses = 0;  // EquipRefreshKeepActor only (checked at its install): the body part's mesh the refresh's SetCastShadow uses
+    const Pattern meshPat = ParsePattern(kMeshUse);
+    const uint8_t* const mu = Within(lc, 0xA0, meshPat, &meshUses);
+    out->meshOff = 0;
+    // the dead test's jne lands right after the tail's last call (rel32 after the pattern): nothing else in between
+    if (mu && meshUses == 1 && mu + kMeshJne + 2 + static_cast<int8_t>(mu[kMeshJne + 1]) == mu + meshPat.size() + 4)
+        memcpy(&out->meshOff, mu + kMeshDisp, 4);
     if (tpl[0] != tpl[1] || tpl[0] != tpl[2] || child != cls + 8 || tpl[0] != cls + 0x10 || cls > 0x1000) {
         *why = "odd component offsets";
         return false;
@@ -279,13 +325,18 @@ bool EquipRefreshOneSpawnLocate(const GameModule& game, EquipOneSpawnSites* out,
 
 namespace {
 // EquipRefreshKeepActor: SwitchPOV's entry (scope) and the refresh's CreateChildActor call; false (keep off) with a log line
+const char* g_keepWhy = "";  // the last reason InstallKeep refused (self-test)
+
 bool InstallKeep(const EquipOneSpawnSites& s, bool lab)
 {
     const GameModule& game = Game();
     auto off = [](const char* why) {
+        g_keepWhy = why;
         Log("[onespawn] %s: EquipRefreshKeepActor off", why);
         return false;
     };
+    if (s.meshOff < 0x100 || s.meshOff > 0x2000 || (s.meshOff & 7))
+        return off("the refresh's body-part mesh read (before SetCastShadow) not found");
     if (!s.switchPov) return off("SwitchPOV not found once");
     if (memcmp(s.switchPov, kSwitchPrologue, sizeof kSwitchPrologue) != 0) return off("SwitchPOV's first bytes changed");
     if (!s.switchCur || !s.switchSkip || s.switchCur > 0x2000 || s.switchSkip > 0x2000) return off("SwitchPOV's view fields odd");
@@ -315,6 +366,7 @@ bool InstallKeep(const EquipOneSpawnSites& s, bool lab)
     const int64_t relSw = swStub - (s.switchPov + 5), relVc = vcStub - (s.vcall + 5);
     if (relSw != static_cast<int32_t>(relSw) || relVc != static_cast<int32_t>(relVc)) return off("stub out of reach");
     g_vslot = s.vslot;
+    g_meshOff = s.meshOff;
     g_curOff = s.switchCur;
     g_skipOff = s.switchSkip;
     g_switchOrig = reinterpret_cast<SwitchFn>(region);
@@ -332,9 +384,9 @@ bool InstallKeep(const EquipOneSpawnSites& s, bool lab)
     }
     g_switch = s.switchPov;
     Log("[onespawn] keep installed: SwitchPOV exe+0x%X (entry; real view changes only: view +0x%X, skip flag +0x%X), the refresh's "
-        "CreateChildActor call exe+0x%X (slot +0x%X)%s",
+        "CreateChildActor call exe+0x%X (slot +0x%X), body-part mesh +0x%X (a piece without it is rebuilt, not kept)%s",
         static_cast<unsigned>(s.switchPov - game.base), s.switchCur, s.switchSkip, static_cast<unsigned>(s.vcall - game.base), s.vslot,
-        lab ? " (lab: verify / probe only)" : "");
+        s.meshOff, lab ? " (lab: verify / probe only)" : "");
     return true;
 }
 }  // namespace
@@ -401,6 +453,17 @@ uint32_t EquipRefreshKeepSwitchSerial() { return g_switchSerial; }
 bool EquipRefreshKeepLastScope() { return g_lastScope; }
 void* EquipRefreshPovCaller() { return g_lastCaller; }
 bool EquipRefreshKeepIsOn() { return g_switch && g_keepOn.load(std::memory_order_relaxed); }
+bool EquipRefreshKeepMeshOk(const uint8_t* cac) { return KeepMeshOk(cac); }
+uint64_t EquipRefreshKeepTestNoMesh() { return s_keepNoMeshTotal.load(); }
+uint32_t EquipRefreshKeepTestMeshOff() { return g_meshOff; }
+// self-test (review fix102rev): InstallKeep with these sites; returns its result, *why = the refusal reason
+bool EquipRefreshKeepTestInstall(const EquipOneSpawnSites& s, const char** why)
+{
+    g_keepWhy = "";
+    const bool ok = InstallKeep(s, false);
+    *why = g_keepWhy;
+    return ok;
+}
 bool EquipRefreshKeepInViewSwitch() { return g_switch && InViewSwitch(); }
 void EquipRefreshKeepArmSkip(const uint8_t* cac) { if (g_vcallSite) ArmSkip(cac); }
 bool EquipRefreshPovHooked() { return g_switch != nullptr; }
@@ -425,11 +488,11 @@ void EquipRefreshOneSpawnGameCall(uint8_t* cac, void* cls, void* tmpl) { g_setCl
 
 void LogEquipRefreshOneSpawnStats()
 {
-    const uint64_t kept = s_kept.exchange(0), keepNot = s_keepNot.exchange(0);
-    if (kept || keepNot)
+    const uint64_t kept = s_kept.exchange(0), keepNot = s_keepNot.exchange(0), noMesh = s_keepNoMesh.exchange(0);
+    if (kept || keepNot || noMesh)
         Log("[onespawn] %llu same-class refreshes in a view switch kept their clothing actor (EquipRefreshKeepActor), %llu others in a "
-            "view switch left to the game",
-            static_cast<unsigned long long>(kept), static_cast<unsigned long long>(keepNot));
+            "view switch left to the game, %llu not kept because the piece had lost its mesh (rebuilt as in the game)",
+            static_cast<unsigned long long>(kept), static_cast<unsigned long long>(keepNot), static_cast<unsigned long long>(noMesh));
     const uint64_t once = s_once.exchange(0), game = s_game.exchange(0);
     if (!once && !game) return;
     Log("[onespawn] %llu same-class equipment refreshes built their clothing once (the game builds it twice), %llu the game's way",

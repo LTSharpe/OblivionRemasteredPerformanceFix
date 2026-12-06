@@ -442,7 +442,10 @@ foreach ($id in $(if ('PmReport' -as [type]) { $moving } else { @() })) {
             $csv = if ($sc._dir) { Join-Path $sc._dir 'perf-frames.csv' } else { $null }
             if (-not $csv -or -not (Test-Path -LiteralPath $csv) -or $null -eq $sc.t0Ms -or $null -eq $sc.t1Ms) { continue }
             $grace = if ($sc.type -eq 'walk') { 5.0 } else { 3.0 }
-            $o = [PmReport]::Read($csv, [double]$sc.t0Ms, [double]$sc.t1Ms, [bool]$sc.frameGen, $grace)
+            # a flight's fades are not counted (user, 2026-12-05): end at its fade-out (m1Ms), the grace at least its fade-in
+            if ($null -ne $sc.fadeInSec) { $grace = [math]::Max($grace, [double]$sc.fadeInSec) }
+            $tEnd = if ($null -ne $sc.m1Ms) { [double]$sc.m1Ms } else { [double]$sc.t1Ms }
+            $o = [PmReport]::Read($csv, [double]$sc.t0Ms, $tEnd, [bool]$sc.frameGen, $grace)
             if ($o -and $o.Frames -gt 0) { [void]$res.Add($o) }
         }
         $side[$pair[0]] = $res

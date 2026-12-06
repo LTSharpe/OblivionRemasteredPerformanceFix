@@ -489,6 +489,18 @@ These three are new in 1.2.3. They came from one spot: the horse corral at Brind
 
 **Measured.** See `PhysAnimNoEmptyLock` above (both together). On their own in a small-window test at the corral: the main thread's pre-physics work -0.5 ms per frame, the main thread's waits for the physics lock 0.6-0.9 -> about 0.1 ms per frame.
 
+<a id="waterlinegate"></a>
+
+### Looking for water only where there is water (`WaterLineGate`)
+
+**The problem.** Every frame, every character, creature and horse that ticks (walking or standing) asks the physics world whether there is water just below its feet: a line test straight down, then a look through what the line touched for a water volume. Almost everywhere the answer is "no water", and in a crowd those tests add up on the game's main thread (a few microseconds each, 20 to 40 of them a frame).
+
+*Analogy:* checking for puddles before every step while walking down a dry street.
+
+**What we did.** Before the test, a look at the world's own list of water volumes: for each one, the box that surely contains it is compared with the short line under the character's feet. If none of the boxes touches the line, the answer is already known: "no water", which is exactly what the test would have said, so it is given without the test. Near water, while a new area is still being added to the world, or whenever anything is uncertain, the game's own test runs as before.
+
+**Why the game can't change.** A line test can only report something the line actually crosses, and a water volume's shape lies inside its box, so a line that misses every box cannot find water. The list is the engine's own: a volume joins it when it starts and leaves it when it ends; the only moment a new volume's shape is in the world before it is on the list (while a new area is being added) is covered by running the game's test then. Every 64th skipped test is still run and compared, and a difference would switch the gate off for the session. `WaterLineGate=2` runs every test and compares it with the gate's answer (results in the log). Needs `NpcCreationPacing`. Off by default, because it saves little: about 0.07-0.08 ms of the main thread's frame at a crowd and 0.01-0.05 ms in Cheydinhal (`WaterLineGate=1` switches it on; live).
+
 <a id="chaosmaxpayloadsize"></a>
 
 ### Collision checks no longer walk a list of the whole map first (`ChaosMaxPayloadSize`)
@@ -692,6 +704,14 @@ time slow frames cost. `InstanceBufferFloor=0` turns it off (at start-up).
 **What we did.** Behind every loading screen, once the load has stopped making pages for 100 ms, the engine's own page clean-up runs several times a frame (within about 24 ms of extra graphics-thread time a frame) instead of once, with its own rules (only pages unused for 10 frames, never below the pages kept).
 
 **Why the image can't change.** Only pages the graphics card has finished with go back, chosen by the engine's own rules; they go a few frames earlier, behind the screen. 0 = as before.
+
+### The load's upload copies in system memory (`LoadStagingRam`, on)
+
+**The problem.** At the end of a loading screen video memory peaks well above where it settles a few seconds later. The game has already freed the old place by then; most of the extra is the engine's upload pages: the new place's textures and buffers are first written to 4 MB upload pages and copied to the graphics card from there, and a page can only be reused once the frame it was used in is finished, so a long loading frame takes a new page per 4 MB (0.6-0.9 GB at the peak in our measurements). On AMD cards with Smart Access Memory these pages are video memory.
+
+**What we did.** While a loading screen is up, a page the engine makes is made in system memory (CPU-cached, read by the graphics card over PCIe) instead. After the screen those pages are kept out of the engine's page choice while a video-memory page is free and the list is above its usual size, and given back first; the pages play needs are made in video memory ahead of time on our background thread (`UploadPagePreGrow`, when video memory is not tight). Where upload memory already is system memory (no Smart Access Memory / Resizable BAR) nothing changes.
+
+**Why the image can't change.** The bytes written to a page and copied out of it are the same; only where the page lives differs. 0 = as before.
 
 ### The ray-traced scene's list grows behind the loading screen (`RtSceneBufferGrowToPeak`, on)
 
@@ -1012,6 +1032,20 @@ you change graphics settings).
 **What it changes.** The same pages are uploaded, sooner; once everything has arrived the picture is the same. What
 you see during the first seconds after a door is sharper sooner, so this is not "same image" frame for frame. The cost
 is more upload work in the frames that stream (see the measurements).
+
+---
+
+### Coarser foliage detail in dense places (`FoliageDetailTrim`, trade-off, off)
+
+**A trade-off**: off by default (`FoliageDetailTrim=0`), switched on only by choice. It changes the picture slightly, on purpose.
+
+**The problem.** In foliage-heavy places such as Aleswell the graphics card, not the main thread, sets the frame time. Trees, grass and rocks are drawn as Nanite geometry (Unreal's detailed meshes), which the engine simplifies as they get farther or smaller: a piece is drawn with fewer triangles once the error that simplification would add stays under a limit measured in screen pixels. At FSR Performance that limit was about 1.35 pixels of the upscaled picture, a lot of triangles for a forest of leaves.
+
+*Analogy:* a map drawn with a finer pen than your eye can follow at that distance.
+
+**What we did.** With `FoliageDetailTrim=1` the DLL sets the engine's own variable `r.Nanite.ViewMeshLODBias.Min` to 0.5, so the main view simplifies about 2.1 times more coarsely at FSR Performance, Balanced and Quality (the simplification error may reach about 2.8 pixels; 1.4 times at Native AA; no effect without FSR or DLSS upscaling). The shadows' own limit is not touched. A setting of 2 or higher acts as 1: a level 2 of our test builds also set `r.Nanite.MinPixelsPerEdgeHW` to 128, which left black holes on some large wall triangles (our bug, found before this key was first released), so it was dropped and the log says when it sees such a value. The variable is set at its own priority, so a line in your Engine.ini for it is overridden while this is on (a console command still wins); if the game's graphics settings put its value back, it is set again at the next area-streaming step. 0 puts the game's value back (a restart switches it on, then live).
+
+**What it changes.** Distant and fine geometry (leaves, branches, rock edges) is slightly simpler. In our test settled stills stayed within the difference between two identical frames and no popping was seen in motion, but this is a look decision, which is why it is optional. Measured at 4K, FSR Performance, hardware ray tracing mode 3 on an RX 9070 XT: about 1.4 to 1.7 ms less graphics-card time per frame in dense foliage (preliminary: two measurements in one session; a smaller saving is expected elsewhere, not measured).
 
 ---
 
@@ -1663,6 +1697,8 @@ rides the set-ups took 13 to 33 % less time; we measured no change in frame rate
 
 **Why it is optional.** The kept piece is the same piece with the same settings, attached the same way, but it is not reset: a piece whose cloth the game does not set up again may keep swinging from where it was instead of starting again from a still pose (a robe's own set-up starts its cloth again either way), and anything the piece shows that the game set while you wore it stays as it was instead of being set up again. That can look slightly different for a moment after the switch, so it is off by default.
 
+**A piece that has lost part of itself is not kept.** The game's re-dressing step ends by setting the shadow on the piece's main mesh. A piece the game has just made always has that mesh, but when you put on a ring the game itself removes it from the ring's pieces (32 of the 33 ring models we tried; no amulet), and keeping such a ring made the step use a missing mesh and the game closed (our bug in 1.7.0-beta, only with this switch on). A piece is now kept only while that mesh is there; otherwise it is made anew as without this switch.
+
 ### A kept robe's cloth set up faster (`EquipRefreshKeepCloth`, off; 2 is an optional tweak)
 
 **The problem.** With `EquipRefreshKeepActor` the robe you wear is kept at a view switch, but the robe's own set-up still builds its cloth again, three times in a row in our test, in full each time: 3.6 to 5 ms at each conversation start and end, which ate most of what keeping the piece saved.
@@ -1676,6 +1712,16 @@ rides the set-ups took 13 to 33 % less time; we measured no change in frame rate
 **The problem.** When a conversation ends, a menu closes or a loading screen goes away, the game un-pauses the world, and then goes through every object of every loaded place (buildings, rocks, plants, characters and what they wear) to find the pieces whose older kind of cloth must be set up again now that physics runs again, and sets it up on each one. Almost everything it goes through has no such cloth (in our test 2 pieces among 4,300 objects in Cheydinhal's street, 13 among 9,500 at the canal), but going through everything took most of the 3 to 7 ms the pass cost in that frame.
 
 **What we did.** The game sets up that kind of cloth for a piece whenever the piece appears or changes; we note each piece it does it for. After an un-pause we check that every noted piece is still there, belongs to its character and that this character is in one of the loaded places, and set up just those pieces, with the game's own function, instead of going through everything. Each piece's cloth is its own, so doing them in another order (and a piece on a worn item once instead of twice) gives the same result. If anything about a noted piece is unusual (it is marked for removal but not yet removed, its character is not in a loaded place, the list is full), the game's own pass runs that time. In the maintainers' test the pass took 1.3-2.5 instead of 3.4-5.5 ms in Cheydinhal's street and 4.8-5.4 instead of 6.3-8.3 ms at its canal; a check that runs the game's pass beside ours found no piece the game set up that ours would have missed, and none extra.
+
+### Cloth carries on through a conversation or menu (`UnfreezeClothCarry`, on)
+
+**The problem.** After every conversation and in-game menu the game sets up again the older kind of cloth on every piece that has it: in Cheydinhal these are the guild and town banners (the clothes people wear use a newer kind of cloth and are not part of this). At Cheydinhal's canal 13 banners took 3.4 to 4.1 ms in the frame the conversation or menu closed. `UnfreezeClothSkip` already stopped the game from going through everything else; these set-ups are what is left.
+
+**Why the game does it.** That kind of cloth can only be made while the world's physics runs, and a conversation or menu pauses it. A piece that appeared or changed during the pause (a character made, a robe put on) has no cloth yet, and the set-up after the pause gives it its cloth. Pieces that already had their cloth before the pause lose nothing during it, but the game sets them up again anyway, which only makes their cloth start again from a still pose.
+
+**What we did.** With 1, whenever the game sets up a piece's cloth we note whether the cloth was really made then (physics running), with which mesh and simulation, and where the piece stood and how it was turned. After a conversation or menu (not after a loading screen), a piece whose cloth was made that way and has not changed, moved or turned since is left as it is; every other piece is set up as in the game. The cloth of a piece left as it is carries on from where it was, as if there had been no pause. A piece that moved or turned is set up again as in the game: the cloth's own teleport rule only resets it after a move of more than 3 m and ignores turns, so carrying it on would let it take the whole move as one frame's swing. In practice the pieces that carry on are the placed banners and flags, which never move; anything that walks is set up as in the game. In the maintainers' test at Cheydinhal's canal (six closes each way) the set-up at the close took 0.6 ms instead of 4.0-5.2 ms.
+
+**What can look different.** The cloth continues instead of starting again from a still pose, which can look slightly different for a moment after the close. On by default (`UnfreezeClothCarry=0` switches it off). It can be switched on while the game runs if `UnfreezeClothSkip` (on by default) or this key was on when the game started; otherwise it takes a restart.
 
 ### The first conversation and persuasion find their screens ready (`MenuLoadPreload`, on)
 
@@ -2080,7 +2126,7 @@ already slow, and the frame took 25-36 ms: a sudden drop on the frame-rate count
 flight in our tests, 4K with frame generation, 60 fps cap). **What we did.** Each waiting step is decided on its own. A
 step of a character that is at least `PacingGateNearM` (100 m) away and either out of sight or still at the faint first
 stage of its fade-in (the game holds far characters there) runs only after the frame's world update (all characters
-and objects ticked), where the frame's time so far is known, and only if the frame then stays within a target, 25 ms:
+and objects ticked), where the frame's time so far is known, and only if the frame then stays within a target (28 ms by default; the measurements below used 25 ms):
 time so far + what the rest of the frame took in the last frames + the step's size (a high estimate from the last eight
 steps of its kind) must fit; or on a calm frame (one whose own time stays below `PacingGateCalmMs`, 17 ms), one a frame,
 whatever its size, so such a frame can go over the target. At most one large step runs a frame this way, the oldest
@@ -2096,7 +2142,7 @@ On the Imperial City flight in our tests (4K, frame generation, 60 fps cap, thre
 the Waterfront's frames of 28 ms or more went from 19 to 10 per flight on average (10-24 without the gate, 7-14 with it);
 its short drops remain: part of them is the frames' own work, part are waiting steps released when their character's
 fade-in goes on (10-15 per flight). Timing only (our own steps, in each character's order). `PacingBaseGate=0` is the old behaviour; a number
-from 18 to 50 sets another target in ms (live).
+from 18 to 50 sets the target in ms (28 by default, 1 = 25; live).
 
 ### A held far character stays faded out until it is built (`PacingGateShownHoldMs`, part of `NpcCreationPacing`)
 
@@ -2126,6 +2172,26 @@ On the Imperial City flight fewer steps were forced into slow frames (3-5 per fl
 generation, 60 fps cap; measured on the build before this release's review fixes, which changed the rule that picks when
 each step runs); the frames of 28 ms or more did not differ clearly in our few flights.
 On by default (`PacingGateShownHoldMs=1000`; a restart to change it from 0, then live, 0 = the game's fade).
+
+### A held far character's steps wait their turn in slow frames (`PacingGateDueHold`, part of `NpcCreationPacing`; our bug since 1.5.0)
+
+**The problem.** With `PacingGateShownHoldMs` the steps of far characters that are held faded out get deadlines before
+their fade-ins end, and the gate works out how many of them must run each frame to meet them all: one a frame, more
+only when one a frame can no longer make it. When frames got slower (a cell crossing's busy second) or several
+characters arrived with deadlines close together, more steps became due than the frame's turn allowed, and the ones
+without a turn were treated as no longer held: they ran at once, by the ordinary budget or to help another character's
+fade-in, often several in one frame. That is a slow frame made by our own pacing (an earlier version of this mod, not
+the game). On a road crossing near Battlehorn Castle on our 4K flights (frame generation, 60 fps cap), 18-23 steps a
+ride ran this way. **What we did.** Such a step now keeps waiting, exactly as a held step does, as long as the gate's
+own test would still hold it (its character found, far, out of sight or still fully faded out, and at least
+`PacingGateNearM` away) and it is not queued before a step whose character is unknown. It still runs in a later frame's
+turn, in a frame with room, by `PacingGateBoundFrames`, or at the latest when the game's fade-in reaches the point set by
+`PacingGateShownHoldEnd`, so it runs before the character shows and before its AI starts, as before. A character's steps
+keep their order: if any of them is free to run, none of them waits. Timing only, the same steps in the game's order;
+such a far character can start to show a little later in its fade-in, within the same bounds. In our first flights
+(two per setting, preliminary) the frames of 28 ms or more around that crossing went from 8.5 to 5.0 a ride; the gaps
+between shown frames that you can see with frame generation on were 0-1 a ride either way.
+`PacingGateDueHold=0` is the old behaviour (live; on by default).
 
 ### Far characters arriving out of sight do not animate for their first second (`FadeInUnseen`, part of `NpcCreationPacing`; engine behaviour, idea from Epic's Unreal Engine 5.5)
 
@@ -2463,6 +2529,21 @@ before the crossing, the builds are thrown away like CreateAhead's other unused 
 spare under the same rules, so a long ride does not fill the waiting room. The key needs a frame-rate cap; without one
 it does nothing. 0 = only frames with time to spare, as before. Live.
 
+`CreateAheadMenuKeep` is about the moment a conversation or an in-game menu closes. The characters CreateAhead has
+built and is holding for the game were thrown away the moment a conversation or a menu opened, 10 to 24 of them in our
+play logs. Throwing one away also removes its physics bodies, but while a menu is open the world's physics does not run,
+so those removals wait and are all done in the first physics step after the close: with 15 held characters that step
+spent about 4 ms on them, on the frame that is already the busiest of the close. With 1 the characters are kept through
+the conversation or menu instead and thrown away after it, one per frame and only in frames that have room for it, not in
+the first frames after the close. They are never handed to the game after a menu (the game makes those characters
+itself, as without the key), so what the game gets is the same; only when the unused ones are thrown away changes. In
+the first frames after the close nothing of them is thrown away at all, and when room is needed later the kept ones go
+first. With a frame-rate cap, if no frame has room for 20 seconds after the close, they may also go in frames that keep
+within 25 ms (the 20 seconds start again at every menu); without a cap, or otherwise, they stay until the next loading
+screen, fast travel or save. Nothing is built ahead in those first frames either. The cloth pass after the close leaves the kept characters'
+pieces out, so they add nothing there. A loading screen, a fast travel or a save still throws them away at once, as
+before. 0 = thrown away when a menu opens. Live.
+
 ## Doors, loading screens and start-up
 
 <a id="preparecollisionbehindloadingscreen"></a>
@@ -2778,6 +2859,65 @@ In our 4K start-ups the sort went from about 0.4 s to 1-2 ms and the stop before
 0.9 s (with `StartupBarFinish=1`; two start-ups each). When you learn a topic the game sorts only your own short list of
 known topics, which was already quick, and ours is no slower. `TopicSort=0` is the game's sort. The hook is written when the game
 starts, so switching the key on needs a restart.
+
+<a id="formcastcache"></a>
+
+### The start-up fills each form's component table from a per-class copy (`FormCastCache`, game behaviour)
+
+**The problem.** While the game's old engine loads its plugins on the black screen before the first logo, it fills a
+small table for each form it reads (tens of thousands of forms; also without OblivionPerfFix): the form itself and 25
+C++ type casts of it (`dynamic_cast`) to the component types a form may have (AI data, model, name, script and so on).
+Each such cast searches the form's class description by type name, so the 25 casts cost microseconds per form, while
+the rest of the game waits for the old engine.
+
+**What we did.** The table function now jumps to ours. The first form of each class (recognised by its vtable, the
+pointer every C++ object of that class starts with) still runs the game's own function, and we keep its 26 results as
+distances from the form (or "none"). Every later form of that class gets the same 26 entries written from those
+distances, without any casts.
+
+**Why the game can't change.** A cast's result depends on the object only through its class, unless the class uses
+virtual inheritance: Microsoft's cast function finds the whole object at a fixed distance written in the class
+description, picks the target part from the class's list of base classes (read-only data in the exe) and adds that
+part's fixed distance; only with virtual inheritance does it read a table out of the object itself. We keep a class
+only when its description says there is no virtual inheritance and no such table (all others, and a form that is not
+there, still run the game's casts), so the kept distances are exactly what the casts would give for every form of the
+class. The fix checks the whole function when it installs (the table size, all 26 cases, one source type and the one
+cast function), so its meaning is checked, not assumed. Our self-test runs the game's own function from the game's exe
+and ours for every form class in the exe, at two object addresses, and compares every entry; in our lab build a compare
+mode ran both on every form of a real start-up (123,320 tables of 52 form classes: no difference). Measured with
+`FormCastCache` alone (two 4K start-ups each way), the saving shows in the last stop before the logos, the one that holds
+the old engine's data load: its part that is not the topic walk of `OwnerScanHint` below went from about 0.37 s to
+0.2 s (the stop itself from about 0.75 s to 0.56-0.67 s; the two earlier stops did not get shorter). With both keys
+that stop went from about 0.75 s to 0.3 s. `FormCastCache=0` is the game's casts. The hook is written when the game
+starts, so switching the key on needs a restart.
+
+<a id="ownerscanhint"></a>
+
+### The start-up finds a dialogue line's topic by checking the previous one first (`OwnerScanHint`, game behaviour)
+
+**The problem.** The game's plugins repeat most of the old game's dialogue lines (topic infos): each line a later
+plugin repeats is first taken out of the topic that holds it and then read again. To find that topic the old engine
+walks its whole list of dialogue topics and every line in each, from the start, until it reaches the line (also without
+OblivionPerfFix). With about 20,000 repeated lines and 4,000 topics that is hundreds of millions of steps, about 0.4 s
+of the black screen before the first logo in our start-ups.
+
+**What we did.** The lines of one topic come one after another in a plugin. For these calls (and only these: the call
+in the line's reset is recognised by where it comes from) we first test the topic of the previous answer, with the
+game's own test for one topic (its line lists in the same order; the first entry with the line's form id must be the
+line itself). If that topic holds the line it is the answer; if not, the game's full walk runs and its answer becomes
+the next first guess. This works only during the start-up load: after the first pause of more than 2 s between two
+such calls (or once the key is changed while the game runs), every call runs the game's walk again.
+
+**Why the game can't change.** The game's walk returns the first topic in its list that holds the line, so a first
+guess gives the same answer whenever no earlier topic also holds it. The game keeps each line in one topic: a line is
+taken out of its topic (found by this same walk) before it is added again, and it stores just one position in one
+list. So the topic that holds the line is the only one that can pass the test, and our answer is the game's. Our
+self-test runs the game's own walk from the game's exe and ours on hundreds of random topic lists and compares every
+answer; in our lab build a compare mode ran the game's walk on every call of a real start-up and compared the guess with
+it (20,252 calls: the first guess passed 17,009 times and always matched the walk). The walks' time at start-up went
+from about 0.37 s to 0.11 s (the rest is the first line of each topic, where the guess fails and the full walk runs).
+`OwnerScanHint=0` is the game's walk. The hook is written when the game starts, so switching the key on needs a
+restart.
 
 <a id="pluginprefetch"></a>
 
@@ -3551,7 +3691,7 @@ another queue of the graphics card. Without frame generation nothing changes.
 
 [Evidence](research.md#framegenpacingtuning).
 
-**The problem.** This acts with AMD's FSR 3.1.4 DLL (see [Optional: AMD ML frame generation](../README.md#optional-amd-ml-frame-generation-radeon-rx-9000)); with the game's own FSR 3.1.0 DLL it does nothing.
+**The problem.** This acts with AMD's FSR 3.1.4 DLL (see [Optional: AMD ML frame generation](guide.md#optional-amd-ml-frame-generation-radeon-rx-9000)); with the game's own FSR 3.1.0 DLL it does nothing.
 With frame generation
 on, AMD's swap chain holds each rendered frame back a little so that real and generated frames go out evenly. How long
 it waits is worked out from the last frames: about half their average time, minus their variance times a "variance
@@ -3598,7 +3738,7 @@ spread over a few frames, about five more gaps over 25 ms in a two-minute flight
 
 [Evidence](research.md#framegencamerainfo).
 
-**The problem.** This acts with AMD's FSR 3.1.4 DLL on a Radeon RX 9000, as described in [Optional: AMD ML frame generation](../README.md#optional-amd-ml-frame-generation-radeon-rx-9000). Adrenalin's driver upgrade provides ML frame generation (its overlay shows "AMD FSR Frame Generation: Active"). ML frame generation also uses
+**The problem.** This acts with AMD's FSR 3.1.4 DLL on a Radeon RX 9000, as described in [Optional: AMD ML frame generation](guide.md#optional-amd-ml-frame-generation-radeon-rx-9000). Adrenalin's driver upgrade provides ML frame generation (its overlay shows "AMD FSR Frame Generation: Active"). ML frame generation also uses
 the camera's position and its up, right and forward directions, which AMD's Unreal plugin sends from version 3.1.4 on.
 The game's plugin is 3.1.0 and never sends them, so AMD's library runs ML frame generation with the camera at zero (it
 logs "Camera view matrix data is a prerequisite for MLFI provider enablement" and carries on).
@@ -3714,6 +3854,142 @@ answer: the game itself takes it through sitting down and then up. Getting up fr
 engine and is not covered. Should the fix ever act late (switched on while a character is already stuck), the stand-up
 may end at once and place the character at its standing spot in one step: a jump, but out of the T-pose.
 
+<a id="gateparentstatefix"></a>
+
+### No Oblivion gates or gate markers before the main quest opens them (`GateParentStateFix`, game bug)
+
+On by default (`GateParentStateFix=0` switches it off; installed when the game starts, then switched live).
+
+**The problem.** The Oblivion gates are in the game world from the start, switched off until the main quest opens them.
+Each gate hangs in a short chain: at the top a hidden marker that starts switched off, below it the gate itself, and
+below the gate its map marker. A quest opens a gate only by switching on the top of its chain (the gates at the cities, the first random gates
+after Kvatch, and more random gates around the land once the quest lets them open; the Kvatch gate itself stands from the
+start), and the game then passes the new state down to the gate and its marker. In a player's saves we found gates switched on in the
+world, with their map markers shown and discovered, while the top of their chain was still switched off: three gates
+near Leyawiin long before the quest allowed any, and the marker of the Anvil gate discovered early in the main quest. The
+game repairs such a chain only when it loads the area again (for example after a save load), and in play it can stay
+broken for weeks of game time. The step that breaks the chain is not known yet. This is the game's own behaviour; it
+happens without OblivionPerfFix.
+
+*Analogy:* a row of lights on one wall switch: the switch is off, but one bulb was screwed in while lit and stays on
+until somebody flips the switch again.
+
+**What we did.** When the game draws the map markers, it now also looks up the chain of each Oblivion gate marker. If a
+gate or marker is switched on while the part above it is switched off, the marker is not shown or discovered, and right
+after, the topmost wrongly lit part is switched off with the game's own switch-off, which passes the state down to the
+gate and its marker as the game does when it loads the area. Each correction is written to the log (`[gateparent]`),
+with the code that last switched that part on, so that the step that breaks the chain can be found and fixed at its
+source later. A gate marker that is shown is checked every frame (a few flag reads); the full check of every chain runs
+when something in the game switched a part on or off, and otherwise once a second. If the same part is switched on again
+and again (three corrections within a minute), the fix stops correcting it for the rest of the session and leaves it as
+the game has it, its marker still hidden, so that it never fights an unknown game step every frame; the log says so.
+
+**Why nothing else changes.** A gate the quest has opened has its whole chain switched on and is never touched; a closed
+gate whose chain is consistent is not touched either. Only the Oblivion gate chains are checked (other objects that
+scripts switch on and off on their own, such as Shivering Isles map markers, are left alone), and only in one direction:
+a part switched on under a part that is off. The same correction is what the game itself makes the next time it loads
+the area, only sooner. A gate switched on by the console under a closed chain is switched off again, and so would
+be a gate that a mod opens on its own by switching on the gate or its marker rather than the top of its chain (none of the
+game's own plugins does); such a mod needs `GateParentStateFix=0`, which gives the game's behaviour back.
+
+<a id="armsafterswimfix"></a>
+
+### The arms keep up with the view after a swim (`ArmsAfterSwimFix`, game bug)
+
+**The problem.** In first person the game tilts your arms (and the weapon in your hand) with your view: when you look up
+they rise a little less than the view, when you look down they follow it. While you swim and look up, the game holds the
+arms back so they don't swing up out of the water, and remembers to bring them back once you stop. That return is where
+the game goes wrong: it moves the arms a little closer every frame and stops only when they line up exactly with the view,
+but the arms are meant to stop a bit below the view, so they never get there while you move the mouse. The game never
+leaves this "returning" mode, for the rest of the session: every upward look, sprint or swing of the view makes the arms
+trail behind, and when the view comes back below level they jump into place in a single frame. That is the "broken
+inertia, arms teleport" of issue #37, reported with videos by KUPOinyourWINDOW. Looking up while swimming is enough; you
+don't have to go under water. Without OblivionPerfFix it happens the same way.
+
+*Analogy:* a lift told to stop "exactly at the floor" while the floor keeps moving: it never arrives, so it never opens
+its doors.
+
+**The fix.** The return keeps the game's own speed, but it heads for the place where the arms normally are for your
+view (from below, or from above if you look down while it runs) and stops within a quarter of a degree of it; the game's
+normal code then takes over, the same code that places the arms when you have never swum, so nothing jumps. Looking down
+also ends the return at once: there the game already puts the arms where they belong, so nothing is left to bring back.
+The log counts the returns that ended (`[armswim]`).
+
+**Why nothing else changes.** Only the "returning after a swim" mode is touched; it can only start by looking up while
+swimming. The arms while you swim, when you look down, and in a game where you never swim are placed by the game's code as
+before. With `ArmsAfterSwimFix=0` the game's own check runs again.
+
+### One reading for the compass while you ride (`CompassMountedHeadingFix`, game bug)
+
+**The problem.** In third person the compass at the top of the screen shows where the camera faces. The game does not
+read that directly: it takes the player's heading from the old Oblivion engine (on horseback, the horse's heading),
+sends it over to the Unreal side, and adds the angle between the camera and the Unreal horse, measured at another
+moment in the frame. That only gives the camera's direction when both readings of the horse agree. While the horse
+turns, even slightly, they are two snapshots of a moving thing, and the compass shows their difference. Players with a
+gamepad saw the compass shake while riding, with the view itself steady; this is the likely cause, not yet confirmed
+(we have not reproduced the shake ourselves).
+
+*Analogy:* reading the time from two clocks a second apart and adding the difference: right only while nothing moves.
+
+**The fix.** When the game measures the camera-to-horse angle, the fix also notes the camera's own direction at that
+same moment, and when the old engine's heading arrives it is replaced by the value that makes the game's sum equal that
+direction (plus the old engine's look offset, as the game adds it). The compass is then built from one reading. With
+the horse standing still the result is the game's own value (measured: the same to 0.00002 degrees). The log counts
+the headings replaced (`[compass]`).
+
+**Why nothing else changes.** Only third person on a mount outdoors is touched; on foot, in first person and indoors the
+game's heading is passed on untouched, and the compass widget, markers and the camera are not changed. With
+`CompassMountedHeadingFix=0` the game's values go through bit for bit.
+
+### The ridden horse holds its line with a gamepad (`HorseTurnDeadBand`, game bug)
+
+**The problem.** A horse turns toward where you push the stick, relative to the camera, and the game turns it for any
+difference above a thousandth of a degree. A gamepad's stick is never perfectly still: held by a hand, its direction
+wanders by a few degrees within a second and jumps by half a degree and more from one frame to the next. The horse
+follows that, a little left, a little right, frame after frame: a fine zigzag while riding straight, and the compass
+shakes with it. Keyboard directions are exact, so riding with keys does not show it. (Measured on our own gamepad ride:
+the horse's heading changed direction about eleven times a second, by up to 1.4 degrees a frame.)
+
+*Analogy:* a steering wheel with no free play at all, so every tremor of the driver's hands reaches the wheels.
+
+**How the game turns the horse.** The horse keeps the stick's raw direction, but it never lets the turn target get more
+than one frame's turn ahead of the horse's nose: each frame the target is the nose, turned toward the stick's direction
+by at most that much, and the horse lands on it.
+
+**The fix.** For the horse you ride, the turning gets a little free play. While the stick's direction is within the set
+number of degrees of where the horse is heading, the horse is not turned at all. When the stick points further away
+than that, the horse turns exactly as the game turns it, in the same frame and at the game's speed, and stops the set
+number of degrees short of the stick's direction. A slow, steady turn of the stick is therefore followed at the stick's
+own speed, that little bit behind, and a quick turn runs as in the game. Each frame decides from where the horse points
+and where the stick points in that frame; no heading is remembered, so the fix cannot lock the horse: a stick direction
+more than the set number of degrees away from the horse always turns it toward the stick. To know how far away the
+stick's direction is when it is a whole frame's turn or more away, the fix reads the raw direction the horse keeps. It
+relies on it for 0.15 seconds after it has matched the game's own target exactly, and on while it keeps fitting the
+game's target, for at most one second after the last exact match; otherwise the game's turn is passed on untouched. This
+trust is the one thing the fix keeps from frame to frame. So even a wrong reading could not hold the horse for more than
+about a second; none was seen: in our runs the raw direction matched the game's target on every frame where the two can
+be compared. The log counts the frames (`[horseturn]`).
+
+**What can differ.** The horse can rest up to the set number of degrees away from the stick's exact direction, and
+after a turn one way a correction back is ignored until the stick has moved back by up to twice that (with 2: a nudge
+back of 4 degrees does not turn the horse, one of 5 degrees turns it by 1). Turning the camera steers through the same
+play. On a pad whose stick wanders a lot a larger number may be steadier. For the first few frames after you push the
+stick, until one frame has confirmed the raw direction, the horse turns as in the game. When the stick has been so
+steady for a second that no frame could confirm the raw direction (the horse resting, or following an even turn,
+further from the stick's direction than one frame's turn), the horse closes up toward the stick's direction and the
+play builds up again. How big that catch-up is depends on the frame rate, because the game's own turn per frame does:
+at 30 fps there is none (one frame's turn is then larger than a play of 2); at 60 fps it is one frame's turn, about
+1.7 degrees, about once every 1.2 seconds in a very steady turn; at 144 fps a resting horse can close in by up to the
+set number of degrees over a few frames. Where the game's own target and the raw direction do not fit together
+(seen in some test runs after the stick had been let go and pushed again; probably the game's handling of a horse backing
+up), the game's turn is passed on. All of this only happens while the game is in
+gamepad mode (the mode that shows the pad's button prompts); with keyboard and mouse the game's turn is passed on
+untouched. (While the camera turns, the direction a keyboard rider's horse is asked to go trails the camera, and the
+play would have changed keyboard riding, so the fix is limited to the gamepad.)
+
+**Why nothing else changes.** Other horses, horses ridden by other characters, you on foot, and the moment you let go of
+the stick are passed through untouched. With `HorseTurnDeadBand=0` the game's turn goes through bit for bit.
+
 <a id="namelookupcrashguard"></a>
 
 ### A crash in the game's name table (`NameLookupCrashGuard`)
@@ -3756,6 +4032,276 @@ with exactly the recorded crash; with the guard it carried on, and the log count
 **What we did.** Just before each trap update, the DLL checks every character on each trap's list: is its memory still there, and is it still a character (the game's own type information says so)? One that isn't is taken off the list with the game's own function for "this character stepped away from the trap", and the update runs as before. Characters that are there are never touched.
 
 **Why the image can't change.** Nothing you see: traps hit, hurt and push every character that is there exactly as before. The guard only acts at the moment the game would otherwise crash, and then writes a line to the log naming the trap.
+
+---
+
+<a id="horsefadecrashguard"></a>
+
+### The camera forgets a faded horse that is gone (`HorseFadeCrashGuard`, game bug)
+
+[Issue #38](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/38). From
+[pull request #62](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/pull/62) by luisAzcuaga, thank you. On by
+default (`HorseFadeCrashGuard=0` switches it off; installed when the game starts, then live).
+
+**The problem.** A crash in the game's own code, not a slowdown. In third person, the camera fades you (and the horse you
+ride) when it comes very close, for example zoomed in or pushed in by a wall or a tree. To fade the horse back in after you
+get off, the camera keeps the horse's address. It lets go of it when the fade-in has finished, when you are in first
+person while still mounted, and when the player is removed, but not when the horse is removed. So: ride with the camera
+close enough to fade, get off and be in first person before the horse has faded back in, then let the horse go from memory
+(load a save, start a new game). The next time you switch to third person on foot, the camera tries to fade in a horse
+whose memory has been given back, and the game crashes. It also happens without OblivionPerfFix.
+
+*Analogy:* a stage hand told to bring the lights back up on a performer after the scene, who is never told that the
+performer has gone home. When the next show starts, he reaches for someone who is not there.
+
+**What we did.** Every object of the old engine that is placed in the world (a horse, a character, a door) ends its
+removal in one function of the game. The DLL looks there first: if the object being removed is the horse the camera is
+waiting to fade in, the camera's note is cleared, as it is when the fade-in has finished. Then the game's removal runs
+unchanged.
+
+**Why the image can't change.** A horse that still exists is never touched, so every fade-in you can see is the game's.
+The only change is for a horse that no longer exists: the camera no longer tries to fade it in. The log says how often
+that happened, and how often of those the horse was removed on another thread than the camera's (we expect never: every
+removal we found runs on the camera's thread; a count above 0 would tell us otherwise).
+
+---
+
+<a id="starlightworldchangefix"></a>
+
+### The Light spell shines again after a door (`StarlightWorldChangeFix`, game bug)
+
+[Issue #58](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/58), reported by Hexaae, thank you. On by
+default (`StarlightWorldChangeFix=0` switches it off; installed when the game starts, then live).
+
+**The problem.** A bug in the game's own code, not a slowdown. When you cast Starlight (or another Light spell) on
+yourself, the old engine starts the effect and asks the new engine once, at the cast, to make the glow around you. A door,
+a city gate or a fast travel to another world moves you into a new world: the glow travels with you, but its light no
+longer shines there. The old engine still runs the spell and never asks again, so you walk on in the dark
+until the spell ends. Casting it again does not help either: the game keeps the first cast's light as long as the new one
+is not stronger, and that light already exists in the old engine. For Invisibility and Chameleon the game does ask again
+when you arrive; the Light spell was left out. The cause is in the game's own code.
+
+*Analogy:* a hotel guest asks the porter for a lamp when checking in. When the guest moves to another wing, the lamp
+goes along but is no longer plugged in, and the desk still has "lamp delivered" in its book, so nobody brings a new one.
+
+**What we did.** When you arrive in the new world, the game's old engine handles the "player has arrived" message. Right
+after it, the DLL looks through your running effects the way the game's own Light code does, and for the Light effect that
+holds your light it sends the new engine the same two messages the game itself sends when it makes that light again: take
+the old glow away, make it new, with the spell's own strength. Nothing in the old engine changes.
+
+**Other characters.** A summoned creature or a companion lit by a Light spell (say, Illuminate cast on it) lost its glow
+the same way when it followed you through a door, also a bug in the game's own code. Such a character does not travel
+with you: the game removes its body in the room you leave and makes a new one in the room you enter. The old engine still
+runs the Light effect, but asks for the glow only when the effect starts, so the new body never gets one. The game does
+ask again for Invisibility and Chameleon when a body is made; the Light spell was left out here as well. When the game
+has made a new body for a character other than you, the DLL looks through that character's running effects the same way,
+and when a Light effect holds its light it keeps the one message the game sends at the cast, make the glow with the
+spell's own strength, and sends it as soon as the old engine has that character fully loaded: the same moment and the
+same condition under which the game itself sends its glow messages, so the later "stop the glow" always comes after it.
+If the spell ends before that, nothing is sent, as in the game. The new body has no glow yet, so there is nothing to take
+away first. Before the new engine handles that message, the DLL checks that the body is there and of the kind the game's
+own handler expects, as that handler would otherwise read it without looking; if not, nothing is done. The game's own
+Light code could in principle meet the same gap from the other side, a Light effect that starts on a character while its
+new body is still being set up; this has not been seen in play, but the DLL holds and sends that message in the same way.
+
+**What changes.** Your Light spell keeps shining through doors, gates and fast travel for as long as it runs, with the
+same glow and reach as when you cast it, and so does the glow of a summon or companion you lit that follows you. The log
+counts each arrival with a Light effect running, and each new body that got its glow back (the first 20 such events are
+also written as single lines).
+
+---
+
+<a id="starlightloadfix"></a>
+
+### The Light spell stays lit after loading a save (`StarlightLoadFix`, game bug)
+
+[Issue #58](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/58), reported by Hexaae, thank you. On by
+default (`StarlightLoadFix=0` switches it off; installed when the game starts, then live).
+
+**The problem.** A bug in the game's own code, not a slowdown. Load a save made while Starlight (or another Light spell)
+was running on you: the glow is there for a moment, then fades out within a few seconds although the spell still runs.
+The new engine keeps the glows of spells like this in a list per character, and a "stop" message takes a glow off the
+list. If a stop arrives while the glow it is meant for is still being made (its look is still loading), the new engine
+notes the stop and applies it to that glow as soon as it is made. That note never expires, and it is also made when no
+glow is on its way at all. A save load does exactly that: the load first clears your glows, then the old engine, while
+resetting your spells, sends a stop for the old Light glow. Nothing is left to stop, so the stop is noted, and the next
+glow made is switched off: the loaded spell's own, a moment later.
+
+*Analogy:* a delivery driver is told to cancel "the next lamp". The lamp ordered earlier was already taken away, so the
+note waits in the van, and the next lamp anybody orders is cancelled at the door.
+
+**What we did.** The DLL counts, for each character, the glows the new engine has been asked to make and has not finished
+yet. When a stop has just been noted for later and no glow of the same kind of spell is on its way for that character,
+the note is taken off again,
+in the same way the game takes a note off when it applies it. A stop that finds a glow still removes it, and a stop that
+overtakes a glow still being made still cancels it, as in the game. A glow that has not arrived after 30 seconds stops
+counting (at a load it takes about a second).
+
+**What changes.** Your Light spell keeps shining after a save is loaded, for as long as it runs, and casting it again
+after the load (once it has run out, after a dispel, or while it still runs) lights you up as it should. The DLL drops such
+stray stops for every character and every kind of spell look, not only Light at a load: a stray stop (one that finds
+nothing and has no glow on its way) no longer switches off a later glow on any character either (for example after
+another spell's effect ended while its look was already gone). A stop that finds its glow, or overtakes a glow still being
+made, works as in the game. The log counts the stops that were not kept.
+
+A spell's short flash on a character (the "hit shader", for example the flames of a fire shield at the cast) has the same
+kind of note: when the flash ends, the old engine sends "stop this flash"; if the flash was already gone, the note waits
+and could cut the next flash of that kind short (the note is seen in the log; a shortened flash was not caught on
+screen). The DLL also counts the flashes on their way, by kind, and
+takes such a note off when none of that kind is on its way.
+
+---
+
+<a id="persuasion-subtitle"></a>
+
+### The persuasion reaction line shown once (`PersuasionSubtitleFix`, game bug)
+
+[Issue #57](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/57), reported by Hexaae, thank you. On by
+default (`PersuasionSubtitleFix=0` switches it off; installed when the game starts, then live).
+
+**The problem.** A display bug in the game, not a slowdown. While the persuasion wheel is open, the person's reaction
+line appears twice, two copies on top of each other. The game's old engine hands the line to the subtitle used when people
+talk outside a conversation whenever the dialogue window is hidden behind another menu, as it is behind the wheel; in the
+original 2006 game that subtitle was the only text on screen. The remaster's persuasion screen added its own line under
+the person's name, fed from the same subtitle, so both show it, and the outside subtitle sits partly behind the name. The
+reaction also ignored the "Dialogue Subtitles" option, which the 2006 game obeyed. It also happens without OblivionPerfFix.
+
+*Analogy:* one announcement played on two loudspeakers at once, one of them half covered.
+
+**What we did.** With Dialogue Subtitles on, the outside subtitle is told "hide" instead of "show" while the persuasion
+wheel is open; the persuasion screen's own line, laid out with the name, stays. With Dialogue Subtitles off, the old
+engine is told the dialogue window is visible while the wheel is open, which is what it sees in every other moment of a
+conversation, so it hides the subtitle and neither copy shows; the voice plays as before. Barter, training, repair and
+spell menus are not touched.
+
+**Why nothing else changes.** The line's text, timing and fade are the game's own, and the subtitle queue runs exactly as
+before. The only differences are the hidden second copy and, with the option off, no reaction text; then, while the
+wheel is open, other people's remarks are not written either, as during the rest of a conversation.
+
+---
+
+### No crash after an arrest's jail transfer (`PairedRefLoadedGuard`; our bug since 1.3.0-beta)
+
+[Issue #65](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/65), reported by pablo-frk, who also found
+that `CreatePreload=0` avoided it, thank you. On by default (`PairedRefLoadedGuard=0` switches it
+off; installed when the game starts).
+
+**The problem.** A crash, not a slowdown. The remaster runs two engines side by side: the 2006 game's old engine (the
+world's rules) and Unreal (what you see). Each object of a place exists in both, joined by a small record. When Unreal
+unloads a place's object it sends the old engine an "unloaded" note, and the old engine marks its object. If the old
+engine had already let go of that object, the record points nowhere and the game's code writes through it: the game
+closes. Most of the game's similar notes check for this; this one does not. It needs Unreal to be a few frames behind the
+old engine at the moment a place is torn down. Our `CreatePreload` holds a character back while its files load, and while
+it waits the old engine most likely runs ahead (up to the frames `PacingMaxLagFrames` allows): right after a jail
+transfer, the first time the jail's people are loaded, that was often enough to crash (9 of 17 arrests for the reporter;
+not once in 11 tries with `CreatePreload=0`). So this is our bug, since 1.3.0-beta, at a check the game's own code lacks.
+
+*Analogy:* a delivery note for a parcel whose addressee has already moved out, and the courier tries to hand it over
+anyway.
+
+Two more of these level notes read the record the same way without a check, and the same moment can reach them: Unreal's
+"this placed object has finished loading" note and its "a door teleport happened" note. So do a few of the old engine's
+pairing actions (docking, knock-down states, special idles), which look up the object's Unreal side through the record.
+No crash in any of them has been reported; the fix covers them too.
+
+**What we did.** The "unloaded" note's one read of the old engine's object goes through a few bytes of ours that return the
+object as before, or, when the record points nowhere, a spare block of our own memory for the note's one write. The
+"finished loading" note gets the same few bytes with an empty block of ours: the note finds nothing to do and ends where
+it ends for an object that has nothing to update. The pairing actions get the same empty block: they find no Unreal side
+for the object and take their own "not found" path, which they already have for an object without one. The door note's
+read (and the docking action's read of its second object) is replaced by the same read followed by a check: when the
+record points nowhere, the step ends where it ends when the game finds the record already cut (for docking: its own "not
+found" path), so no teleport or docking is started for an object the old engine has already let go of. Each skip is
+counted in the log (`[pairedref]`, one number per place).
+
+**Why nothing else changes.** With the old engine's object present, every one of these steps runs exactly as before. With
+it gone from the record, the game would have crashed; with the fix the "unloaded" object keeps its mark, as after the
+game's own releases of a loaded object (which we saw the game do on its own in our tests), and the other steps do nothing,
+which is what the game's other notes and actions do when they find the record empty or the object's Unreal side missing.
+
+
+---
+
+### No rare crash when the old engine's work lists change (`TaskMapReadGuard`; game bug)
+
+On by default (`TaskMapReadGuard=0` switches it off; installed when the game starts).
+
+**The problem.** A crash, not a slowdown, and a very rare one: we saw it once in our own test runs, never in play. The
+game's old engine keeps queued work, such as the files its loading thread ("BSTaskManagerThread") still has to load, in
+lists that several threads change at once without stopping each other. When an entry is taken off a list (for example
+because the place a load was for is unloaded before it ran), it is first marked as "being removed" and then recycled at
+once: a field that held the work is reused for the engine's own housekeeping. The threads that read these lists (the
+loading thread among them) read that field first and looked at the mark only afterwards. If the removal happened in
+between, the reader took the housekeeping pointer for a piece of work and the game closed. This is the game's own code;
+it can happen without OblivionPerfFix. Places being unloaded while loads are pending make it a little more likely, and
+the game does that whenever you travel.
+
+*Analogy:* reading the address off a parcel and only then noticing the "returned to sender" sticker, after the label has
+already been replaced.
+
+**What we did.** At every place where the old engine copies an entry's work out of such a list (walking the list, and
+looking one entry up), it now reads the work, then the mark. If the entry is being removed it skips the copy and does what
+the game's code already does a moment later in that case: a walk reads the list again, a lookup reports the entry as gone,
+with the caller's result left exactly as for an entry that is not there. A thread that replaces an entry's work also
+checks the mark first and leaves an entry that is being removed alone (its work is about to be dropped anyway). Each skip
+is counted in the log (`[taskguard]`). The same list code exists a second time for lists with shorter keys; it gets the
+same checks.
+
+**Why nothing else changes.** When the entry is not being removed (all but a vanishingly rare moment), the copy or the
+replacement is made exactly as before, by the game's own code. When it is, the game would have treated the entry as gone
+anyway; it now does so without first taking the wrong pointer.
+
+---
+
+### PlayStation 4 controller over Bluetooth (`PadBluetoothFix`; game bug)
+
+On by default (`PadBluetoothFix=0` switches it off; installed when the game starts).
+
+**The problem.** A DualShock 4 connected over Bluetooth did nothing in the game, also without this mod: no menu, no
+movement. The same controller on a cable works, with PlayStation button prompts. The game does not use Windows' generic controller support for
+PlayStation controllers; it reads them through Sony's own controller library, built into the game. Before that library
+uses a controller, it asks how it is connected, from the list of reports the controller says it supports. A DualShock 4
+on Bluetooth lists a report a wired one does not have, and for that answer the library gives up on the controller. (The
+library holds some unfinished Bluetooth code for the DualShock 4 behind that check; it could not have worked either,
+because Windows describes a Bluetooth DualShock 4's reports with other lengths than the library expects.) Steam Input
+can make the controller work, but then the game sees an Xbox controller and shows Xbox prompts.
+
+**The fix.** The library is shown a Bluetooth DualShock 4 exactly as a wired one, so its tested wired path runs
+unchanged. The controller sends the same data over Bluetooth as on a cable, only packed differently: each Bluetooth
+report starts two bytes later and ends with a checksum. The fix sits between the library and Windows for this one
+controller: it answers the library's questions as a wired controller would (report lengths, the report list, the
+version), unpacks each Bluetooth report into the wired layout after checking its checksum, reads the motion-sensor
+calibration from the Bluetooth report that carries it (the same values, some in another order) and sends rumble and
+light-bar commands in the Bluetooth form with their checksum. The layouts are the controller's public protocol; the
+Bluetooth header and checksums are the ones Sony's library itself uses in its Bluetooth code. The one wired-only set-up
+command the library sends at start is not passed on to a Bluetooth controller (sent in Bluetooth form it made a
+DualShock 4 drop its connection); the library only needs the call to succeed, so it is answered as done.
+
+**What it leaves alone.** Every other device goes through untouched: Xbox and other controllers keep their own buttons
+and prompts, wired PlayStation controllers use the library as before, and a PlayStation 5 DualSense over Bluetooth is
+left to the library's own Bluetooth support for it. The log says which controller it found (`[padbt]`).
+
+---
+
+<a id="dialogue-subtitles-setting"></a>
+
+### The "Dialogue Subtitles" option works in the dialogue window (`DialogueSubtitlesSettingFix`, game bug)
+
+Found while fixing [issue #57](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/57). On by default
+(`DialogueSubtitlesSettingFix=0` switches it off; installed when the game starts, then live).
+
+**The problem.** A game bug: with "Dialogue Subtitles" off, the dialogue window still writes every line. The option is
+stored in the game's old engine, which still applies it to its own subtitle in the dialogue window as in 2006, but the
+remaster no longer draws that one; its new dialogue window is told to show each line regardless. It also happens without
+OblivionPerfFix.
+
+**What we did.** At every line the new dialogue window asks one question before it writes the text, "are
+subtitles on?", and the game answers from a setting nothing ever changes. The DLL answers yes only when that setting and
+Dialogue Subtitles are both on, the same rule the old engine applies. With the option off the line is spoken but not written; the name, the topics
+and the answers stay. With the option on nothing changes.
+
+**Why nothing else changes.** The voice, the lip movement, the line's timing, the skip button and when the topics appear
+are not involved: only whether the line's text is drawn.
 
 ---
 
@@ -3855,6 +4401,37 @@ On by default since 1.6.0; in the ini's "Game
 bug fixes" as `StuckEffectLookFix` (start-up, then live). Other stuck looks reported by players (Chameleon or
 Invisibility that stays, a colour stuck on the body) come from other paths of the same code and are not changed by this
 fix yet.
+
+---
+
+<a id="effectshaderafterloadfix"></a>
+
+### A spell flash's look no longer stays on you after loading a save (`EffectShaderAfterLoadFix`, game bug)
+
+On by default (`EffectShaderAfterLoadFix=0` switches it off; installed when the game starts, then switched live).
+
+**The problem.** A bug in the game's old engine. Some places play a short magic flash on you from a script: the blue
+lightning of the Mages Guild portals at the Arcane University and of the Frostcrag Spire travel pad, or the flash of fire
+when you take an Oblivion gate's sigil stone. The flash plays for about a second and fades out, but the game keeps an
+invisible note of it for ever, and that note is written into every save you make afterwards. When such a save is loaded,
+the game starts the flash's look again from that note, but the part of its code that would end the look only does so
+while the flash is still playing (its first second and a half). So the lightning (or fire) stays on your character, and
+every later save carries it on. This happens without the mod too.
+
+*Analogy:* a stage light that is switched off by a timer, but only if the timer is running; after a power cut the light
+comes back on and the timer does not.
+
+**What we did.** When a save is loaded and the game is about to start such a look again, the DLL checks the note: a
+flash that belongs to no spell, whose shader the game itself treats as one that ends, and whose time had already run
+out before the save, is not started again; the game's note is marked as already ended, as play had left it.
+Everything else (a running spell's look, a flash saved while it was still playing, looks that are meant to stay) is
+started as before.
+
+**What changes.** Saves that already carry a stuck flash load without its look; the game's unseen note of the flash
+stays in the save as before, only its look is not started again. Nothing changes in play: the portal, sigil stone and
+spell flashes look as before, and a new flash of the same kind after such a load plays and ends as usual. Only a note the
+game itself would write into a save is looked at. In the ini's "Game bug fixes" as `EffectShaderAfterLoadFix` (installed at start-up, then
+switchable live).
 
 ---
 
@@ -4087,6 +4664,61 @@ differently; the check finds it there too (the crash reproduced at `+0x2016A` in
 
 **Why the image can't change.** Nothing you see while the card keeps up. During such a stall the game pauses for the moment it takes
 the card to catch up instead of crashing, and the log says how long it waited. Only matters with frame generation on.
+
+---
+
+<a id="framegenoffracefix"></a>
+### No crash after the game takes away the horse you ride (`RiddenHorseRemovalFix`, game bug)
+
+On by default (`RiddenHorseRemovalFix=0` switches it off; installed when the game starts, then live).
+
+**The problem.** A crash. The move to another world is the game's own bug: it also happens without OblivionPerfFix. The
+removal of the horse under you was seen only in our benchmark runs, with our other settings on. While you ride, the game's
+Unreal side lets your controls (the player controller) steer the horse, and the horse's own controller holds your character.
+Getting off swaps them back. Two things can take the horse away without that swap: a script or the console moving you to
+another world while you are in the saddle (the old engine keeps you riding and never tells Unreal to get you off; the move
+to the new world leaves the horse behind), or the game removing the horse under you. Unreal then throws away your
+controls with the horse, and a few seconds later the camera, which needs them, crashes the game. Once that first crash is gone,
+a second weakness in the game's own code shows: the horse left behind in the old world later gets a "no longer in combat
+with you" note, and the game's handler looks for your controls through the horse's world without checking that it still
+exists.
+
+**The fix.** At exactly those two moments, and only for the horse you ride, the fix starts the game's own dismount (the
+same step the game's "get off the horse" message makes), so your controls are back on your character before the horse
+goes, as after a normal dismount, and such a note for a horse without a world is handled with the world you are in. If
+that cannot be done when the horse is removed under you, your controls are at least
+not thrown away at that moment; if it cannot be done when you are moved to another world, the game goes on as it would
+without the fix. Either way a WARNING line goes to the log. A fast travel within the same world, or travelling on foot,
+is never touched; horses ridden by other characters are left as they are. The part for a horse removed under you is a
+precaution: we could not make that happen on purpose in a test game, so it has been checked only in our self-tests.
+
+### No freeze when frame generation switches off (`FrameGenOffRaceFix`, our bug)
+
+**The problem.** With FSR frame generation on, the game could freeze on a black screen with the music still playing, at the
+return to the main menu, a door or a fast travel. This is our bug: our `FrameGenAsyncCompute` (on by default since 0.19.0) makes
+it happen, and the same setting in your own `Engine.ini` (`r.FidelityFX.FI.AllowAsyncWorkloads=1`) does too. The game
+switches AMD's frame generation on and off from two of its threads: the thread that hands frames to the graphics card sends
+"on" with every frame, the render thread sends "off" when the game stops generating (loading screens, doors, the main menu).
+AMD's library takes these one after the other. When an "on" arrived while the render thread's "off" was still being applied,
+AMD applied the "on" afterwards and switched generation back on behind the game's back; the game's next "off" then waited for
+ever inside AMD's library. In our tests with the game's own FSR 3.1.0 DLL this happened at 5 of 5 returns to the main menu; each
+time one "on" had overlapped the "off" a few milliseconds before. With the game's own setting (the second queue off) we never saw
+the overlap (0 of 5 returns). The players' freezes at doors and fast travels stopped at the same place in AMD's code.
+
+*Analogy:* one waiter shouts "kitchen closed", another, who did not hear it, shouts "next order"; the cook reopens, and the
+first waiter waits for the kitchen to close for good.
+
+**What we did.** The DLL already passes the game's frame generation calls on to AMD's library (`FrameGenPacingTuning`). With
+`FrameGenOffRaceFix=1` these calls reach AMD one at a time, and an "on" that came in while an "off" was being applied is
+answered "done" without reaching AMD: the "off" stays, as the render thread meant. In the same tests the main menu came up
+every time (one "on" dropped each time). On the way through doors the overlap never occurred in our test runs. With AMD's newer
+FSR DLLs on a Radeon (frame generation run by Adrenalin's driver) the same overlap happened at the main menu but did not freeze
+the game in our tries; the fix drops it there too.
+
+**Why the image can't change.** The fix acts only at the moment the game switches generation off, and then at most the last
+generated frame before the "off" is not made. If the game still wants frame generation after that, it sends "on" again with
+its next frame. Frame pacing was the same with and without it (a frame shown every 8.24 ms in the middle, the same share of long
+gaps).
 
 ---
 

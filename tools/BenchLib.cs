@@ -948,6 +948,8 @@ namespace OblvBench
         // activateSlot 352, lastRefusedCaller 356, targetSlot 360, targetsRefused 364
         const int OffObserver = 328, OffTalkGuard = 332, OffTalkGuardPid = 336, OffTalksRefused = 340, OffLastRefusedForm = 344, OffTalkSlot = 348;
         const int OffActivateSlot = 352, OffLastRefusedCaller = 356, OffTargetSlot = 360, OffTargetsRefused = 364, OffTargetCallers = 368;
+        // since 2026-12-04 (low-detail combat): combatSlot 432 (LowProcess's low-detail combat slot that was wrapped), combatsEnded 436
+        const int OffCombatSlot = 432, OffCombatsEnded = 436, OffTargetsPassed = 440, OffPassedSite = 444;
 
         static readonly object sync = new object();
         static System.IO.MemoryMappedFiles.MemoryMappedFile map;
@@ -1034,8 +1036,11 @@ namespace OblvBench
                     lock (sync)
                     {
                         OpenShared();
-                        return string.Format("installed, process SetPackageTarget slot +0x{2:X}, Character StartConversation slot +0x{0:X}, TESNPC Activate slot +0x{1:X}",
-                            view.ReadInt32(OffTalkSlot), view.ReadInt32(OffActivateSlot), view.ReadInt32(OffTargetSlot));
+                        int combat = view.ReadInt32(OffCombatSlot);   // 0 with a hook build from before 2026-12-04
+                        return string.Format("installed, process SetPackageTarget slot +0x{2:X}, Character StartConversation slot +0x{0:X}, TESNPC Activate slot +0x{1:X}{3}",
+                            view.ReadInt32(OffTalkSlot), view.ReadInt32(OffActivateSlot), view.ReadInt32(OffTargetSlot),
+                            combat > 0 ? string.Format(", LowProcess low-detail combat slot +0x{0:X}", combat)
+                                : ", but an OLDER hook build (no low-detail combat wrap: a far fight against the player can crash the game in observer mode; start a fresh game)");
                     }
                 case 0: return "not in this game: an older hook build, or the hook is not in it";
                 case -1: return "not installed: Actor/Character/PlayerCharacter/TESNPC/process RTTI not found (game update?)";
@@ -1044,6 +1049,7 @@ namespace OblvBench
                 case -4: return "not installed: a vtable slot could not be written";
                 case -5: return "not installed: TESNPC's Activate slot not confirmed (game update?)";
                 case -6: return "not installed: the AI processes' SetPackageTarget slot not confirmed (game update?)";
+                case -7: return "not installed: LowProcess's low-detail combat slot not confirmed (game update?)";
                 default: return "unknown status " + status;
             }
         }
@@ -1054,6 +1060,12 @@ namespace OblvBench
         public static string LastRefusedCaller { get { lock (sync) { try { OpenShared(); return "exe+0x" + view.ReadInt32(OffLastRefusedCaller).ToString("X"); } catch (Exception) { return "?"; } } } }
         /// AI package targets refused so far: an NPC's package (Find, Ambush, Follow...) aimed at the player found no target.
         public static int TargetsRefused { get { lock (sync) { try { OpenShared(); return view.ReadInt32(OffTargetsRefused); } catch (Exception) { return 0; } } } }
+        /// Far NPCs' low-detail fights against the player that observer mode ended as the game does when such a fight has no
+        /// target (all games since the mapping was created; 0 with an older hook build in the game).
+        public static int CombatsEnded { get { lock (sync) { try { OpenShared(); return view.ReadInt32(OffCombatsEnded); } catch (Exception) { return 0; } } } }
+        // the player let through at call sites that read the target back unchecked (0 with a hook build before 2026-12-04)
+        public static int TargetsPassed { get { lock (sync) { try { OpenShared(); return view.ReadInt32(OffTargetsPassed); } catch (Exception) { return 0; } } } }
+        public static int PassedSite { get { lock (sync) { try { OpenShared(); return view.ReadInt32(OffPassedSite); } catch (Exception) { return 0; } } } }
         /// Where in the game's AI the refused package targets came from (up to 8 call sites): "exe+0x...=count ...".
         public static string TargetCallers
         {
@@ -1083,12 +1095,12 @@ namespace OblvBench
             lock (sync)
             {
                 OpenShared();
-                return string.Format("pid={0} window=0x{1:X} created={2} moved={3} activationsBlocked={4} minimiseBlocked={5} show={6} crashGuard={7} crashReportsBlocked={8} otherWindows={9} focusReturned={10} talkGuard={11}@{12} observer={13} talksRefused={14} targetsRefused={15}",
+                return string.Format("pid={0} window=0x{1:X} created={2} moved={3} activationsBlocked={4} minimiseBlocked={5} show={6} crashGuard={7} crashReportsBlocked={8} otherWindows={9} focusReturned={10} talkGuard={11}@{12} observer={13} talksRefused={14} targetsRefused={15} combatsEnded={16} targetsPassed={17}@exe+0x{18:X}",
                     view.ReadInt32(OffPid), view.ReadInt64(OffLastHwnd), view.ReadInt32(OffCreated), view.ReadInt32(OffMoved),
                     view.ReadInt32(OffActivations), view.ReadInt32(OffMinimise), view.ReadInt32(OffShow),
                     view.ReadInt32(OffGuard), view.ReadInt32(OffCrashBlocked), view.ReadInt32(OffOtherWindows), view.ReadInt32(OffFocusReturned),
                     view.ReadInt32(OffTalkGuard), view.ReadInt32(OffTalkGuardPid), view.ReadInt32(OffObserver), view.ReadInt32(OffTalksRefused),
-                    view.ReadInt32(OffTargetsRefused));
+                    view.ReadInt32(OffTargetsRefused), view.ReadInt32(OffCombatsEnded), view.ReadInt32(OffTargetsPassed), view.ReadInt32(OffPassedSite));
             }
         }
 

@@ -57,6 +57,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstring>
 
 namespace opf {
@@ -226,6 +227,109 @@ void NoteFree(int free)
     while (free > mx && !s_freeMax.compare_exchange_weak(mx, free, std::memory_order_relaxed)) {}
 }
 
+
+// LoadStagingRam: the set of our system-memory pages in the list (under the allocator's lock; rebuilt from the list each call,
+// so a page the clean-up deleted is forgotten before its address can come back as a new page)
+}  // namespace
+constexpr int kRamMax = 512;  // 2 GB of pages; more are made as the game asks
+struct RamSet {
+    void* slot[2 * kRamMax] = {};
+    int n = 0;
+    static unsigned H(void* p) { return static_cast<unsigned>((reinterpret_cast<uintptr_t>(p) >> 4) * 2654435761u) & (2 * kRamMax - 1); }
+    bool Has(void* p) const
+    {
+        for (unsigned i = H(p), k = 0; k < 2 * kRamMax; i = (i + 1) & (2 * kRamMax - 1), ++k) {
+            if (!slot[i]) return false;
+            if (slot[i] == p) return true;
+        }
+        return false;
+    }
+    bool Add(void* p)
+    {
+        if (!p || n >= kRamMax || Has(p)) return false;
+        unsigned i = H(p);
+        while (slot[i]) i = (i + 1) & (2 * kRamMax - 1);
+        slot[i] = p;
+        ++n;
+        return true;
+    }
+    void Prune(void* const* list, int len)  // keep only pages still in the list
+    {
+        if (!n) return;
+        static void* keep[kRamMax];  // under the allocator's lock only
+        int k = 0;
+        for (int i = 0; i < len && k < kRamMax; ++i)
+            if (Has(list[i])) keep[k++] = list[i];
+        memset(slot, 0, sizeof slot);
+        n = 0;
+        for (int i = 0; i < k; ++i) Add(keep[i]);
+    }
+};
+// Stable partition of the list: the set's pages first (order kept within each part). Returns how many are in the set.
+int StagingFront(void** list, int len, const RamSet& set)
+{
+    static void* tmp[kRamMax];  // under the allocator's lock only
+    int k = 0;
+    for (int i = 0; i < len && k < kRamMax; ++i)
+        if (set.Has(list[i])) tmp[k++] = list[i];
+    if (!k) return 0;
+    int w = len;
+    for (int i = len - 1; i >= 0; --i)
+        if (!set.Has(list[i])) list[--w] = list[i];
+    memcpy(list, tmp, k * sizeof(void*));
+    return k;
+}
+bool StagingTestPartition()
+{
+    static RamSet set;
+    set = RamSet{};
+    int pages[8];
+    void* list[8];
+    for (int i = 0; i < 8; ++i) list[i] = &pages[i];
+    set.Add(&pages[2]);
+    set.Add(&pages[5]);
+    set.Add(&pages[7]);
+    if (set.n != 3 || !set.Has(&pages[5]) || set.Has(&pages[4]) || set.Add(&pages[5])) return false;
+    if (StagingFront(list, 8, set) != 3) return false;
+    void* const want[8] = {&pages[2], &pages[5], &pages[7], &pages[0], &pages[1], &pages[3], &pages[4], &pages[6]};
+    for (int i = 0; i < 8; ++i)
+        if (list[i] != want[i]) return false;
+    set.Prune(list + 1, 7);  // pages[2] no longer in the list: forgotten
+    return set.n == 2 && !set.Has(&pages[2]) && set.Has(&pages[7]);
+}
+namespace {
+RamSet g_ram;  // under the fast allocator's lock
+constexpr uint64_t kHiddenFence = 1ull << 62;  // "not done" for the scan; + any frame lag cannot wrap (CleanupPages adds it)
+thread_local int t_stagingDepth = 0;
+uint64_t g_testDone = ~0ull;  // self-test: the completed fence when there is no adapter
+struct StagingDepth {
+    StagingDepth() { ++t_stagingDepth; }
+    ~StagingDepth() { --t_stagingDepth; }
+};
+std::atomic<uint64_t> s_stagingHidden{0}, s_stagingServedOk{0}, s_createdPlay{0}, s_createdPlayUs{0};
+// Under the allocator's lock: free pages after the first `skip` (our pages at the front), by the scan's own test (buffer refs 1,
+// fence <= the cached completed value). -1 if unreadable (then nothing is hidden).
+int LocalFreeNow(void* pool, int skip)
+{
+    __try {
+        void* const dev = F<void*>(pool, 0);
+        void* const adapter = dev ? F<void*>(dev, 0x10) : nullptr;
+        void* const fence = adapter ? F<void*>(adapter, g.fenceOff) : nullptr;
+        if (!fence && !g_testMode) return -1;
+        const uint64_t done = fence ? F<uint64_t>(fence, g.fenceCachedOff) : g_testDone;
+        void** const data = F<void**>(pool, kPoolData);
+        const int n = Num(pool);
+        int free = 0;
+        for (int i = skip; i < n && i < 4096; ++i) {
+            void* const buf = F<void*>(data[i], kPageBuffer);
+            if (buf && F<int32_t>(buf, kBufferRefs) == 1 && F<uint64_t>(data[i], kPageFence) <= done) ++free;
+        }
+        return free;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
 void PushBurst(const Burst& b)  // under g_burstLock
 {
     if (b.n < 3) return;
@@ -249,12 +353,53 @@ extern "C" void* UploadPageRequestHook(void* pool)
         return Request()(pool);
     }
     const bool stats = g_stats.load(std::memory_order_relaxed);
+    // LoadStagingRam: in play our system-memory pages (made behind a loading screen) go to the list's front (the game's clean-up
+    // gives the first idle page back) and are kept out of this scan (their fence reads "not done" for the call's length) while a
+    // video-memory page is free for it. We never change the list's length (the scan's own RemoveAt may reallocate the array, so
+    // the fences are restored by page pointer). Not on a nested call on this thread (the lock is recursive; static buffers).
+    const bool staging = t_stagingDepth == 0 && (LoadStagingRamActive() || g_ram.n > 0);
+    StagingDepth depth;
+    const int loading = staging ? LoadingScreenNow() : 0;
+    int hidden = 0;
+    static uint64_t fences[kRamMax];  // the allocator's lock is held: one caller at a time
+    static void* hiddenPages[kRamMax];
+    if (staging) {
+        void** const data = F<void**>(pool, kPoolData);
+        const int n = Num(pool);
+        g_ram.Prune(data, n);
+        // only while the clean-up can still give them back (the list above the floor); at the floor they serve as any page
+        if (loading != 1 && g_ram.n > 0 && n > (g_testMode ? g_testMin : UploadMinPagesNow())) {
+            const int k = StagingFront(data, n, g_ram);
+            // hide only if the scan would find a free video-memory page (else it serves a free staging page, as without the
+            // key; a new page made under the lock would be the S-083 stall and more video memory)
+            if (k > 0 && LocalFreeNow(pool, k) > 0) {
+                hidden = k;
+                for (int i = 0; i < hidden; ++i) {
+                    hiddenPages[i] = data[i];
+                    fences[i] = F<uint64_t>(data[i], kPageFence);
+                    F<uint64_t>(data[i], kPageFence) = kHiddenFence;
+                }
+                s_stagingHidden.fetch_add(1, std::memory_order_relaxed);
+            } else if (k > 0) {
+                s_stagingServedOk.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        // arm only while the set can track the page (past kRamMax pages are made as the game asks)
+        LoadStagingRamArm(LoadStagingRamActive() && loading == 1 && g_ram.n < kRamMax);
+    }
     const int before = Num(pool);
     const int freeBefore = stats ? FreeNow(pool) : -1;
     const uint64_t t0 = Now();
     void* const page = Request()(pool);
     const uint64_t t1 = Now();
-    if (Num(pool) != before) {  // served from the list (the scan removed it)
+    const bool servedNow = Num(pool) != before;
+    if (staging) {
+        const bool moved = LoadStagingRamTakeMoved();
+        for (int i = 0; i < hidden; ++i) F<uint64_t>(hiddenPages[i], kPageFence) = fences[i];
+        if (moved && !servedNow && page) g_ram.Add(page);
+        LoadStagingRamSetPages(g_ram.n);
+    }
+    if (servedNow) {  // served from the list (the scan removed it)
         s_served.fetch_add(1, std::memory_order_relaxed);
         if (stats) NoteFree(freeBefore);
         return page;
@@ -262,6 +407,10 @@ extern "C" void* UploadPageRequestHook(void* pool)
     const uint64_t us = Us(t1 - t0);
     g_lastCreate.store(t1, std::memory_order_relaxed);
     s_created.fetch_add(1, std::memory_order_relaxed);
+    if (LoadingScreenNow() != 1) {  // in play: the S-083 kind (made under the lock while the player plays)
+        s_createdPlay.fetch_add(1, std::memory_order_relaxed);
+        s_createdPlayUs.fetch_add(us, std::memory_order_relaxed);
+    }
     s_createdUs.fetch_add(us, std::memory_order_relaxed);
     Max(s_createdMaxUs, us);
     if (stats) {
@@ -324,7 +473,7 @@ uint32_t Work()
     int why = 0;
     const bool make = UploadPagePreGrowDecide(g_on.load(std::memory_order_relaxed), g_testMode ? g_testKept : UploadPagesKeptNow(),
                                               g_testMode ? g_testMin : UploadMinPagesNow(),
-                                              g_target.load(std::memory_order_relaxed), num, LoadingScreenNow(),
+                                              g_target.load(std::memory_order_relaxed), num - LoadStagingRamPages(), LoadingScreenNow(),
                                               g_tight.load(std::memory_order_relaxed), lastCreate ? sinceCreate : ~0ull, sinceMade,
                                               g_quietMs.load(std::memory_order_relaxed), &retry, &why);
     if (why == 1) s_skipLoading.fetch_add(1, std::memory_order_relaxed);
@@ -541,6 +690,14 @@ void LogUploadPageStats()
             static_cast<unsigned long long>(made), mUs / 1000.0, mMax / 1000.0, lockMax / 1000.0, num, fMin, fMax, UploadMinPagesNow(),
             static_cast<unsigned long long>(skL), static_cast<unsigned long long>(skT), static_cast<unsigned long long>(skQ),
             other ? "; another device's allocator seen (left alone)" : "");
+    {
+        const uint64_t cp = s_createdPlay.exchange(0), cpUs = s_createdPlayUs.exchange(0), sh = s_stagingHidden.exchange(0),
+                       so = s_stagingServedOk.exchange(0);
+        if (cp || sh || so)
+            Log("[upage] in play: %llu pages created on demand (%.1f ms); LoadStagingRam: our pages kept out of %llu scans, left to %llu "
+                "scans with no free video-memory page",
+                static_cast<unsigned long long>(cp), cpUs / 1000.0, static_cast<unsigned long long>(sh), static_cast<unsigned long long>(so));
+    }
     // bursts: the finished ones, and the current one once 200 ms have passed
     Burst out[kRing + 1];
     int n = 0;
@@ -600,4 +757,82 @@ void UploadPageAheadTestAge(uint64_t ms)  // as if the last creation / our last 
     if (g_lastMade) g_lastMade = now > back ? now - back : 1;
 }
 
+// Self-test of the probe's LoadStagingRam part on a fake pool (the game's page layout; the fake scan serves the first page with
+// refs 1 and fence <= 1000 and removes it from the list, else makes a page): hide above the floor while a video-memory page is
+// free, leave our pages to the scan when none is, nothing at the floor; fences restored; our pages at the front.
+namespace {
+struct TPage { uint32_t size, pad; int32_t* buf; uint32_t next, pad2; void* data; uint64_t fence; };
+int32_t t_bufs[8][4];
+TPage t_pages[8];
+void* t_list[16];
+alignas(16) uint8_t t_pool[0x100];
+TPage t_new;
+void* TestScan(void* pool)
+{
+    void** data = F<void**>(pool, kPoolData);
+    int32_t& num = F<int32_t>(pool, kPoolNum);
+    for (int i = 0; i < num; ++i) {
+        auto* p = static_cast<TPage*>(data[i]);
+        if (p->buf[2] == 1 && p->fence <= 1000) {
+            for (int j = i + 1; j < num; ++j) data[j - 1] = data[j];
+            --num;
+            return p;
+        }
+    }
+    return &t_new;
+}
+}  // namespace
+bool StagingTestProbe()
+{
+    static_assert(offsetof(TPage, buf) == kPageBuffer && offsetof(TPage, fence) == kPageFence, "page layout");
+    const RequestFn oldReq = g_testRequest;
+    const bool oldMode = g_testMode;
+    const int oldMin = g_testMin;
+    void* const oldPool = g_pool.load();
+    bool ok = true;
+    auto setup = [&](int n, uint64_t localFence) {
+        memset(t_pool, 0, sizeof t_pool);
+        F<void**>(t_pool, kPoolData) = t_list;
+        F<int32_t>(t_pool, kPoolNum) = n;
+        F<int32_t>(t_pool, kPoolNum + 4) = 16;
+        g_ram = RamSet{};
+        for (int i = 0; i < n; ++i) {
+            t_bufs[i][2] = 1;  // refs at +8
+            t_pages[i] = {4u << 20, 0, reinterpret_cast<int32_t*>(t_bufs[i]), 0, 0, nullptr, (i == 3 || i == 4) ? 0ull : localFence};
+            t_list[i] = &t_pages[i];
+        }
+        // our pages: list slots 3 and 4 (fence 0: free)
+        g_ram.Add(&t_pages[3]);
+        g_ram.Add(&t_pages[4]);
+    };
+    g_testRequest = &TestScan;
+    g_testMode = true;
+    g_testDone = 1000;
+    g_testMin = 3;
+    g_pool.store(t_pool);
+    // 1: above the floor, a free video-memory page: ours hidden, a video-memory page served, ours at the front, fences restored
+    setup(6, 0);
+    void* p = UploadPageRequestHook(t_pool);
+    ok = ok && p == &t_pages[0] && t_list[0] == &t_pages[3] && t_list[1] == &t_pages[4] && t_pages[3].fence == 0 && t_pages[4].fence == 0 &&
+         F<int32_t>(t_pool, kPoolNum) == 5;
+    // 2: no free video-memory page: the scan serves ours (no new page made under the lock)
+    setup(6, 5000);
+    p = UploadPageRequestHook(t_pool);
+    ok = ok && p == &t_pages[3] && t_pages[4].fence == 0 && F<int32_t>(t_pool, kPoolNum) == 5;
+    // 3: at the floor: nothing hidden, the list's order kept
+    g_testMin = 6;
+    setup(6, 5000);
+    p = UploadPageRequestHook(t_pool);
+    ok = ok && p == &t_pages[3] && t_list[0] == &t_pages[0];
+    g_ram = RamSet{};
+    LoadStagingRamSetPages(0);
+    g_testRequest = oldReq;
+    g_testMode = oldMode;
+    g_testMin = oldMin;
+    g_testDone = ~0ull;
+    g_pool.store(oldPool);
+    return ok;
+}
+
 }  // namespace opf
+

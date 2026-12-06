@@ -2042,7 +2042,7 @@ leaves the driver's swap chain (provider id bit 31) at its own pacing and sets S
 
 [Explanation](how-it-works.md#framegencamerainfo).
 
-**Verification.** The self-test checks the call site and view offsets, valid and invalid camera matrices, the off switch, the injected call and a pass-through export counter. Every frame is checked before camera data is attached; the log counts calls that reached AMD's library. `FrameGenCameraInfo=1` is on by default and acts with AMD's FSR 3.1.4 DLL; the game's own FSR 3.1.0 DLL ignores the data. See [the README](../README.md#optional-amd-ml-frame-generation-radeon-rx-9000). No generated-image quality difference or frame-rate gain has been measured; the frames rendered by the game itself are unchanged.
+**Verification.** The self-test checks the call site and view offsets, valid and invalid camera matrices, the off switch, the injected call and a pass-through export counter. Every frame is checked before camera data is attached; the log counts calls that reached AMD's library. `FrameGenCameraInfo=1` is on by default and acts with AMD's FSR 3.1.4 DLL; the game's own FSR 3.1.0 DLL ignores the data. See [the guide](guide.md#optional-amd-ml-frame-generation-radeon-rx-9000). No generated-image quality difference or frame-rate gain has been measured; the frames rendered by the game itself are unchanged.
 
 ## Crash and bug fixes
 
@@ -2616,7 +2616,7 @@ and ranks the windows (per benchmark scene with `--run`).
 
 | Idea | What it gave | Why it is not in the fix |
 |---|---|---|
-| Bundling AMD's signed FSR 3.1.4 DLL | Enables the driver's ML frame generation upgrade on Radeon RX 9000; no frame-rate gain measured against the game's own frame generation | AMD's 6.7 MB file is an optional, separate download: see [the README](../README.md#optional-amd-ml-frame-generation-radeon-rx-9000). The mod supplies camera information, pacing tuning and the crash guard |
+| Bundling AMD's signed FSR 3.1.4 DLL | Enables the driver's ML frame generation upgrade on Radeon RX 9000; no frame-rate gain measured against the game's own frame generation | AMD's 6.7 MB file is an optional, separate download: see [the guide](guide.md#optional-amd-ml-frame-generation-radeon-rx-9000). The mod supplies camera information, pacing tuning and the crash guard |
 | Patching AMD's frame generation busy-waits (presenter QPC loop, fence spins) | two external spinning threads cost FG-off runs ~0 fps in Cheydinhal at 4K (chapel -4) | not where the frame rate goes in these views |
 | `r.FidelityFX.FI.UIMode 1` (HUD extracted instead of redrawn for generated frames) | FG-on Cheydinhal views within noise (the benchmark camera has no HUD) | no measured gain; can show HUD artefacts on generated frames |
 | `p.Chaos.EnableAsyncInitBody=0` (the game ships 1) | Echo Mine walk at 4K: AddToWorld and physics-state samples about doubled, worst present 41 ms | the game's own setting is already the better one |

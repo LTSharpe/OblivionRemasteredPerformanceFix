@@ -26,8 +26,19 @@ Config LoadConfig(const wchar_t* iniPath)
         get(L"Fixes", L"PrepareCollisionBehindLoadingScreen", c.prepareCollisionBehindLoadingScreen) != 0;
     c.editorIdLookupGuard = get(L"Fixes", L"NameLookupCrashGuard", c.editorIdLookupGuard) != 0;
     c.trapCrashGuard = get(L"Fixes", L"TrapCrashGuard", c.trapCrashGuard) != 0;
+    c.horseFadeCrashGuard = get(L"Fixes", L"HorseFadeCrashGuard", c.horseFadeCrashGuard) != 0;
+    c.starlightWorldChangeFix = get(L"Fixes", L"StarlightWorldChangeFix", c.starlightWorldChangeFix) != 0;
+    c.starlightLoadFix = get(L"Fixes", L"StarlightLoadFix", c.starlightLoadFix) != 0;
+    c.persuasionSubtitleFix = get(L"Fixes", L"PersuasionSubtitleFix", c.persuasionSubtitleFix) != 0;
+    c.taskMapReadGuard = get(L"Fixes", L"TaskMapReadGuard", c.taskMapReadGuard) != 0;
+    c.pairedRefLoadedGuard = get(L"Fixes", L"PairedRefLoadedGuard", c.pairedRefLoadedGuard) != 0;
+    c.padBluetoothFix = get(L"Fixes", L"PadBluetoothFix", c.padBluetoothFix) != 0;
+    c.riddenHorseRemovalFix = get(L"Fixes", L"RiddenHorseRemovalFix", c.riddenHorseRemovalFix) != 0;
+    c.dialogueSubtitlesSettingFix = get(L"Fixes", L"DialogueSubtitlesSettingFix", c.dialogueSubtitlesSettingFix) != 0;
+    c.effectShaderAfterLoadFix = get(L"Fixes", L"EffectShaderAfterLoadFix", c.effectShaderAfterLoadFix) != 0;
     c.bowSneakAttackFix = get(L"Fixes", L"BowSneakAttackFix", c.bowSneakAttackFix) != 0;
     c.stuckEffectLookFix = get(L"Fixes", L"StuckEffectLookFix", c.stuckEffectLookFix) != 0;
+    c.gateParentStateFix = get(L"Fixes", L"GateParentStateFix", c.gateParentStateFix) != 0;
     c.worldSoundPositionFix = get(L"Fixes", L"WorldSoundPositionFix", c.worldSoundPositionFix) != 0;
     c.arrowHitSoundFix = get(L"Fixes", L"ArrowHitSoundFix", c.arrowHitSoundFix) != 0;
     c.pairReleaseOnce = get(L"Fixes", L"PairReleaseOnce", c.pairReleaseOnce);
@@ -42,6 +53,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.frameGenAsyncCompute = get(L"Fixes", L"FrameGenAsyncCompute", c.frameGenAsyncCompute) != 0;
     c.frameGenCameraInfo = get(L"Fixes", L"FrameGenCameraInfo", c.frameGenCameraInfo) != 0;
     c.frameGenPacingTuning = get(L"Fixes", L"FrameGenPacingTuning", c.frameGenPacingTuning);
+    c.frameGenOffRaceFix = get(L"Fixes", L"FrameGenOffRaceFix", c.frameGenOffRaceFix) != 0;
     c.displayModeCache = get(L"Fixes", L"DisplayModeCache", c.displayModeCache) != 0;
     c.monitorNativeFromWindows = get(L"Fixes", L"MonitorNativeFromWindows", c.monitorNativeFromWindows) != 0;
     c.fullscreenAllResolutions = get(L"Fixes", L"FullscreenAllResolutions", c.fullscreenAllResolutions) != 0;
@@ -135,7 +147,12 @@ Config LoadConfig(const wchar_t* iniPath)
     c.headCancelNoWait = get(L"Fixes", L"HeadCancelNoWait", c.headCancelNoWait) != 0 ? 1 : 0;
     c.riderBindGuard = get(L"Fixes", L"RiderBindGuard", c.riderBindGuard) != 0;
     c.furnitureStandUpFix = get(L"Fixes", L"FurnitureStandUpFix", c.furnitureStandUpFix) != 0;
+    c.armsAfterSwimFix = get(L"Fixes", L"ArmsAfterSwimFix", c.armsAfterSwimFix) != 0;
     c.weaponCameraStateFix = get(L"Fixes", L"WeaponCameraStateFix", c.weaponCameraStateFix) != 0;
+    c.compassMountedHeadingFix = get(L"Fixes", L"CompassMountedHeadingFix", c.compassMountedHeadingFix) != 0;
+    c.horseTurnDeadBand = get(L"Fixes", L"HorseTurnDeadBand", c.horseTurnDeadBand);
+    c.horseTurnDeadBandRead = c.horseTurnDeadBand;  // logged by NoteHorseTurnDeadBandIni when out of range
+    if (c.horseTurnDeadBand < 0 || c.horseTurnDeadBand > 10) c.horseTurnDeadBand = 0;
     c.inventoryScriptWalkFix = get(L"Fixes", L"InventoryScriptWalkFix", c.inventoryScriptWalkFix) != 0;
     c.invWalkWatch = get(L"Fixes", L"InvWalkWatch", c.invWalkWatch);
     c.invWalkRepro = get(L"Fixes", L"InvWalkRepro", c.invWalkRepro);
@@ -151,6 +168,11 @@ Config LoadConfig(const wchar_t* iniPath)
         const int v = get(L"Fixes", L"TopicSort", c.topicSort);
         c.topicSort = v == 1 ? 1 : 0;
     }
+    {
+        const int a = get(L"Fixes", L"FormCastCache", c.formCastCache), b = get(L"Fixes", L"OwnerScanHint", c.ownerScanHint);
+        c.formCastCache = a == 1 ? 1 : 0;
+        c.ownerScanHint = b == 1 ? 1 : 0;
+    }
     c.powerAttackAnimKeep = get(L"Fixes", L"PowerAttackAnimKeep", c.powerAttackAnimKeep) != 0 ? 1 : 0;
     c.instanceBufferFloor = get(L"Fixes", L"InstanceBufferFloor", c.instanceBufferFloor);
     c.npcBodiesOneLock = get(L"Fixes", L"NpcBodiesOneLock", c.npcBodiesOneLock);
@@ -160,6 +182,7 @@ Config LoadConfig(const wchar_t* iniPath)
         const int v = get(L"Fixes", L"UnfreezeClothSkip", c.unfreezeClothSkip);
         c.unfreezeClothSkip = v != 0 ? 1 : 0;
     }
+    c.unfreezeClothCarry = get(L"Fixes", L"UnfreezeClothCarry", c.unfreezeClothCarry) != 0 ? 1 : 0;
     c.equipRefreshOneSpawn = get(L"Fixes", L"EquipRefreshOneSpawn", c.equipRefreshOneSpawn) != 0 ? 1 : 0;
     c.equipRefreshKeepActor = get(L"Fixes", L"EquipRefreshKeepActor", c.equipRefreshKeepActor) != 0 ? 1 : 0;
     {
@@ -192,6 +215,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.uploadPageStats = get(L"Fixes", L"UploadPageStats", c.uploadPageStats) != 0 ? 1 : 0;  // hidden
     c.uploadPageScreenRelease = get(L"Fixes", L"UploadPageScreenRelease", c.uploadPageScreenRelease) != 0 ? 1 : 0;  // s083build
     c.uploadPageScreenReleaseMs = get(L"Fixes", L"UploadPageScreenReleaseMs", c.uploadPageScreenReleaseMs);  // hidden
+    c.loadStagingRam = get(L"Fixes", L"LoadStagingRam", c.loadStagingRam) != 0 ? 1 : 0;  // loadpeak
     c.rayTracingBuildBatch = get(L"Fixes", L"RayTracingBuildBatch", c.rayTracingBuildBatch) != 0;
     c.waterCaptureFsrSkip = get(L"Fixes", L"WaterCaptureFsrSkip", c.waterCaptureFsrSkip) != 0;
     c.waterCaptureNoRhiFlush = get(L"Fixes", L"WaterCaptureNoRhiFlush", c.waterCaptureNoRhiFlush) != 0;
@@ -225,6 +249,8 @@ Config LoadConfig(const wchar_t* iniPath)
     c.physAnimNoEmptyLock = get(L"Fixes", L"PhysAnimNoEmptyLock", c.physAnimNoEmptyLock) != 0;
     c.rigTraceReuse = get(L"Fixes", L"RigTraceReuse", c.rigTraceReuse);
     if (c.rigTraceReuse < 0 || c.rigTraceReuse > 2) c.rigTraceReuse = 1;  // 0 off, 1 on, 2 verify; anything else = on
+    c.waterLineGate = get(L"Fixes", L"WaterLineGate", c.waterLineGate);
+    if (c.waterLineGate < 0 || c.waterLineGate > 2) c.waterLineGate = 0;  // 0 off, 1 on, 2 check only; anything else = off
     c.rigImportTemplate = get(L"Fixes", L"RigImportTemplate", c.rigImportTemplate);  // 0 off, else on (lab: 2 verify)
     c.perceptionLosPrefetch = get(L"Fixes", L"PerceptionLosPrefetch", c.perceptionLosPrefetch);
     if (c.perceptionLosPrefetch < 0 || c.perceptionLosPrefetch > 2) c.perceptionLosPrefetch = 0;  // 0 off, 1 on, 2 verify; else off
@@ -257,6 +283,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.hitchLedgerMs = get(L"Fixes", L"HitchLedgerMs", c.hitchLedgerMs);
     c.hitchLedgerTickSplit = get(L"Fixes", L"HitchLedgerTickSplit", c.hitchLedgerTickSplit) != 0;
     c.vtStreamingUploads = get(L"Fixes", L"VtStreamingUploads", c.vtStreamingUploads);
+    c.foliageDetailTrim = get(L"Fixes", L"FoliageDetailTrim", c.foliageDetailTrim);
     c.doorDiag = get(L"Fixes", L"DoorDiag", c.doorDiag) != 0;
     c.doorDiagEarlyStream = get(L"Fixes", L"DoorDiagEarlyStream", c.doorDiagEarlyStream) != 0;
     c.fadeVtFlushSkip = get(L"Fixes", L"FadeVtFlushSkip", c.fadeVtFlushSkip) != 0;
@@ -288,6 +315,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.pacingGateFadeHoldMs = get(L"Fixes", L"PacingGateFadeHoldMs", c.pacingGateFadeHoldMs);
     c.pacingGateShownHoldMs = get(L"Fixes", L"PacingGateShownHoldMs", c.pacingGateShownHoldMs);
     c.pacingGateShownHoldEnd = get(L"Fixes", L"PacingGateShownHoldEnd", c.pacingGateShownHoldEnd);
+    c.pacingGateDueHold = get(L"Fixes", L"PacingGateDueHold", c.pacingGateDueHold);
     c.pacingGateCalmMs = get(L"Fixes", L"PacingGateCalmMs", c.pacingGateCalmMs);
     c.pacingGateNearM = get(L"Fixes", L"PacingGateNearM", c.pacingGateNearM);
     c.fadeInUnseen = get(L"Fixes", L"FadeInUnseen", c.fadeInUnseen);
@@ -306,6 +334,7 @@ Config LoadConfig(const wchar_t* iniPath)
     if (c.createAheadPool > 32) c.createAheadPool = 32;
     if (c.createAheadPool > 0 && c.createAheadPool < 12) c.createAheadPool = 12;
     c.createAheadLevelled = get(L"Fixes", L"CreateAheadLevelled", c.createAheadLevelled) != 0 ? 1 : 0;
+    c.createAheadMenuKeep = get(L"Fixes", L"CreateAheadMenuKeep", c.createAheadMenuKeep) != 0 ? 1 : 0;
     c.createAheadDueMs = get(L"Fixes", L"CreateAheadDueMs", c.createAheadDueMs);
     if (c.createAheadDueMs < 0) c.createAheadDueMs = 0;
     if (c.createAheadDueMs > 0 && c.createAheadDueMs < 18) c.createAheadDueMs = 18;

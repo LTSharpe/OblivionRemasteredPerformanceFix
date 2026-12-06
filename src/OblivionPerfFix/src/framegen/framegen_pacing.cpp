@@ -32,6 +32,7 @@
 #include "common.h"
 
 #include <windows.h>
+#include <intrin.h>
 
 #include <atomic>
 #include <cstdint>
@@ -92,6 +93,8 @@ int g_applied = 0;               // the tuning set last configured on it (0 = no
 bool g_driverChain = false;      // under g_lock: the remembered context is Adrenalin's driver swap chain (provider id bit 31)
 bool g_driverLogged = false;     // under g_lock: "kept the driver's own pacing" logged for this context
 std::atomic<int> g_mode{0};
+// allowAsyncWorkloads of the last frame generation configure AMD accepted on this swap chain; -1 unknown (diagnostics)
+std::atomic<int> g_queueAsync{-1};
 std::atomic<bool> g_unsupportedLogged{false};
 std::atomic<uint64_t> s_contexts{0}, s_configured{0}, s_failed{0}, s_providerLines{0};
 bool (*g_supported)() = nullptr;  // self-test override
@@ -228,6 +231,7 @@ uint32_t CreateHook(void** context, ApiHeader* desc, const void* memCb)
     const bool driver = r == 0 && context && *context && LogProvider(*context, type);
     if (r != 0 || !swapChain || !context || !*context) return r;
     s_contexts.fetch_add(1, std::memory_order_relaxed);
+    g_queueAsync = -1;  // a new swap chain; its generation queue is learnt from its first accepted configure
     AcquireSRWLockExclusive(&g_lock);
     g_context = *context;
     g_applied = 0;
@@ -245,6 +249,7 @@ uint32_t DestroyHook(void** context, const void* memCb)
 {
     AcquireSRWLockExclusive(&g_lock);
     if (context && *context && *context == g_context) {
+        g_queueAsync = -1;
         g_context = nullptr;
         g_applied = 0;
         g_driverChain = false;
@@ -335,12 +340,93 @@ std::atomic<bool> g_configureWatched{false};
 constexpr uint32_t kConfigureEnabled = 56;  // ffxConfigureDescFrameGeneration::frameGenerationEnabled (bool; SDK 1.1 and 2.x headers)
 constexpr uint32_t kSwitchesLogged = 12;
 
+// ---- FrameGenOffRaceFix (S-076): a frame generation "on" that overlaps an "off" from another thread is not passed on ----
+// The game's FSR plugin configures frame generation from two threads: the RHI thread sends an "on" configure for every frame it
+// hands over (exe+0x40884B7, build 19115871), the render thread sends "off" when the game stops generating (loading screens,
+// doors, the main menu; exe+0x409A1B4). AMD's library serializes the two, so an "on" that the RHI thread sent while the render
+// thread's "off" was still inside AMD's code is applied AFTER it and turns generation on again behind the game's back. In our
+// repro (fgqueue, 2026-12-01: the game's FSR 3.1.0 DLL, AllowAsyncWorkloads 1, 4K FG, IC Market doors then the main menu) the
+// one such overlap in ~140 off/on pairs came a few milliseconds before the render thread's next "off" stuck for ever in AMD's
+// wait for the game fence (the S-076 hang record). With the key on, frame generation configures are passed to AMD one at a time
+// in the order they reach us, and an "on" that overlapped an "off" (the "off" entered first, or was applied while the "on" waited
+// its turn) returns OK without reaching AMD: the "off" wins, as the render thread meant. The RHI thread sends "on" again with the
+// next frame if the game still generates, so at most one frame starts generation one frame later. "Off" configures and every
+// other call pass as before. AMD's struct (ffxConfigureDescFrameGeneration, 144 bytes, type 0x20002) is the same in every SDK
+// since 1.1.0: frameGenerationEnabled at +56, allowAsyncWorkloads at +57, swapChain at +16, frameID at +136.
+constexpr uint32_t kConfigureAllowAsync = 57;
+std::atomic<bool> g_raceFix{false};
+SRWLOCK g_fgCfgLock = SRWLOCK_INIT;          // with the key on: one frame generation configure inside AMD at a time
+std::atomic<int> g_offPending{0};            // "off" configures entered and not yet returned
+std::atomic<int> g_cfgWaiters{0};            // configures waiting for g_fgCfgLock (self-test)
+thread_local bool t_inFgConfigure = false;   // a configure of this thread is inside the hook: a nested one passes straight on
+std::atomic<uint64_t> g_offApplied{0};       // "off" configures AMD returned from
+std::atomic<uint64_t> s_offSeen{0}, s_overlapOn{0}, s_droppedOn{0}, s_queueChanges{0};
+// for the hang record: the thread inside AMD's frame generation configure, since when, the game's call site, on/off
+std::atomic<uint32_t> g_cfgTid{0};
+std::atomic<uint64_t> g_cfgSince{0};
+std::atomic<uintptr_t> g_cfgCaller{0};
+std::atomic<int> g_cfgOn{0};
+
+uint64_t QpcNow()
+{
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return static_cast<uint64_t>(t.QuadPart);
+}
+
+// Everything a frame generation configure holds, given back in one place (also when a C++ exception unwinds through the hook):
+// the hang record's slot, the "off" applied / pending counts, the lock, the re-entrancy flag.
+struct FgCfgScope {
+    bool off = false, locked = false, slot = false, active = true;
+    void Done()
+    {
+        if (!active) return;
+        active = false;
+        if (slot) g_cfgTid.store(0, std::memory_order_release);
+        if (off) g_offApplied.fetch_add(1);
+        if (locked) ReleaseSRWLockExclusive(&g_fgCfgLock);
+        if (off) g_offPending.fetch_sub(1);
+        t_inFgConfigure = false;
+    }
+    ~FgCfgScope() { Done(); }
+};
+
 uint32_t ConfigureHook(void** context, const ApiHeader* desc)
 {
     const bool fg = desc && desc->type == kTypeFgConfigure;
     NoteOrder(desc ? desc->type : 0, desc);
     if (!fg) return g_configureNext.load(std::memory_order_relaxed)(context, desc);
-    const int on = reinterpret_cast<const uint8_t*>(desc)[kConfigureEnabled] ? 1 : 0;
+    if (t_inFgConfigure) return g_configureNext.load(std::memory_order_relaxed)(context, desc);  // nested on this thread: as is
+    FgCfgScope scope;
+    t_inFgConfigure = true;
+    const auto* raw = reinterpret_cast<const uint8_t*>(desc);
+    const int on = raw[kConfigureEnabled] ? 1 : 0;
+    const uint8_t asyncIn = raw[kConfigureAllowAsync];
+    const uintptr_t caller = reinterpret_cast<uintptr_t>(_ReturnAddress());
+    const bool fix = g_raceFix.load(std::memory_order_relaxed);
+    if (!on) {
+        s_offSeen.fetch_add(1, std::memory_order_relaxed);
+        g_offPending.fetch_add(1);
+        scope.off = true;
+    }
+    const uint64_t offSeq0 = g_offApplied.load();
+    if (fix) {
+        g_cfgWaiters.fetch_add(1);
+        AcquireSRWLockExclusive(&g_fgCfgLock);
+        g_cfgWaiters.fetch_sub(1);
+        scope.locked = true;
+    }
+    // an "on" overlaps an "off" when an "off" is inside (or waiting) now, or was applied since this "on" arrived
+    const bool overlap = on && (g_offPending.load() > 0 || g_offApplied.load() != offSeq0);
+    if (overlap) s_overlapOn.fetch_add(1, std::memory_order_relaxed);
+    if (overlap && fix) {
+        scope.Done();
+        const uint64_t n = s_droppedOn.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 5 || (n & (n - 1)) == 0)
+            Log("[fgrace] frame generation \"on\" from thread %lu came while the game's \"off\" was being applied: not passed to AMD, "
+                "the \"off\" stays (%llu so far)", GetCurrentThreadId(), static_cast<unsigned long long>(n));
+        return 0;  // FFX_API_RETURN_OK
+    }
     const auto note = [&](int was) {
         if (was == on) return;
         const uint32_t n = g_fgSwitches.fetch_add(1) + 1;
@@ -350,10 +436,28 @@ uint32_t ConfigureHook(void** context, const ApiHeader* desc)
     };
     g_fgInConfigure.fetch_add(1);  // before the state: "quiet" is never seen while a configure turns generation on
     if (on) note(g_fgEnabled.exchange(1));  // "on" counts from the entry: it can't be missed
+    const uint64_t t0 = QpcNow();
+    const uint32_t me = GetCurrentThreadId();
+    uint32_t none = 0;
+    const bool slot = g_cfgTid.compare_exchange_strong(none, me);  // the first one inside is the one the hang record names
+    scope.slot = slot;
+    if (slot) {
+        g_cfgCaller.store(caller, std::memory_order_relaxed);
+        g_cfgOn.store(on, std::memory_order_relaxed);
+        g_cfgSince.store(t0, std::memory_order_relaxed);
+    }
     const uint32_t r = g_configureNext.load(std::memory_order_relaxed)(context, desc);
+    scope.Done();
+    // which queue AMD's swap chain generates on (allowAsyncWorkloads of the last accepted configure): counted, diagnostics only
+    if (r == 0 && asyncIn <= 1) {
+        const int was = g_queueAsync.exchange(asyncIn);
+        if (was >= 0 && was != asyncIn) s_queueChanges.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_queueAsync = -1;
+    }
     if (!on) {
         if (r == 0) note(g_fgEnabled.exchange(0));  // "off" counts only when AMD's configure returned OK (FFX_API_RETURN_OK)
-        else { int none = -1; g_fgEnabled.compare_exchange_strong(none, 1); }  // a failed "off": AMD may still be on, so not quiet
+        else { int none2 = -1; g_fgEnabled.compare_exchange_strong(none2, 1); }  // a failed "off": AMD may still be on, so not quiet
     }
     g_fgInConfigure.fetch_sub(1);
     return r;
@@ -429,6 +533,7 @@ bool HookLibrary(uint8_t* base, uint32_t sizeOfImage)
     const bool ok2 = Redirect(base, stubs + 16, destroy, reinterpret_cast<const void*>(&DestroyHook));
     const bool ok3 = Redirect(base, stubs + 32, configure, reinterpret_cast<const void*>(&ConfigureHook));
     g_configureWatched = ok3;
+    if (!ok3) Log("[fgrace] ffxConfigure not redirected: FrameGenOffRaceFix does nothing (frame generation configures pass as the game sends them)");
     const bool ok4 = dispatch && Redirect(base, stubs + 48, dispatch, reinterpret_cast<const void*>(&DispatchHook));
     VirtualProtect(stubs, 64, PAGE_EXECUTE_READ, &old);
     FlushInstructionCache(GetCurrentProcess(), stubs, 64);
@@ -464,6 +569,66 @@ int FrameGenPresentsQuiet()
     return g_fgEnabled.load() != 1 && g_fgInConfigure.load() == 0 ? 1 : 0;
 }
 uint32_t FrameGenSwitches() { return g_fgSwitches.load(); }
+
+bool FrameGenOffRaceFixOn() { return g_raceFix.load(); }
+void SetFrameGenOffRaceFix(bool enabled)
+{
+    static std::atomic<bool> started{false};
+    const bool first = !started.exchange(true);
+    if (g_raceFix.exchange(enabled) == enabled && !first) return;
+    if (first && !enabled) return;  // start-up with the key off: main.cpp logs that
+    Log("[fgrace] FrameGenOffRaceFix %s %s%s", first ? "is" : "switched",
+        enabled ? "on: frame generation configures reach AMD one at a time; an \"on\" overlapping the game's \"off\" is not passed on"
+                : "off: frame generation configures pass to AMD as the game sends them",
+        g_configureWatched.load() ? "" : " (AMD's ffxConfigure is not watched yet: it takes effect once the library is loaded at start-up)");
+}
+void LogFrameGenOffRaceFixStats()
+{
+    static uint64_t logged = ~0ull;
+    const uint64_t off = s_offSeen.load(), overlap = s_overlapOn.load(), dropped = s_droppedOn.load(), changes = s_queueChanges.load();
+    if (off + overlap + dropped + changes == logged) return;
+    logged = off + overlap + dropped + changes;
+    Log("[fgrace] frame generation \"off\" configures %llu; \"on\" configures overlapping an \"off\" %llu, not passed on %llu; "
+        "generation queue changes %llu (FrameGenOffRaceFix %s)",
+        static_cast<unsigned long long>(off), static_cast<unsigned long long>(overlap), static_cast<unsigned long long>(dropped),
+        static_cast<unsigned long long>(changes), g_raceFix.load() ? "on" : "off");
+}
+bool FrameGenConfigureInside(uint32_t* tid, uint64_t* sinceQpc, uintptr_t* caller, int* on)
+{
+    const uint32_t t = g_cfgTid.load(std::memory_order_acquire);
+    if (!t) return false;
+    *tid = t;
+    *sinceQpc = g_cfgSince.load(std::memory_order_relaxed);
+    *caller = g_cfgCaller.load(std::memory_order_relaxed);
+    *on = g_cfgOn.load(std::memory_order_relaxed);
+    return true;
+}
+FrameGenRaceCounters FrameGenRaceTestCounters()
+{
+    FrameGenRaceCounters c;
+    c.offSeen = s_offSeen.load();
+    c.overlap = s_overlapOn.load();
+    c.dropped = s_droppedOn.load();
+    c.changes = s_queueChanges.load();
+    c.offPending = g_offPending.load();
+    c.waiters = g_cfgWaiters.load();
+    return c;
+}
+void FrameGenRaceTestReset()
+{
+    g_queueAsync = -1;
+    s_offSeen = 0;
+    s_overlapOn = 0;
+    s_droppedOn = 0;
+    s_queueChanges = 0;
+}
+void FrameGenConfigureTestInside(uint32_t tid, uint64_t sinceQpc, uintptr_t caller, int on)
+{
+    g_cfgCaller = caller;
+    g_cfgOn = on;
+    g_cfgSince = sinceQpc;
+    g_cfgTid = tid;
+}
 
 FsrLibraryInfo DescribeFsrLibrary(const void* module)
 {

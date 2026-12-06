@@ -410,6 +410,7 @@ struct State {
     std::atomic<int> gateHoldUs{0};         // PacingGateFadeHoldMs: the fade hold (lab, 0 = off; rev96e B1)
     std::atomic<int> gateCalmUs{17000};     // PacingGateCalmMs: a held unit may run on a frame whose own time stays below it (0 = off)
     std::atomic<int> gateNearCm{10000};     // PacingGateNearM: an actor nearer than this is not held by the gate (game units)
+    std::atomic<int> gateDueHold{0};        // PacingGateDueHold: soft-due units past the frame's spread rate keep waiting (0 = off)
     uint64_t gateHeavyFrame = ~0ull;        // the frame a held unit last ran for room (fit or calm): one heavy unit a frame
     int gateFrameCalm = 0, gateFrameU = 0, gateFrameKey0 = 0;  // this frame (lab line): calm runs, runs of units not held, key-0 drains
     uint64_t gateFrameOldest = 0;           // this frame (lab line): the oldest held unit's age
@@ -867,7 +868,7 @@ constexpr size_t kCompTimeAt = 63, kCompLastAt = 78;
 // that chain). The verdict per UClass is cached (64-bit entries: the class pointer with the verdict in bit 0). -1: not known
 // (the actor class not learnt yet, or an implausible class pointer): the caller reads as before.
 constexpr uint32_t kObjClassPtr = 0x10, kStructSuperPtr = 0x40;
-const uint8_t* g_actorClass = nullptr;
+std::atomic<const uint8_t*> g_actorClass{nullptr};  // relaxed: one value once learnt (AActor's class), any thread
 std::atomic<uint64_t> g_classVerdict[512];
 bool g_alFaulted = false;  // the last ActorLocationGuarded call faulted (self-test)
 
@@ -879,7 +880,8 @@ inline bool PlausiblePtr(const uint8_t* p)
 
 int ClassIsActor(const uint8_t* obj)
 {
-    if (!g_actorClass) return -1;
+    const uint8_t* const actorClass = g_actorClass.load(std::memory_order_relaxed);
+    if (!actorClass) return -1;
     const uint8_t* const cls = *reinterpret_cast<const uint8_t* const*>(obj + kObjClassPtr);
     if (!PlausiblePtr(cls)) return -1;
     const uint64_t key = reinterpret_cast<uint64_t>(cls);
@@ -892,7 +894,7 @@ int ClassIsActor(const uint8_t* obj)
     int actor = 0;
     const uint8_t* c = cls;
     for (int depth = 0; c && depth < 32; ++depth) {
-        if (c == g_actorClass) { actor = 1; break; }
+        if (c == actorClass) { actor = 1; break; }
         c = *reinterpret_cast<const uint8_t* const*>(c + kStructSuperPtr);
         if (c && !PlausiblePtr(c)) return -1;
     }
@@ -911,7 +913,7 @@ void LearnActorClass(const uint8_t* actor)
     for (const uint8_t* c = *reinterpret_cast<const uint8_t* const*>(actor + kObjClassPtr); c && PlausiblePtr(c) && n < 32;
          c = *reinterpret_cast<const uint8_t* const*>(c + kStructSuperPtr))
         chain[n++] = c;
-    if (n >= 2) g_actorClass = chain[n - 2];  // chain[n - 1] = UObject's class; the one below it = AActor's
+    if (n >= 2) g_actorClass.store(chain[n - 2], std::memory_order_relaxed);  // chain[n - 1] = UObject's class; the one below it = AActor's
 }
 
 // [root + location] of an actor, if obj is one: its root component's outer is the actor itself. (Unchanged reads: with
@@ -924,13 +926,14 @@ bool ActorLocation(const uint8_t* obj, double* x, double* y, double* z)
     *x = l[0];
     *y = l[1];
     *z = l[2];
-    if (!g_actorClass) LearnActorClass(obj);
+    if (!g_actorClass.load(std::memory_order_relaxed)) LearnActorClass(obj);
     return std::isfinite(*x) && std::isfinite(*y) && std::isfinite(*z);
 }
 
 // Self-test: the old reads (before 2026-11-28) and the new path on fake objects: an actor (two classes deep), its child class,
 // a non-actor with an invalid pointer at the root offset, an actor without a root, a root whose outer is another object.
 bool ActorLocationGuarded(const uint8_t* obj, double* x, double* y, double* z);
+bool ReadPlayer(double* x, double* y, double* z);
 
 int ActorLocationSelfTest(char* why, size_t cap)
 {
@@ -971,8 +974,8 @@ int ActorLocationSelfTest(char* why, size_t cap)
             return 2;  // faulted: false
         }
     };
-    const uint8_t* const saveCls = g_actorClass;
-    g_actorClass = nullptr;
+    const uint8_t* const saveCls = g_actorClass.load(std::memory_order_relaxed);
+    g_actorClass.store(nullptr, std::memory_order_relaxed);
     for (auto& e : g_classVerdict) e.store(0);
     int bad1 = 0, faultsNew = 0, faultsOld = 0;
     const Fake* objs[] = {&actor, &pawn, &comp, &noRoot, &otherOuter};
@@ -992,16 +995,53 @@ int ActorLocationSelfTest(char* why, size_t cap)
             const bool same = (r0 == 1) == (r1 == 1) && (r0 != 1 || (ox == nx && oy == ny && oz == nz));
             bad1 += !same;
         }
-    const bool learnt = g_actorClass == actorCls.b;
+    const bool learnt = g_actorClass.load(std::memory_order_relaxed) == actorCls.b;
     const int actorVerdict = ClassIsActor(pawn.b), compVerdict = ClassIsActor(comp.b);
+    // (S-103) ReadPlayer's layout check learns the actor class from the player's pawn (fake engine getters here), so a non-actor
+    // met first afterwards is answered from its class: false, as before, without the read that faulted.
+    g_actorClass.store(nullptr, std::memory_order_relaxed);
+    for (auto& e : g_classVerdict) e.store(0);
+    static const uint8_t* s_fakePawn = nullptr;
+    static void* s_fakeEngine = nullptr;
+    s_fakePawn = pawn.b;
+    s_fakeEngine = &s_fakePawn;
+    void** const saveEngine = g.gEngine;
+    const GetWorldFn saveWorld = g.getWorld;
+    const GetPcFn savePc = g.getPc;
+    const GetPawnFn savePawn = g.getPawn;
+    const bool saveChecked = g.outerChecked, saveOk = g.outerOk;
+    g.gEngine = &s_fakeEngine;
+    g.getWorld = [](void* engine, void*) -> void* { return engine; };
+    g.getPc = [](void* world, int32_t) -> void* { return world; };
+    g.getPawn = [](void*) -> void* { return const_cast<uint8_t*>(s_fakePawn); };
+    g.outerChecked = false;
+    double px = 0, py = 0, pz = 0, cx = 0, cy = 0, cz = 0;
+    const bool playerRead = ReadPlayer(&px, &py, &pz) && px == loc[0] && py == loc[1] && pz == loc[2];
+    const bool learntFromPlayer = g.outerOk && g_actorClass.load(std::memory_order_relaxed) == actorCls.b;
+    bool nonActorFirst = true, nonActorFault = false;
+    __try {
+        nonActorFirst = ActorLocationGuarded(comp.b, &cx, &cy, &cz);
+        nonActorFault = g_alFaulted;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        nonActorFault = true;
+    }
+    g.gEngine = saveEngine;
+    g.getWorld = saveWorld;
+    g.getPc = savePc;
+    g.getPawn = savePawn;
+    g.outerChecked = saveChecked;
+    g.outerOk = saveOk;
     snprintf(why, cap, "ActorLocation: same results as the old reads on 5 fake objects x 2 rounds (%d differ), old path faulted %d times, "
-             "new path faulted %d times after the actor class was learnt (learnt %d, pawn class actor %d, component class actor %d)",
-             bad1, faultsOld, faultsNew, learnt ? 1 : 0, actorVerdict, compVerdict);
-    g_actorClass = saveCls;
+             "new path faulted %d times after the actor class was learnt (learnt %d, pawn class actor %d, component class actor %d); "
+             "player read %d learns the class %d, then a non-actor first: %d, faulted %d",
+             bad1, faultsOld, faultsNew, learnt ? 1 : 0, actorVerdict, compVerdict, playerRead ? 1 : 0, learntFromPlayer ? 1 : 0,
+             nonActorFirst ? 1 : 0, nonActorFault ? 1 : 0);
+    g_actorClass.store(saveCls, std::memory_order_relaxed);
     for (auto& e : g_classVerdict) e.store(0);
     g.rootOffset = savedRo;
     g.locationOffset = savedLo;
-    return bad1 + (faultsNew != 0) + (faultsOld == 0) + !learnt + (actorVerdict != 1) + (compVerdict != 0);
+    return bad1 + (faultsNew != 0) + (faultsOld == 0) + !learnt + (actorVerdict != 1) + (compVerdict != 0) + !playerRead +
+           !learntFromPlayer + nonActorFirst + nonActorFault;
 }
 }  // namespace
 int NpcPacingActorLocationSelfTest(char* why, size_t cap) { return ActorLocationSelfTest(why, cap); }
@@ -1044,6 +1084,10 @@ bool ReadPlayer(double* x, double* y, double* z)
             g.outerOk = *reinterpret_cast<const uint8_t* const*>(root + kUObjectOuter) == pawn;
             Log("[pacing] object layout check (the player's root component belongs to the player): %s",
                 g.outerOk ? "ok" : "failed, delegates are never deferred");
+            // (S-103, 2026-12-01) The player's pawn is an actor: learn AActor's class from it now, so ActorLocationGuarded's
+            // class pre-check answers a non-actor met before the first actor without reading its root word (that read faulted
+            // once in a launch, caught; the answer, false, is the same).
+            if (g.outerOk && !g_actorClass.load(std::memory_order_relaxed)) LearnActorClass(pawn);
         }
         const double* l = reinterpret_cast<const double*>(root + g.locationOffset);
         *x = l[0];
@@ -1465,7 +1509,16 @@ struct GateClasses {
     size_t n = 0;  // classified entries (min(count, kGateScan))
     float t[kGateScan];  // PacingGateShownHoldMs (holdfix F2): seconds until due now (0: due now; set while the key is on)
     int rate = 1;        // PacingGateShownHoldMs (rev96g F2, port102): soft-due units a frame the spread needs (1-4)
+    bool hid[kGateScan];  // PacingGateDueHold: a soft-due unit that still waits like a held one (see GateWaits)
 };
+// The unit waits this replay unless the gate releases it: held, or (PacingGateDueHold) a soft-due unit the spread has no
+// slot for that the gate's own test would still hold. hid is set only while the key is on, so with it off this is the
+// plain held test of before.
+inline bool GateWaits(const GateClasses& gc, size_t i)
+{
+    if (gc.c[i] == kGateDue && gc.hid[i]) return true;
+    return gc.c[i] == kGateHeld;
+}
 // PacingGateShownHoldMs (holdfix F2): the frame period (s) for the due spread, from the last 8 frame periods (rev96g F2
 // follow-up). fix102 (rev102a S2): the larger of the second longest and the mean of them (each sample capped at 100 ms),
 // not the longest: one hitch (a cell crossing's 50-100 ms frame, usually followed by the spawns it loaded) no longer
@@ -1493,8 +1546,10 @@ float GatePeriodS()
 void GateClassify(GateClasses& gc)
 {
     gc.n = std::min<size_t>(g.count, kGateScan);
+    for (size_t i = 0; i < gc.n; ++i) gc.hid[i] = false;
     uintptr_t keys[kGateScan];
     uintptr_t rkeys[kGateScan];  // the resolved actor (0: not resolved / not gated): only those are read for the due rule
+    bool may[kGateScan];  // PacingGateDueHold (review S1): the gate's own hold test for this unit (GateMayHold), this classify
     for (size_t i = 0; i < gc.n; ++i) {
         const Entry& q = g.fifo[(g.head + i) % kFifoCap];
         keys[i] = q.key;
@@ -1509,6 +1564,7 @@ void GateClassify(GateClasses& gc)
             if (resolved) rkeys[i] = key;
         }
         gc.c[i] = hold ? kGateHeld : kGateRuns;
+        may[i] = hold;
     }
     // an actor's units go together, in their order: once one of them may no longer wait, all of them are U
     for (size_t i = 0; i < gc.n; ++i) {
@@ -1617,6 +1673,31 @@ void GateClassify(GateClasses& gc)
                 if (gc.c[j] == kGateDue && gc.t[j] <= gc.t[i]) continue;
                 gc.c[j] = gc.c[i];
                 gc.t[j] = gc.t[i];
+            }
+        }
+        // PacingGateDueHold (bhhold 2026-11-30, S-005; our bug since PacingGateShownHoldMs): a soft-due unit is due only for
+        // the spread's slots (the due loop in GateReplay runs up to the frame's rate of them); without the key the rest of
+        // the soft-due set counts as "not held" and runs at once by today's rule ('u') or the fade rate ('r'), several in one
+        // frame (Battlehorn crossing: 27 of 38 far units, 0.15-0.45 s after they were queued; it needs the due set to grow
+        // faster than the rate: the period estimate rising on slow frames, or bunched deadlines). With the key such a unit keeps waiting like a held one
+        // while it would still be held by the gate's own test (its actor resolved, at least PacingGateNearM away, its shown
+        // level at or above kGateHiddenMin, i.e. our clamp still hides it) and it is not queued before a key-0 unit; it may
+        // still run in a later frame's spread slot, by room, by the bound, or as due now (the game's value at End). An
+        // actor's units keep their order: if any of its queued units would run (not held, key-0 class, due now, or due but
+        // not waiting), none of them waits.
+        if (g.gateDueHold.load(std::memory_order_relaxed) > 0) {
+            for (size_t i = 0; i < gc.n; ++i) {
+                // review S1: the gate's own test as this classify made it (resolved, distant by pacing's test, fade at or
+                // above kGateHiddenMin, at least PacingGateNearM away), not a re-test without its distant part
+                if (gc.c[i] != kGateDue || !rkeys[i] || i + 1 < last0) continue;
+                gc.hid[i] = may[i];
+            }
+            for (size_t i = 0; i < gc.n; ++i) {
+                const bool runs = gc.c[i] == kGateRuns || gc.c[i] == kGateKey0 || gc.c[i] == kGateDueNow ||
+                                  (gc.c[i] == kGateDue && !gc.hid[i]);
+                if (!runs || !keys[i]) continue;
+                for (size_t j = 0; j < gc.n; ++j)
+                    if (keys[j] == keys[i]) gc.hid[j] = false;
             }
         }
     }
@@ -1947,7 +2028,7 @@ uint64_t FadeRateNeed(const GateClasses* gc = nullptr)
     uint64_t need = 0, work = 0;
     size_t pos = 0;  // the unit's place among the units counted
     for (size_t idx = 0; idx < g.count; ++idx) {
-        if (gc && (idx >= gc->n || gc->c[idx] == kGateHeld)) continue;
+        if (gc && (idx >= gc->n || GateWaits(*gc, idx))) continue;
         const size_t i = pos++;
         const Entry& q = g.fifo[(g.head + idx) % kFifoCap];
         work += GateSize(q.type);
@@ -1976,7 +2057,7 @@ uint64_t FadeRateNeed(const GateClasses* gc = nullptr)
     need = std::min<uint64_t>(need, kFadeRateMax);
     uint64_t fit = 0, sum = 0;
     for (size_t i = 0; i < g.count && fit < need; ++i) {
-        if (gc && (i >= gc->n || gc->c[i] == kGateHeld)) continue;
+        if (gc && (i >= gc->n || GateWaits(*gc, i))) continue;
         sum += GateSize(g.fifo[(g.head + i) % kFifoCap].type);
         if (fit && sum > kFadeRateMaxUs) break;
         ++fit;
@@ -2038,6 +2119,7 @@ void ReplayBudget(bool post)
     }
 }
 
+
 // PacingBaseGate's replay (gate2): the units the gate does not hold run first, by today's rule, in their queue order and
 // ahead of the held ones (PacingHairActor's fade rate over them first); then the oldest held unit runs for the bound, or
 // when the frame has room (post-actor tick only), else the held units wait. See the gate's comment above GateFade.
@@ -2085,7 +2167,7 @@ void GateReplay(bool post)
         while (g.count && g.fadeRateDone < need) {
             GateClassify(gc);
             size_t i = 0;
-            while (i < gc.n && gc.c[i] == kGateHeld) ++i;
+            while (i < gc.n && GateWaits(gc, i)) ++i;
             if (i >= gc.n) break;
             // the frame's time cap (estimates; the first unit always runs)
             const uint64_t next = GateSize(g.fifo[(g.head + i) % kFifoCap].type);
@@ -2132,7 +2214,7 @@ void GateReplay(bool post)
         GateClassify(gc);
         // 1. the units the gate does not hold: today's rule, in queue order
         size_t u = 0;
-        while (u < gc.n && gc.c[u] == kGateHeld) ++u;
+        while (u < gc.n && GateWaits(gc, u)) ++u;
         if (!todayHeld && u < gc.n) {
             const Entry& e = g.fifo[(g.head + u) % kFifoCap];
             const uint64_t age = g.frame - e.since;
@@ -2152,7 +2234,7 @@ void GateReplay(bool post)
         size_t w[kGateScan];
         size_t nw = 0;
         for (size_t i = 0; i < gc.n; ++i)
-            if (gc.c[i] == kGateHeld) w[nw++] = i;
+            if (GateWaits(gc, i)) w[nw++] = i;
         for (size_t i = gc.n; i < g.count && nw < kGateScan; ++i) w[nw++] = i;  // beyond the scan: held, for the bound
         if (!nw) break;
         // places counted from the frame's start (units already run for the bound this frame included): recomputing from
@@ -2594,6 +2676,7 @@ void MaxTickRateHook(void* engine)
     HdrGammaFrameEnd();  // HdrGamma22 (no-op unless installed; writes only while on)
     StuckEffectLookFrameEnd();  // StuckEffectLookFix: leftover status-effect looks (no-op unless installed)
     WeaponCameraStateFrameEnd();  // WeaponCameraStateFix: the camera's weapon state after a load (no-op unless installed and on)
+    PersuasionSubtitleFrameEnd();  // PersuasionSubtitleFix: the HUD layer's subtitle function, set when persuasion opens (no-op unless installed and on)
     MenuLoadKeepFrame();   // MenuLoadPreload: behind the first loading screen (no-op unless on)
     CmdMemPregrowFrame();  // CmdMemPregrow: its pass waits for the first loading screen (reads the freeze state only while it waits)
     {
@@ -2991,6 +3074,16 @@ void SetNpcPacingGateBounds(int boundFrames, int calmMs, int nearM, int fadeHold
             "fade hold %d ms (lab PacingGateFadeHoldMs%s)", b, c / 1000, c ? "" : "never: off ", n / 100, h / 1000,
             h ? "" : ": off");
 }
+
+// PacingGateDueHold (live): one line when it changes (none at a start with 0)
+void SetNpcPacingGateDueHold(int on)
+{
+    const int h = on > 0 ? 1 : 0;
+    if (g.gateDueHold.exchange(h) != h)
+        Log("[pacing] PacingGateDueHold %d (a far character's step due by the fade-in spread but without a slot this frame %s)",
+            h, h ? "keeps waiting while the gate would hold it" : "runs at once as before");
+}
+
 
 void NpcPacingTestFrameEdge()
 {

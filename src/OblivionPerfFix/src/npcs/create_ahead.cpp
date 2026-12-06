@@ -86,8 +86,19 @@
 //    actors of it are held, and the adoption's class compare stays as it was.
 //  - Never held across anything that may change the world: every held actor is destroyed (K2_DestroyActor, its vtable slot
 //    read from the exec thunk) when a menu or loading screen freezes the game, when a fast travel is pending, when a save
-//    starts (SaveBytesBulk's hook), when the key is switched off; held at most 20 s (a spare: until its base form has not
-//    been created for 90 s), at most 12 at a time. Every held actor and the world are weak handles (GUObjectArray index +
+//    starts (SaveToMemoryHook, save_bytes.cpp), when the key is switched off; held at most 20 s (a spare: until its base form
+//    has not been created for 90 s), at most 12 at a time (CreateAheadPool: up to 32). Those times are when a held actor
+//    becomes due; its destroy itself is paced (after a frame with slack, or under CreateAheadDueMs's guards), so without
+//    slack it can stay longer, at the latest until the next menu, loading screen, fast travel or save.
+//    CreateAheadMenuKeep=1 (dlgclose2, S-050): an in-game menu or a conversation (the menu freeze alone, not Altar's loading
+//    mode, no fast travel pending) destroys nothing; the held actors are marked kept: never taken by a create again (Find,
+//    the spare lookup and the spare count pass them over), destroyed after the close one per frame, not in the first 8
+//    frames (nothing else is destroyed or built in those frames either), kept entries first when room is made; 20 s after
+//    the close, with a frame cap (the guards need one), a kept actor may also go after a frame without slack under the due
+//    rule's guards with a 25 ms target (also with CreateAheadDueMs=0; the 20 s start again at every menu); a loading screen, a fast travel, a save or the key off still destroy them at once. Without slack
+//    and outside the guards they stay until one of those (no fixed wall-clock bound). The menu clears the world handle;
+//    a kept actor's every touch still goes through HeldLive, so a world torn down under them (a load from the pause menu,
+//    quit to the main menu) only makes them "gone" (forgotten, nothing called). Every held actor and the world are weak handles (GUObjectArray index +
 //    serial number + the object's address, checked before every use, with the actor's class, "finished spawning" and
 //    "being destroyed" bits): an actor the engine destroyed itself is forgotten, never touched.
 // Equivalent, not identical: the actor is the one the stock SpawnActor would have made from the same class and parameters;
@@ -184,6 +195,9 @@ constexpr double kOldToUe = 100.0 / 70.0;
 constexpr double kParkCm = 50000.0, kHoldS = 20.0, kSpareForgetS = 90.0, kRequeueS = 120.0;
 constexpr double kBuildWindowS = 10.0;  // a reference noted longer ago than this is no longer built (its create is not coming soon)
 constexpr int kMaxHeld = 12, kSparesPerBase = 3;
+constexpr int kKeepWaitFrames = 8;  // CreateAheadMenuKeep: nothing held is destroyed in the first frames after a menu closes
+constexpr int kKeptBoundUs = 25000;  // CreateAheadMenuKeep: 20 s after the close, a kept actor's destroy after a frame without slack
+                                     // under the due guards with this target (the frame budget the pacing keys use)
 constexpr int kRoomForRefs = 4;  // spares are only built while fewer than kMaxHeld - this are held (room for references)
 // CreateAheadPool: 0 = kMaxHeld and no eviction; else the cap on actors held (kPoolMin..kPoolMax) and an idle spare of
 // another base form (not created for kSpareIdleS, and longer ago than the base form that wants a spare) makes room
@@ -241,6 +255,7 @@ struct Entry {
     double tSeen, tBuilt;
     float buildMs;
     bool due;  // built by CreateAheadDueMs's rule (after a frame without slack)
+    bool kept; // CreateAheadMenuKeep: held through a menu or conversation; never taken by a create, destroyed after it (paced)
 };
 
 struct State {
@@ -250,6 +265,11 @@ struct State {
     std::atomic<int> pool{0};  // CreateAheadPool (0 = kMaxHeld, no eviction of idle spares)
     std::atomic<int> levelled{0};  // CreateAheadLevelled (1: run-time references already made, found in the cells ahead)
     std::atomic<int> dueUs{0};     // CreateAheadDueMs (gateahead) in us; 0 = off
+    std::atomic<int> menuKeep{0};  // CreateAheadMenuKeep (dlgclose2): 1 = held actors are not destroyed at a menu / conversation
+    int keepWait = 0;              // playing frames left before a kept actor may be destroyed (the frames right after a close)
+    double keepCloseS = 0.0;       // the first playing frame after the last menu that kept actors (0 = in a menu / none)
+    std::atomic<uint64_t> menuKept{0}, dropKept{0}, dropKeptLate{0};  // actors kept through a menu; kept actors destroyed after
+                                                                      // it; of them, after 20 s without slack (the bound)
     uint8_t *gameBase = nullptr, *textBegin = nullptr, *textEnd = nullptr;
     SpawnFn spawn = nullptr;
     size_t destroySlot = 0;
@@ -595,7 +615,7 @@ Entry* Find(uint32_t ref)
 {
     if (!ref) return nullptr;
     for (Entry& en : g.e)
-        if (en.state != kFree && !en.spare && en.ref == ref) return &en;
+        if (en.state != kFree && !en.spare && !en.kept && en.ref == ref) return &en;
     return nullptr;
 }
 Entry* FreeSlot()
@@ -792,7 +812,7 @@ uint8_t* SpawnCallHook(uint8_t* world, uint8_t* cls, const uint8_t* xf, const ui
         const double now = NowS();
         if (!en && dyn)
             for (Entry& c : g.e)
-                if (c.state == kHeld && c.spare && c.base == g.curBase && c.cls == cls && uniform && c.scale == s[0]) {
+                if (c.state == kHeld && c.spare && !c.kept && c.base == g.curBase && c.cls == cls && uniform && c.scale == s[0]) {
                     en = &c;
                     break;
                 }
@@ -1255,9 +1275,9 @@ bool DueCapKnown()
 
 // The guards every piece of work after a frame without slack must pass (a due build with its estimate, a stale actor's
 // expiry with kDueDestroyMs). Returns the counter of the first one that stops it, or null; *workOut / *edgeOut for the logs.
-std::atomic<uint64_t>* DueGuard(double now, double estMs, double* workOut, double* edgeOut)
+std::atomic<uint64_t>* DueGuard(double now, double estMs, double* workOut, double* edgeOut, int targetUs = 0)
 {
-    const int dueUs = g.dueUs.load(std::memory_order_relaxed);
+    const int dueUs = targetUs ? targetUs : g.dueUs.load(std::memory_order_relaxed);
     double work = 0.0;
     for (int i = 0; i < g.dueWorkN; ++i) work = std::max(work, static_cast<double>(g.dueWork[i]));
     const double edge = DueShiftLineS();
@@ -1322,9 +1342,45 @@ void CreateAheadFrame(uint64_t sleepUs, bool busy, bool travel)
     }
     // a menu or loading screen, a pending fast travel: nothing is held across it
     int32_t named = 0, fmode = 0;
-    bool playing;
-    if (g.test) playing = !(g.fakes.freeze && *g.fakes.freeze);
-    else playing = ReadMenuFreeze(&named, &fmode) && named == 0 && fmode == 0;
+    bool playing, menuOnly;
+    if (g.test) {
+        playing = !(g.fakes.freeze && *g.fakes.freeze);
+        menuOnly = g.fakes.freeze && *g.fakes.freeze == 2;  // the fakes: 2 = an in-game menu / conversation, 1 = a loading screen
+    } else {
+        const bool read = ReadMenuFreeze(&named, &fmode);
+        playing = read && named == 0 && fmode == 0;
+        menuOnly = read && named > 0 && fmode == 0;  // the menu freeze stack only: not Altar's loading mode
+    }
+    if (!playing && menuOnly && !travel && g.menuKeep.load(std::memory_order_relaxed)) {
+        // CreateAheadMenuKeep (dlgclose2, S-050): an in-game menu or a conversation. The held actors are not destroyed here (their
+        // physics bodies' removals would wait for the first physics step after the close and land in it all at once); they are
+        // marked kept, never taken by a create, and destroyed after the close one per frame like a timeout. Nothing else is held
+        // across: entries not built yet are let go, the queue is emptied, the world and the parameters are taken again.
+        int n = 0;
+        for (Entry& en : g.e) {
+            if (en.state == kHeld) {
+                if (!en.kept) {
+                    en.kept = true;
+                    ++n;
+                }
+            } else if (en.state != kFree) {
+                Release(en, "menu", nullptr);  // not built: nothing to destroy
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(g.mu);
+            g.nq = 0;
+        }
+        if (n) {
+            g.menuKept.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
+        }
+        g.keepWait = kKeepWaitFrames;
+        g.keepCloseS = 0.0;
+        g.world = {};  // review nit 5: the kept entries are then covered by HeldLive alone (index + serial + address + class + bits)
+        g.haveTmpl = false;
+        DueReset();
+        return;
+    }
     if (!playing || travel) {
         ReleaseAll(travel ? "fast travel" : "menu / loading", travel ? &g.dropTravel : &g.dropFreeze);
         for (Entry& en : g.e) en.state = kFree;
@@ -1334,6 +1390,11 @@ void CreateAheadFrame(uint64_t sleepUs, bool busy, bool travel)
         return;
     }
     const double now = NowS();
+    // CreateAheadMenuKeep: nothing held is destroyed in the first kKeepWaitFrames frames after a close (kept or not, also not to
+    // make room: review dlgclose2 finding 3)
+    const bool keptMayGo = g.keepWait == 0;
+    if (g.keepWait > 0) --g.keepWait;
+    if (g.keepCloseS == 0.0) g.keepCloseS = now;
     DueTrack(now, sleepUs);  // CreateAheadDueMs: this frame's work, creates, grid shifts, the player's velocity
     // new references from the old-engine thread
     Seen in[kMaxQueue];
@@ -1371,6 +1432,15 @@ void CreateAheadFrame(uint64_t sleepUs, bool busy, bool travel)
         double w = 0, e = 0;
         dueExpire = DueGuard(now, kDueDestroyMs, &w, &e) == nullptr;
     }
+    // CreateAheadMenuKeep's bound (review dlgclose2 finding 4): 20 s after the close a kept actor may also be destroyed after a
+    // frame without slack under the due rule's guards with a 25 ms target, also with CreateAheadDueMs=0
+    bool keptLate = false;
+    if (!slack && !busy && !dueExpire && keptMayGo && now - g.keepCloseS > kHoldS) {
+        bool anyKept = false;
+        for (const Entry& en : g.e) anyKept = anyKept || (en.state == kHeld && en.kept);
+        double w = 0, e = 0;
+        keptLate = anyKept && DueGuard(now, kDueDestroyMs, &w, &e, kKeptBoundUs) == nullptr;
+    }
     int asked = 0;
     for (Entry& en : g.e) {
         if (en.state == kFree) continue;
@@ -1378,7 +1448,17 @@ void CreateAheadFrame(uint64_t sleepUs, bool busy, bool travel)
             Release(en, "gone", nullptr);  // forgotten, nothing destroyed
             continue;
         }
-        const bool mayDestroy = en.state != kHeld || ((slack || dueExpire) && !busy && !destroyed);
+        if (en.kept) {  // CreateAheadMenuKeep: as a timeout destroy (after a frame with slack, or under the due guards), not in the
+                        // first frames after the close, one per frame
+            if (en.state == kHeld && keptMayGo && (slack || dueExpire || keptLate) && !busy && !destroyed) {
+                destroyed = true;
+                g.dropKept.fetch_add(1, std::memory_order_relaxed);
+                if (!slack && !dueExpire) g.dropKeptLate.fetch_add(1, std::memory_order_relaxed);
+                Release(en, "kept through a menu", &g.dropFreeze);
+            }
+            continue;
+        }
+        const bool mayDestroy = en.state != kHeld || (keptMayGo && (slack || dueExpire) && !busy && !destroyed);
         if (!levelledOn && !en.spare && en.ref >= 0xFF000000u) {
             // CreateAheadLevelled switched off live (review rev-levelled S1): a run-time reference's entry is not built and not
             // adopted any more; a built one is destroyed like a timeout (paced), counted under "key off"
@@ -1426,7 +1506,8 @@ void CreateAheadFrame(uint64_t sleepUs, bool busy, bool travel)
         }
     }
     if (destroyed && !slack) {  // the destroy above ran under the due rule's guards: it counts for the gap like a due build
-        g.dueExpired.fetch_add(1, std::memory_order_relaxed);
+        if (dueExpire) g.dueExpired.fetch_add(1, std::memory_order_relaxed);  // else a kept actor's late destroy (dropKeptLate;
+                                                                              // review dlgclose3 nit 11)
         g.dueLastS = now;
         g.dueLastFrame = g.dueFrame;
     }
@@ -1438,6 +1519,9 @@ void CreateAheadFrame(uint64_t sleepUs, bool busy, bool travel)
         return;
     }
     if (destroyed) return;  // this frame's one piece of work was a destroy
+    // CreateAheadMenuKeep: nothing built in the first frames after a close either (review dlgclose3 nit 6: an actor built there
+    // and refused by its create would be destroyed inside the wait)
+    if (!keptMayGo) return;
     // one SpawnActor half per frame: only after a frame with slack, and while pacing holds nothing
     Entry* pick = nullptr;
     for (Entry& en : g.e)
@@ -1481,14 +1565,23 @@ void CreateAheadFrame(uint64_t sleepUs, bool busy, bool travel)
     }
     const int poolKey = g.pool.load(std::memory_order_relaxed);
     const int maxHeld = poolKey ? poolKey : kMaxHeld;
-    const auto oldestSpare = [] {
+    // the actor that goes to make room: none in the frames right after a close (CreateAheadMenuKeep), a kept one first (any
+    // kind, oldest first: it can never be taken by a create), else the oldest spare (review dlgclose2 finding 3)
+    const auto oldestSpare = [keptMayGo] {
+        if (!keptMayGo) return static_cast<Entry*>(nullptr);
         Entry* oldest = nullptr;
+        for (Entry& en : g.e)
+            if (en.state == kHeld && en.kept && (!oldest || en.tBuilt < oldest->tBuilt)) oldest = &en;
+        if (oldest) return oldest;
         for (Entry& en : g.e)
             if (en.state == kHeld && en.spare && (!oldest || en.tBuilt < oldest->tBuilt)) oldest = &en;
         return oldest;
     };
     if (g.held > maxHeld) {  // CreateAheadPool lowered live: the oldest spare goes, one per slack frame
-        if (Entry* const oldest = oldestSpare()) Release(*oldest, "the pool is smaller now", &g.dropCap);
+        if (Entry* const oldest = oldestSpare()) {
+            if (oldest->kept) g.dropKept.fetch_add(1, std::memory_order_relaxed);
+            Release(*oldest, oldest->kept ? "kept through a menu (the pool is smaller now)" : "the pool is smaller now", &g.dropCap);
+        }
         return;
     }
     if (pick) {
@@ -1508,7 +1601,8 @@ void CreateAheadFrame(uint64_t sleepUs, bool busy, bool travel)
         if (g.held >= maxHeld) {  // room: the oldest spare goes; none = this reference waits
             Entry* const oldest = oldestSpare();
             if (!oldest) return;
-            Release(*oldest, "room for a reference", &g.dropCap);
+            if (oldest->kept) g.dropKept.fetch_add(1, std::memory_order_relaxed);
+            Release(*oldest, oldest->kept ? "kept through a menu (room for a reference)" : "room for a reference", &g.dropCap);
             return;  // the build comes in a later frame (one piece of work per frame)
         }
     } else {
@@ -1518,7 +1612,7 @@ void CreateAheadFrame(uint64_t sleepUs, bool busy, bool travel)
             if (now - g.sb[k].lastUse > kSpareForgetS || !ScaleBuildable(g.sb[k].scale)) continue;
             int have = 0;
             for (const Entry& en : g.e)
-                if (en.state == kHeld && en.spare && en.base == g.sb[k].base) ++have;
+                if (en.state == kHeld && en.spare && !en.kept && en.base == g.sb[k].base) ++have;
             if (have < kSparesPerBase && (best < 0 || g.sb[k].lastUse > g.sb[best].lastUse)) best = k;
         }
         if (best < 0) return;
@@ -1544,10 +1638,18 @@ void CreateAheadFrame(uint64_t sleepUs, bool busy, bool travel)
             // first; this frame's one piece of work is that destroy, the spare for `best` comes in a later slack frame.
             const double bestUse = g.sb[best].lastUse;
             if (now - bestUse >= kSpareIdleS) return;
+            if (!keptMayGo) return;  // CreateAheadMenuKeep: nothing destroyed right after a close (review dlgclose2 finding 3)
             Entry* victim = nullptr;
+            for (Entry& en : g.e)  // a kept actor first: it can never be taken by a create
+                if (en.state == kHeld && en.kept && (!victim || en.tBuilt < victim->tBuilt)) victim = &en;
+            if (victim) {
+                g.dropKept.fetch_add(1, std::memory_order_relaxed);
+                Release(*victim, "kept through a menu (room for a base form in use)", &g.dropIdle);
+                return;
+            }
             double victimUse = 0.0;
             for (Entry& en : g.e) {
-                if (en.state != kHeld || !en.spare || en.base == g.sb[best].base) continue;
+                if (en.state != kHeld || !en.spare || en.kept || en.base == g.sb[best].base) continue;
                 double use = -1e300;  // a base form no longer in the table: idle for ever
                 for (int k = 0; k < g.nSb; ++k)
                     if (g.sb[k].base == en.base) use = g.sb[k].lastUse;
@@ -1679,6 +1781,32 @@ void SetCreateAheadPool(int pool)
     }
 }
 
+bool CreateAheadHasKept()
+{
+    if (!g.installed.load(std::memory_order_relaxed) || !OnGt()) return false;
+    for (const Entry& en : g.e)
+        if (en.state == kHeld && en.kept) return true;
+    return false;
+}
+
+bool CreateAheadIsKept(const void* actor)
+{
+    if (!actor || !g.installed.load(std::memory_order_relaxed) || !OnGt()) return false;
+    for (const Entry& en : g.e)
+        if (en.state == kHeld && en.kept && en.actor.obj == actor && HeldLive(en)) return true;  // review dlgclose3 nit 5
+    return false;
+}
+
+void SetCreateAheadMenuKeep(int keep)
+{
+    const int v = keep ? 1 : 0;
+    const bool changed = g.menuKeep.exchange(v) != v;
+    if (changed && g.installed.load())
+        Log("[createahead] CreateAheadMenuKeep=%d: %s", v,
+            v ? "actors built ahead are kept through an in-game menu or a conversation and destroyed after it, one per frame"
+              : "actors built ahead are destroyed when a menu or a conversation opens (as before)");
+}
+
 void SetCreateAheadLevelled(int levelled)
 {
     const int v = levelled ? 1 : 0;
@@ -1781,6 +1909,11 @@ void LogCreateAheadStats()
         static_cast<unsigned long long>(g.rejBase.load()), static_cast<unsigned long long>(g.runtimeNever.load()),
         static_cast<unsigned long long>(g.runtimeNeverBuilt.load()), static_cast<unsigned long long>(g.purgeWait.load()),
         static_cast<unsigned long long>(g.classRenewed.load()), static_cast<unsigned long long>(g.classLost.load()));
+    if (g.menuKeep.load() || g.menuKept.load())
+        Log("[createahead] CreateAheadMenuKeep: %llu held actors kept through menus / conversations, %llu of them destroyed after the close "
+            "(one per frame; %llu of them 20 s after it without slack)",
+            static_cast<unsigned long long>(g.menuKept.load()), static_cast<unsigned long long>(g.dropKept.load()),
+            static_cast<unsigned long long>(g.dropKeptLate.load()));
 }
 
 // ---- self-test ----
@@ -1808,6 +1941,12 @@ void CreateAheadTestSetup(const CreateAheadFakes* f)
     g.pool.store(0);  // CreateAheadPool as the default (the pool test sets it itself)
     g.levelled.store(0);  // CreateAheadLevelled as the default (its test sets it itself)
     g.dueUs.store(0);     // CreateAheadDueMs as the default (its test sets it itself)
+    g.menuKeep.store(0);  // CreateAheadMenuKeep as the default (its test sets it itself)
+    g.keepWait = 0;
+    g.keepCloseS = 0.0;
+    g.menuKept.store(0);
+    g.dropKept.store(0);
+    g.dropKeptLate.store(0);
     DueReset();
     g.dueBuildN = g.dueBuildAt = 0;
     g.dueFrame = g.dueLastFrame = 0;

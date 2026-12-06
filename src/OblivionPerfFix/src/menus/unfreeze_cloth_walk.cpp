@@ -34,6 +34,35 @@
 // Not covered (a lab verify is the check): a mesh with clothing assets set on a registered component by the raw setter
 // USkinnedMeshComponent::SetSkinnedAsset without SetSkeletalMesh (engine code uses SetSkeletalMesh; deserialization comes
 // before registration).
+//
+// UnfreezeClothCarry (dlgclose3 2026-12-03, S-050; user decision 2026-12-03 "Yes, let's carry cloth"; equivalent, not identical).
+// Why the game rebuilds at the unfreeze (UE 5.3 SkeletalMeshComponentPhysics.cpp RecreateClothingActors): legacy cloth actors are
+// only created while World->bShouldSimulatePhysics, which the freeze clears; a mesh registered or re-meshed in a menu, a
+// conversation or behind a loading screen gets a simulation object but no cloth actors, and the walk after the unfreeze gives
+// them their cloth. The freeze itself does nothing to cloth that already exists (the walk runs only after an unfreeze; the cloth
+// tick skips a zero delta and never looks at bShouldSimulatePhysics). For a component whose cloth actors already exist the
+// call is a restart: release the actors and build them again from the current pose (the cloth jumps back to its still pose).
+// With 1, at the unfreeze after an in-game menu or a conversation (no load since the last unfreeze: no fade-to-game of a loading
+// screen, counted by the fade-to-game hook, which this key installs; the same world with the same level list; not in Altar's
+// loading mode at this unfreeze: dlgclose4 live check, a door into a small interior unfroze before its fade-to-game), a component is left out of the rebuild when its last
+// RecreateClothingActors (seen by the entry hook) built cloth actors (simulation, mesh with clothing assets, registered,
+// cloth actors allowed, the world simulating physics with a physics scene) and its simulation, mesh, world, physics scene and
+// world transform (ComponentToWorld, all 0x60 bytes) are still the same. The cloth actors are destroyed only in
+// RecreateClothingActors, OnUnregister (+ ReleaseAllClothingResources, called only there) and RemoveAllClothingActors (called
+// only by SetSkeletalMesh, which ends in RecreateClothingActors): UE 5.3 source and, in this exe, every call of the cloth
+// simulation's DestroyActors slot and every caller of the two out-of-line helpers (dlgclose4 byte scan; no pointer to them).
+// A carried piece's cloth carries on from where it was. Review dlgclose3 finding 1: a piece moved or turned while frozen would
+// take the whole pause's motion as one frame's (CheckClothTeleport resets only over 300 units and ignores rotation by
+// default), a swing at the close; stock rebuilds it from the current pose. So any change of the world transform since the last
+// rebuild (also a move made while the world ran, e.g. a walking creature with legacy cloth) rebuilds it as stock: only pieces
+// that have not moved since their last set-up carry (placed banners, flags). Everything else (a component touched in the
+// menu, a loading screen's end, equip changes) runs as stock. The bone pose is not compared: frozen, nothing animates the
+// pieces (the tick sees a zero delta), and a piece whose owner was moved has a changed transform.
+// Materials (wetness, blood) are not touched by the rebuild either way. Works with the registry walk and with the game's walk
+// (the walk's call is redirected for the decision). Installs with UnfreezeClothSkip or alone at start-up, then live (with both 0
+// at start-up nothing is installed and switching it on needs a restart).
+// CreateAheadMenuKeep (review dlgclose2 finding 2): a component whose owner (UActorComponent::OwnerPrivate) is an actor
+// CreateAhead kept through the menu is left out too (never handed to the game, destroyed a few frames later; equivalent).
 // Keys ([Fixes]): UnfreezeClothSkip 0 = the game's way, 1 = on (start-up install when != 0, then live). Lab: 2 = verify (the
 // game's walk runs; the registry's set is computed beside it and every component the walk really changes must be in it: a
 // missing one is logged with its own, its owner's and its mesh's names), UnfreezeWalkProbe = 1 logs a line per restore call.
@@ -76,6 +105,25 @@ constexpr uint8_t kRecreatePrologue[8] = {0x40, 0x53, 0x41, 0x56, 0x48, 0x83, 0x
 constexpr size_t kRecreateSim = 11, kRecreateSim2 = 42, kRecreateGetMesh = 0x5A;  // the sim's two compares (review S3-2: equal)
 constexpr char kAssetNum[] = "41 83 BE ?? ?? 00 00 00 0F 8E";  // cmp dword [r14+Num],0; jle (after the mesh's async-property wait)
 constexpr size_t kOuterOff = 0x20;  // UObjectBase::OuterPrivate
+// UnfreezeClothCarry: RecreateClothingActors' world test: mov rax,[rbx+WorldPrivate]; test rax,rax; jne; mov rcx,rbx;
+// call GetWorld_Uncached; test rax,rax; je; test byte [rax+bit],mask; je; cmp qword [rax+PhysicsScene],0; je
+constexpr char kWorldTest[] =
+    "48 8B 83 ?? ?? 00 00 48 85 C0 75 ?? 48 8B CB E8 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ?? F6 80 ?? ?? 00 00 ?? 0F 84 ?? ?? ?? ?? "
+    "48 83 B8 ?? ?? 00 00 00 0F 84";
+constexpr size_t kWorldTestCall = 0x0F, kWorldTestBit = 0x1D, kWorldTestScene = 0x2A;
+// ... and its first tests: test byte [rbx+bAllowClothActors],2; mov r14,rax; je; test rax,rax; je; test byte [rbx+bRegistered],1; je
+constexpr char kAllowReg[] = "F6 83 ?? ?? 00 00 02 4C 8B F0 0F 84 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ?? F6 83 ?? ?? 00 00 01 0F 84";
+// GetWorld_Uncached: push rbx; sub rsp,20h; mov rbx,rcx; mov rcx,[rcx+OwnerPrivate]; test rcx,rcx
+constexpr char kGetWorldUncached[] = "40 53 48 83 EC 20 48 8B D9 48 8B 89 ?? ?? 00 00 48 85 C9";
+// UnfreezeClothCarry (dlgclose4): USceneComponent::ComponentToWorld (FTransform of doubles: rotation, translation +0x20, scale
+// +0x40; 0x60 bytes). Its translation's offset is read where the game's pawn index reads a root component's place (the
+// SteeringBehaviors plugin's PawnSpatialIndexSubsystem, as create_ahead.cpp kPawnBox): ... mov rcx,[rbx+RootComponent];
+// test rcx,rcx; je; movups xmm0,[rcx+Translation]; movups [rsp+..],xmm0; movups xmm0,[rcx+Translation+10h]
+constexpr char kXfRead[] =
+    "49 8D 88 ?? ?? 00 00 48 8B 01 49 8B D8 0F 29 7C 24 ?? 48 8B FA 44 0F 29 44 24 ?? FF 50 10 48 8B 8B ?? ?? 00 00 48 85 C9 74 ?? "
+    "0F 10 81 ?? ?? 00 00 0F 11 44 24 ?? 0F 10 81 ?? ?? 00 00";
+constexpr size_t kXfReadLoc = 45, kXfReadLoc2 = 57;
+constexpr size_t kXfLen = 0x60;
 
 using RecreateFn = void (*)(uint8_t* comp);
 using GetMeshFn = uint8_t* (*)(uint8_t* comp);
@@ -115,10 +163,35 @@ std::atomic<int> g_mode{0};
 std::atomic<bool> g_seen{false};  // the registry was ever non-empty
 std::atomic<uint64_t> s_skipped{0}, s_walks{0}, s_calls{0}, s_regWalks{0}, s_fallbacks{0}, s_regCalls{0}, s_dropped{0}, s_garbage{0};
 const char* g_lastFallback = "";
+// UnfreezeClothCarry (dlgclose3)
+uint32_t g_worldOff = 0, g_sceneOff = 0, g_allowOff = 0, g_regFlagOff = 0, g_ownerOff = 0, g_xfOff = 0;  // 0 = not found: no carry
+bool (*g_hasKept)() = &CreateAheadHasKept;                // self-test: faked
+bool (*g_isKept)(const void* actor) = &CreateAheadIsKept;
+std::atomic<int> g_carry{0};
+std::atomic<bool> g_carryReady{false};  // offsets found, the walk's call redirected and the fade-to-game hook in
+bool g_walkPatched = false;
+bool g_carryNow = false;     // game thread: this unfreeze may carry (set at the gate)
+uint32_t g_fadeSeen = 0;
+bool g_fadeKnown = false;
+uint64_t g_levelsSeen = 0;  // dlgclose4: the world and its level list at the last unfreeze (a change = a load in between)
+std::atomic<uint64_t> s_loadFade{0}, s_loadLevels{0}, s_loadMode{0};
+const uint32_t* g_testFades = nullptr;  // self-test: the fade-to-game count
+std::atomic<uint64_t> s_carried{0}, s_carryLoads{0}, s_keptLeft{0}, s_carryUnfreezes{0}, s_carryMoved{0};
 
 // ---- the registry (weak pointers to the components that held / could make a legacy clothing simulation) ----
 constexpr int kMaxReg = 2048;
 uint64_t g_reg[kMaxReg];
+// UnfreezeClothCarry: each entry's state after its last RecreateClothingActors (built = cloth actors were made then)
+struct ClothState {
+    uint8_t* comp;
+    uint8_t* sim;
+    uint8_t* mesh;
+    uint8_t* world;
+    void* scene;
+    bool built;
+    uint8_t xf[kXfLen];  // ComponentToWorld (dlgclose4)
+};
+ClothState g_state[kMaxReg];
 int g_numReg = 0;
 bool g_regFull = false;
 SRWLOCK g_regLock = SRWLOCK_INIT;
@@ -138,25 +211,81 @@ bool LegacyCloth(uint8_t* comp)
     return mesh && ReadAt<int32_t>(mesh, g_numOff) > 0;
 }
 
-void RegAdd(uint8_t* comp)
+// UnfreezeClothCarry: the component's cloth state now (built = RecreateClothingActors would make / has made cloth actors with it)
+bool ReadXf(const uint8_t* comp, uint8_t* out)
+{
+    __try {
+        memcpy(out, comp + g_xfOff, kXfLen);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+ClothState Snapshot(uint8_t* comp)
+{
+    ClothState st{};
+    st.comp = comp;
+    if (!g_worldOff || !g_xfOff || !ReadXf(comp, st.xf)) return st;
+    st.sim = ReadAt<uint8_t*>(comp, g_simOff);
+    st.mesh = g_getMesh ? g_getMesh(comp) : nullptr;
+    st.world = ReadAt<uint8_t*>(comp, g_worldOff);
+    st.scene = st.world ? ReadAt<void*>(st.world, g_sceneOff) : nullptr;
+    const bool reg = (ReadAt<uint8_t>(comp, g_regFlagOff) & 1) != 0;
+    const bool allow = (ReadAt<uint8_t>(comp, g_allowOff) & 2) != 0;
+    const bool bit = st.world && (ReadAt<uint8_t>(st.world, g_bitOff) & g_bitMask) != 0;
+    st.built = st.sim && st.mesh && ReadAt<int32_t>(st.mesh, g_numOff) > 0 && reg && allow && bit && st.scene;
+    return st;
+}
+// true = this unfreeze leaves the component's cloth as it is (its last rebuild made cloth actors, nothing about it changed since,
+// it has not moved or turned since); *moved = only its world transform differs (counted)
+bool Carries(const ClothState& rec, uint8_t* comp, bool* moved = nullptr)
+{
+    if (moved) *moved = false;
+    if (!rec.built || rec.comp != comp) return false;
+    const ClothState now = Snapshot(comp);
+    if (!now.built || now.sim != rec.sim || now.mesh != rec.mesh || now.world != rec.world || now.scene != rec.scene) return false;
+    if (memcmp(now.xf, rec.xf, kXfLen) != 0) {
+        if (moved) *moved = true;
+        return false;
+    }
+    return true;
+}
+// review dlgclose2 finding 2: the component's owner is an actor CreateAhead kept through the menu
+bool KeptOwner(uint8_t* comp)
+{
+    if (!g_ownerOff) return false;
+    const uint8_t* const a = ReadAt<const uint8_t*>(comp, g_ownerOff);
+    return a && g_isKept(a);
+}
+
+void RegAdd(uint8_t* comp, const ClothState& st)
 {
     uint64_t w = 0;
     g_makeWeak(&w, comp);
     if (!w) return;
     AcquireSRWLockExclusive(&g_regLock);
     bool have = false;
-    for (int i = 0; i < g_numReg && !have; ++i) have = g_reg[i] == w;
+    for (int i = 0; i < g_numReg && !have; ++i)
+        if (g_reg[i] == w) {
+            have = true;
+            g_state[i] = st;
+        }
     if (!have && g_numReg == kMaxReg && !g_regFull)  // review S3-1: make room by dropping destroyed entries first
         for (int i = 0; i < g_numReg;)
             if (!g_getWeak(&g_reg[i]) && g_weakExists && !g_weakExists(&g_reg[i])) {
                 g_reg[i] = g_reg[--g_numReg];
+                g_state[i] = g_state[g_numReg];
                 s_dropped.fetch_add(1, std::memory_order_relaxed);
             } else {
                 ++i;
             }
     if (!have) {
-        if (g_numReg < kMaxReg) g_reg[g_numReg++] = w;
-        else g_regFull = true;  // an add lost: the game's walk for the rest of the session
+        if (g_numReg < kMaxReg) {
+            g_state[g_numReg] = st;
+            g_reg[g_numReg++] = w;
+        } else {
+            g_regFull = true;
+        }  // an add lost: the game's walk for the rest of the session
     }
     ReleaseSRWLockExclusive(&g_regLock);
     if (!have && !g_seen.exchange(true))
@@ -169,7 +298,41 @@ void RecreateHook(uint8_t* comp)
     s_calls.fetch_add(1, std::memory_order_relaxed);
     const bool before = LegacyCloth(comp);
     g_recreateOrig(comp);
-    if (before || ReadAt<void*>(comp, g_simOff)) RegAdd(comp);
+    if (before || ReadAt<void*>(comp, g_simOff)) RegAdd(comp, Snapshot(comp));
+}
+
+inline void LabDecision(uint8_t*, const char*) {}
+
+// UnfreezeClothCarry / CreateAheadMenuKeep in the game's walk: true = the walk's call of this component is left out
+bool WalkLeaves(uint8_t* comp)
+{
+    if (!g_carryNow && !g_ownerOff) return false;
+    if (!LegacyCloth(comp)) return false;  // the no-op: as the game (review dlgclose3 nit 4: tested before the kept scan)
+    const bool kept = g_ownerOff && g_hasKept();
+    if (!g_carryNow && !kept) return false;
+    if (kept && KeptOwner(comp)) {
+        s_keptLeft.fetch_add(1, std::memory_order_relaxed);
+        LabDecision(comp, "of a kept CreateAhead actor left out (walk)");
+        return true;
+    }
+    if (!g_carryNow) return false;
+    ClothState rec{};
+    AcquireSRWLockShared(&g_regLock);
+    for (int i = 0; i < g_numReg; ++i)
+        if (g_state[i].comp == comp && g_getWeak(&g_reg[i]) == comp) {
+            rec = g_state[i];
+            break;
+        }
+    ReleaseSRWLockShared(&g_regLock);
+    bool moved = false;
+    if (!Carries(rec, comp, &moved)) {
+        if (moved) s_carryMoved.fetch_add(1, std::memory_order_relaxed);
+        LabDecision(comp, moved ? "rebuilt: moved or turned since its last set-up (walk)" : "rebuilt (walk)");
+        return false;
+    }
+    s_carried.fetch_add(1, std::memory_order_relaxed);
+    LabDecision(comp, "carried (walk)");
+    return true;
 }
 
 // the owner's OwnedComponents (a TSet: sparse array data +0, allocation bits inline +0x10 / heap +0x20, bit count +0x28) holds comp
@@ -191,7 +354,7 @@ bool OwnsComponent(const uint8_t* actor, const uint8_t* comp)
 }
 
 // the registry's components the walk would reach; false = run the game's walk (reason in g_lastFallback)
-struct Target { uint8_t* comp; const uint8_t* actor; bool found; };
+struct Target { uint8_t* comp; const uint8_t* actor; bool found; ClothState rec; };
 constexpr int kHash = 4096;  // open-addressed actor -> first target index (+1)
 Target g_targets[kMaxReg];
 int g_numTargets = 0;
@@ -223,10 +386,11 @@ bool CollectTargets(uint8_t* world)
                 continue;
             }
             g_reg[i] = g_reg[--g_numReg];
+            g_state[i] = g_state[g_numReg];
             s_dropped.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
-        g_targets[g_numTargets++] = Target{c, nullptr, false};
+        g_targets[g_numTargets++] = Target{c, nullptr, false, g_state[i]};
         ++i;
     }
     ReleaseSRWLockExclusive(&g_regLock);
@@ -284,11 +448,59 @@ bool CollectTargets(uint8_t* world)
 
 
 // the walk gate (rcx = the world): true = the game's walk, false = left out (the registry's components done here instead)
+// dlgclose4 (review dlgclose3 finding 2, live check d4): the world and its level list (count and level pointers), hashed
+uint64_t LevelsSig(uint8_t* world)
+{
+    uint64_t h = 1469598103934665603ull ^ reinterpret_cast<uintptr_t>(world);
+    if (!g_getLevels) return 0;
+    __try {
+        const uint8_t* const arr = g_getLevels(world);
+        const uint8_t* const* const lv = *reinterpret_cast<const uint8_t* const* const*>(arr);
+        const int32_t n = *reinterpret_cast<const int32_t*>(arr + 8);
+        h = (h ^ static_cast<uint32_t>(n)) * 1099511628211ull;
+        for (int32_t i = 0; i < n && i < 4096; ++i) h = (h ^ reinterpret_cast<uintptr_t>(lv[i])) * 1099511628211ull;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;  // unreadable: counts as changed
+    }
+    return h;
+}
+
 bool GateDecide(uint8_t* world)
 {
     const bool bit = (ReadAt<uint8_t>(world, g_bitOff) & g_bitMask) != 0;
     if (!bit) return false;
     s_walks.fetch_add(1, std::memory_order_relaxed);
+    {   // UnfreezeClothCarry: only after an in-game menu or a conversation (no loading screen ended since the last unfreeze)
+        bool hooked = false;
+        uint32_t fades = 0;
+        if (g_testFades) {
+            hooked = true;
+            fades = *g_testFades;
+        } else {
+            fades = FadeToGameCalls(&hooked);
+        }
+        // a load since the last unfreeze (then everything is rebuilt as the game): a loading screen's fade-to-game; the world or
+        // its level list changed (live check d4: entering a small interior, the unfreeze inside came before its fade-to-game);
+        // Altar's loading mode at this unfreeze (the unfreeze at a transition's start, before the level change)
+        const uint64_t sig = LevelsSig(world);
+        int32_t named = 0, fmode = 0;
+        const bool loadingMode = !g_testFades && ReadMenuFreeze(&named, &fmode) && fmode != 0;
+        const bool fadeLoad = !hooked || !g_fadeKnown || fades != g_fadeSeen;
+        const bool levelLoad = sig == 0 || sig != g_levelsSeen;
+        const bool load = fadeLoad || levelLoad || loadingMode;
+        if (load && g_fadeKnown) {
+            if (fadeLoad) s_loadFade.fetch_add(1, std::memory_order_relaxed);
+            if (levelLoad) s_loadLevels.fetch_add(1, std::memory_order_relaxed);
+            if (loadingMode) s_loadMode.fetch_add(1, std::memory_order_relaxed);
+        }
+        g_fadeSeen = fades;
+        g_fadeKnown = hooked;
+        g_levelsSeen = sig;
+        const bool on = g_carryReady.load(std::memory_order_relaxed) && g_carry.load(std::memory_order_relaxed) != 0;
+        g_carryNow = on && !load;
+        if (on && load) s_carryLoads.fetch_add(1, std::memory_order_relaxed);
+        if (g_carryNow) s_carryUnfreezes.fetch_add(1, std::memory_order_relaxed);
+    }
     const int mode = g_mode.load(std::memory_order_relaxed);
     if (mode != 1 || !g_recreate) return true;
     if (!g_seen.load(std::memory_order_relaxed)) {
@@ -299,11 +511,34 @@ bool GateDecide(uint8_t* world)
     s_regWalks.fetch_add(1, std::memory_order_relaxed);
     s_skipped.fetch_add(1, std::memory_order_relaxed);
     const int n = g_numTargets;
+    const bool kept = g_ownerOff && g_hasKept();
     for (int i = 0; i < n; ++i) {
+        uint8_t* const c = g_targets[i].comp;
+        if (kept && KeptOwner(c)) {  // CreateAheadMenuKeep (review dlgclose2 finding 2)
+            s_keptLeft.fetch_add(1, std::memory_order_relaxed);
+            LabDecision(c, "of a kept CreateAhead actor left out");
+            continue;
+        }
+        bool moved = false;
+        if (g_carryNow && Carries(g_targets[i].rec, c, &moved)) {  // UnfreezeClothCarry
+            s_carried.fetch_add(1, std::memory_order_relaxed);
+            LabDecision(c, "carried");
+            continue;
+        }
+        if (moved) s_carryMoved.fetch_add(1, std::memory_order_relaxed);
+        LabDecision(c, moved ? "rebuilt: moved or turned since its last set-up" : g_carryNow ? "rebuilt (changed or made in the pause)" : "rebuilt");
         s_regCalls.fetch_add(1, std::memory_order_relaxed);
-        RecreateHook(g_targets[i].comp);  // as the walk's call (through the entry hook: the registry stays current)
+        RecreateHook(c);  // as the walk's call (through the entry hook: the registry stays current)
     }
     return false;
+}
+
+// the walk's call of RecreateClothingActors (redirected): UnfreezeClothCarry / CreateAheadMenuKeep leave some out; lab: counts,
+// time, whether each call was the no-op, registry check (probe / verify)
+void WalkCallHook(uint8_t* comp)
+{
+    if (WalkLeaves(comp)) return;
+    RecreateHook(comp);
 }
 
 
@@ -367,6 +602,39 @@ bool UnfreezeClothLocate(const GameModule& game, UnfreezeClothSites* out, const 
     memcpy(&out->actorNumOff, g + kGateActorNum + 3, 4);
     memcpy(&out->ownedOff, owned + 3, 4);
     out->restore = PrimaryFunction(game, g);
+    // UnfreezeClothCarry's reads (optional: none found = no carry)
+    {
+        const Pattern pw = ParsePattern(kWorldTest), pa = ParsePattern(kAllowReg), pg = ParsePattern(kGetWorldUncached);
+        const uint8_t *wt = nullptr, *ar = nullptr;
+        int nw = 0, na = 0;
+        for (size_t i = 0x40; i < 0x240; ++i) {
+            if (MatchesAt(r + i, pw)) { if (!wt) wt = r + i; ++nw; }
+            if (MatchesAt(r + i, pa)) { if (!ar) ar = r + i; ++na; }
+        }
+        const uint8_t* const gw = nw == 1 ? RipTarget(wt + kWorldTestCall, 1, 5) : nullptr;
+        if (nw == 1 && na == 1 && gw && game.text.Contains(gw) && MatchesAt(gw, pg)) {
+            uint32_t bit = 0;
+            memcpy(&out->worldOff, wt + 3, 4);
+            memcpy(&bit, wt + kWorldTestBit + 2, 4);
+            memcpy(&out->sceneOff, wt + kWorldTestScene + 3, 4);
+            memcpy(&out->allowOff, ar + 2, 4);
+            memcpy(&out->regFlagOff, ar + 0x19 + 2, 4);
+            memcpy(&out->ownerOff, gw + 0x0C, 4);
+            const uint8_t mask = wt[kWorldTestBit + 6];
+            {   // ComponentToWorld (dlgclose4): the translation's two loads 0x10 apart, the transform 0x20 before it
+                const auto xr = FindAll(game.text, ParsePattern(kXfRead));
+                uint32_t loc = 0, loc2 = 0;
+                if (xr.size() == 1) {
+                    memcpy(&loc, xr[0] + kXfReadLoc, 4);
+                    memcpy(&loc2, xr[0] + kXfReadLoc2, 4);
+                }
+                out->xfOff = xr.size() == 1 && loc2 == loc + 0x10 && loc >= 0x120 && loc <= 0x800 && !(loc & 7) ? loc - 0x20 : 0;
+            }
+            if (!out->xfOff || bit != out->bitOff || mask != out->bitMask || out->worldOff > 0x1000 || out->sceneOff > 0x2000 || out->allowOff > 0x4000 ||
+                out->regFlagOff > 0x1000 || out->ownerOff > 0x1000)
+                out->worldOff = out->sceneOff = out->allowOff = out->regFlagOff = out->ownerOff = out->xfOff = 0;
+        }
+    }
     for (const uint8_t* f : {out->getMesh, out->getLevels, out->makeWeak, out->getWeak})
         if (!game.text.Contains(f)) { *why = "call targets outside the code"; return false; }
     if (out->bitMask == 0 || (out->bitMask & (out->bitMask - 1)) || out->bitOff > 0x1000 || out->simOff > 0x4000 || out->numOff > 0x4000 ||
@@ -377,13 +645,13 @@ bool UnfreezeClothLocate(const GameModule& game, UnfreezeClothSites* out, const 
     return true;
 }
 
-bool InstallUnfreezeClothSkip(bool beforeGameCode, int mode, bool probe)
+bool InstallUnfreezeClothSkip(bool beforeGameCode, int mode, bool probe, int carry)
 {
     if (g_gate) return true;
     probe = false;
     if (mode == 2) mode = 1;
-    if (mode == 0 && !probe) {
-        Log("[unfreeze] UnfreezeClothSkip off in OblivionPerfFix.ini (take a restart to switch on)");
+    if (mode == 0 && !probe && !carry) {
+        Log("[unfreeze] UnfreezeClothSkip and UnfreezeClothCarry off in OblivionPerfFix.ini (take a restart to switch on)");
         return false;
     }
     if (!beforeGameCode) return Fail("installation requires game startup");
@@ -397,7 +665,7 @@ bool InstallUnfreezeClothSkip(bool beforeGameCode, int mode, bool probe)
     uint8_t* const region = AllocNearGame(96);
     if (!region) return Fail("no memory near the game's code");
     const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    // region+0: the 8 relocated bytes + jmp back; +32: jmp RecreateHook; +48: mov rcx,rax + jmp GateDecide
+    // region+0: the 8 relocated bytes + jmp back; +32: jmp RecreateHook; +48: mov rcx,rax + jmp GateDecide; +72: jmp WalkCallHook
     memcpy(region, s.recreate, 8);
     memcpy(region + 8, jmpAbs, 6);
     uint8_t* const back = s.recreate + 8;
@@ -411,11 +679,16 @@ bool InstallUnfreezeClothSkip(bool beforeGameCode, int mode, bool probe)
     memcpy(gateStub + 3, jmpAbs, 6);
     void* const gh = reinterpret_cast<void*>(&GateDecide);
     memcpy(gateStub + 9, &gh, 8);
+    uint8_t* const walkStub = region + 72;
+    memcpy(walkStub, jmpAbs, 6);
+    void* const wh = reinterpret_cast<void*>(&WalkCallHook);
+    memcpy(walkStub + 6, &wh, 8);
     DWORD old;
     if (!VirtualProtect(region, 96, PAGE_EXECUTE_READ, &old)) return Fail("stub protection");
     FlushInstructionCache(GetCurrentProcess(), region, 96);
-    const int64_t relR = recStub - (s.recreate + 5), relG = gateStub - (s.gate + 5);
-    if (relR != static_cast<int32_t>(relR) || relG != static_cast<int32_t>(relG)) return Fail("stub out of reach");
+    const int64_t relR = recStub - (s.recreate + 5), relG = gateStub - (s.gate + 5), relW = walkStub - (s.walkCall + 5);
+    if (relR != static_cast<int32_t>(relR) || relG != static_cast<int32_t>(relG) || relW != static_cast<int32_t>(relW))
+        return Fail("stub out of reach");
     g_recreateOrig = reinterpret_cast<RecreateFn>(region);
     g_getMesh = reinterpret_cast<GetMeshFn>(s.getMesh);
     g_makeWeak = reinterpret_cast<MakeWeakFn>(s.makeWeak);
@@ -429,7 +702,14 @@ bool InstallUnfreezeClothSkip(bool beforeGameCode, int mode, bool probe)
     g_actorsOff = s.actorsOff;
     g_actorNumOff = s.actorNumOff;
     g_ownedOff = s.ownedOff;
+    g_worldOff = s.worldOff;
+    g_sceneOff = s.sceneOff;
+    g_allowOff = s.allowOff;
+    g_regFlagOff = s.regFlagOff;
+    g_ownerOff = s.ownerOff;
+    g_xfOff = s.xfOff;
     g_mode.store(mode);
+    g_carry.store(carry ? 1 : 0);
     uint8_t jr[5] = {0xE9};
     const int32_t r32 = static_cast<int32_t>(relR);
     memcpy(jr + 1, &r32, 4);
@@ -440,11 +720,47 @@ bool InstallUnfreezeClothSkip(bool beforeGameCode, int mode, bool probe)
     memcpy(gc + 1, &g32, 4);
     if (!WriteCode(s.gate, gc)) return Fail("walk gate patch");  // the entry hook alone only keeps the registry
     g_gate = s.gate;
+    {   // the walk's call (UnfreezeClothCarry / CreateAheadMenuKeep decide per component; lab counts)
+        uint8_t wc[5] = {0xE8};
+        const int32_t w32 = static_cast<int32_t>(relW);
+        memcpy(wc + 1, &w32, 4);
+        g_walkPatched = WriteCode(s.walkCall, wc);
+        if (!g_walkPatched) {
+            g_ownerOff = 0;
+            Log("[unfreeze] the walk's call could not be redirected: UnfreezeClothCarry off");
+        }
+    }
+    // UnfreezeClothCarry needs its reads, the walk's call and the fade-to-game hook (a loading screen's end: no carry at that
+    // unfreeze); the hook is put in when the key is first on (here or live)
+    if (carry) {
+        g_carryReady = g_worldOff != 0 && g_walkPatched && InstallFadeHook();
+        if (!g_carryReady)
+            Log("[unfreeze] UnfreezeClothCarry: %s: off", !g_worldOff ? "RecreateClothingActors' world test or the transform not found"
+                                                          : !g_walkPatched ? "the walk's call not redirected" : "no fade-to-game hook");
+    }
     Log("[unfreeze] installed: walk gate exe+0x%X (world +0x%X & 0x%X), RecreateClothingActors exe+0x%X (simulation +0x%X, mesh "
-        "clothing assets +0x%X), weak pointer exe+0x%X / exe+0x%X, OwnedComponents +0x%X; UnfreezeClothSkip %d",
+        "clothing assets +0x%X), weak pointer exe+0x%X / exe+0x%X, OwnedComponents +0x%X; UnfreezeClothSkip %d; carry reads world +0x%X "
+        "scene +0x%X allow +0x%X registered +0x%X owner +0x%X transform +0x%X, UnfreezeClothCarry %d%s",
         static_cast<unsigned>(s.gate - game.base), s.bitOff, s.bitMask, static_cast<unsigned>(s.recreate - game.base), s.simOff,
-        s.numOff, static_cast<unsigned>(s.makeWeak - game.base), static_cast<unsigned>(s.getWeak - game.base), s.ownedOff, mode);
+        s.numOff, static_cast<unsigned>(s.makeWeak - game.base), static_cast<unsigned>(s.getWeak - game.base), s.ownedOff, mode,
+        g_worldOff, g_sceneOff, g_allowOff, g_regFlagOff, g_ownerOff, g_xfOff, carry, !carry || g_carryReady.load() ? "" : " (not available)");
     return true;
+}
+
+void SetUnfreezeClothCarry(int carry)
+{
+    if (!g_gate) {  // review dlgclose3 3a: nothing installed at start-up (UnfreezeClothSkip and UnfreezeClothCarry both 0)
+        static bool said = false;
+        if (carry && !said) {
+            said = true;
+            Log("[unfreeze] UnfreezeClothCarry 1: needs a restart (UnfreezeClothSkip and UnfreezeClothCarry were 0 when the game started)");
+        }
+        return;
+    }
+    const int v = carry ? 1 : 0;
+    if (v && !g_carryReady.load() && g_worldOff && g_walkPatched) g_carryReady = InstallFadeHook();
+    if (g_carry.exchange(v) != v)
+        Log("[unfreeze] UnfreezeClothCarry %d%s", v, v && !g_carryReady.load() ? " (not available: stays off)" : "");
 }
 
 void SetUnfreezeClothSkip(int mode, bool probe)
@@ -469,6 +785,16 @@ void LogUnfreezeClothStats()
             now[2] - last[2], now[6] - last[6], g_numReg, g_regFull ? " (full)" : "");
     }
     memcpy(last, now, sizeof now);
+    static uint64_t lastC[8] = {};
+    const uint64_t c[8] = {s_carryUnfreezes.load(), s_carried.load(), s_carryLoads.load(), s_keptLeft.load(), s_carryMoved.load(),
+                           s_loadFade.load(), s_loadLevels.load(), s_loadMode.load()};
+    if (c[0] != lastC[0] || c[2] != lastC[2] || c[3] != lastC[3])
+        Log("[unfreeze] UnfreezeClothCarry since last report: %llu menu / conversation unfreezes, %llu cloth pieces carried on (not "
+            "rebuilt), %llu rebuilt as moved or turned since their last set-up, %llu unfreezes after a load (as the game; seen by: "
+            "fade-to-game %llu, level list %llu, loading mode %llu); %llu pieces of CreateAhead's kept actors left out",
+            c[0] - lastC[0], c[1] - lastC[1], c[4] - lastC[4], c[2] - lastC[2], c[5] - lastC[5], c[6] - lastC[6], c[7] - lastC[7],
+            c[3] - lastC[3]);
+    memcpy(lastC, c, sizeof c);
 }
 
 // ---- self-test ----
@@ -487,6 +813,19 @@ void UnfreezeClothTestSetup(const UnfreezeClothTestFns& f)
     g_actorsOff = f.actorsOff;
     g_actorNumOff = f.actorsOff + 8;
     g_ownedOff = f.ownedOff;
+    g_worldOff = f.worldOff;
+    g_sceneOff = f.sceneOff;
+    g_allowOff = f.allowOff;
+    g_regFlagOff = f.regFlagOff;
+    g_ownerOff = f.ownerOff;  // with the faked kept-actor queries below
+    g_xfOff = f.xfOff;
+    g_hasKept = f.hasKept ? reinterpret_cast<bool (*)()>(f.hasKept) : &CreateAheadHasKept;
+    g_isKept = f.isKept ? reinterpret_cast<bool (*)(const void*)>(f.isKept) : &CreateAheadIsKept;
+    g_carryReady = g_worldOff != 0 && g_xfOff != 0;
+    g_carry.store(0);
+    g_testFades = f.fades;
+    g_fadeKnown = false;
+    g_levelsSeen = 0;
     g_recreate = reinterpret_cast<uint8_t*>(f.recreate);  // non-null: "installed" for the decision
     g_seen.store(false);
     g_numReg = 0;
@@ -496,7 +835,16 @@ void UnfreezeClothTestReset()
 {
     g_recreate = nullptr; g_recreateOrig = nullptr; g_getMesh = nullptr; g_weakExists = nullptr;
     g_seen.store(false); g_mode.store(0); g_numReg = 0; g_regFull = false;
+    g_worldOff = g_sceneOff = g_allowOff = g_regFlagOff = g_ownerOff = g_xfOff = 0;
+    g_hasKept = &CreateAheadHasKept;
+    g_isKept = &CreateAheadIsKept;
+    g_carryReady = false; g_carryNow = false; g_carry.store(0); g_testFades = nullptr;
 }
+void UnfreezeClothTestCarry(int carry) { g_carry.store(carry); }
+void UnfreezeClothTestWalkCall(uint8_t* comp) { WalkCallHook(comp); }
+uint64_t UnfreezeClothTestCarried() { return s_carried.load(); }
+uint64_t UnfreezeClothTestMoved() { return s_carryMoved.load(); }
+uint64_t UnfreezeClothTestKeptLeft() { return s_keptLeft.load(); }
 void UnfreezeClothTestMode(int mode) { g_mode.store(mode); }
 bool UnfreezeClothTestGate(uint8_t* world) { return GateDecide(world); }
 void UnfreezeClothTestRecreate(uint8_t* comp) { RecreateHook(comp); }

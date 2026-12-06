@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Published release tag to upload (e.g. v1.1.0-beta)'
+        description: 'Published release tag to upload (e.g. v2.0.0)'
         required: true
 
 permissions:

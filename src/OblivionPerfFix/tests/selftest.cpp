@@ -571,6 +571,7 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_bulkinsert.h"  // BulkIndexInsert's tree model and checks
 #include "selftest_push.h"        // PhysicsPushParallel's sites and push-loop model
 #include "selftest_shrink.h"      // PhysicsQueueShrinkOnce's site and catch-up model
+#include "selftest_waterline.h"   // WaterLineGate's sites and the gate with fake objects
 #include "selftest_savebytes.h"     // SaveBytesBulk's sites and the game's array serialization vs the hook; SaveThumbnailAsync
 #include "selftest_saverefid.h"     // SaveRefIdIndex's sites and the helper vs the linear search
 #include "selftest_rigsetup.h"      // RigVmHashMemo / RigLogicMapCache: sites, memo and map replay with fakes
@@ -587,6 +588,7 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_poolkeep.h"      // GpuPoolKeepMB: sites, the keep decision, the hook on fake allocators, the patch
 #include "selftest_upage.h"        // UploadPagePreGrow / UploadPageScreenRelease: sites, probe, pre-grow round on a fake pool
 #include "selftest_poolspare.h"     // GpuPoolSpareAhead: CreateNewPool and its vtable slot, the spare hook and thread on fake allocators
+#include "selftest_namepool.h"      // S-103: the shared FName pool scan rejects false candidates without an access violation
 #include "selftest_resfresh.h"      // ResidencyFreshNew: BeginTrackingObject replaced; the LRU insert and the spare stamp on fakes
 #include "selftest_rtbatch.h"       // RayTracingBuildBatch: sites, patch and the queue decision
 #include "selftest_nanite.h"        // NaniteInitialRootPages (lab: NaniteStreamProbe / Nanite*MinMB with a fake resize)
@@ -606,6 +608,7 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_bodyspread.h"   // BodyRemovalSpread: sites on the mapped exe, the queue / drain / drop logic with fakes
 #include "selftest_epicport.h"     // StreamOutEndPlaySlice, ResetLoadersNoFlush: sites on the mapped exe, the hooks with fakes
 #include "selftest_barfinish.h"    // StartupBarFinish: the loops' step calls on the mapped exe, the hook in the game's loop with a fake step
+#include "selftest_s058cut.h"      // FormCastCache / OwnerScanHint: the game's own casts / walk from the mapped exe against the hooks
 #include "selftest_gapfix.h"       // TopicSort (the game's own sort vs ours on the mapped exe) and PluginPrefetch (path, list parse)
 #include "selftest_gchold.h"       // GcPassAfterBusy: sites on the mapped exe, the hold with a fake engine frame by frame
 #include "selftest_gcprep.h"       // GcPrepAhead: sites on the mapped exe, the step with a fake pending list through GcPassAfterBusy's hook
@@ -638,7 +641,21 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_preplaced.h"     // PrePlacedRecordGuard: discovery (also after FlowOverlapsOnce), install, the stub
 #include "selftest_headcancel.h"    // HeadCancelNoWait: discovery, the decision and the drain with fake tasks, install
 #include "selftest_riderbind.h"     // RiderBindGuard: discovery, install, the hooks with fake horse / rider controllers
+#include "selftest_horsefade.h"     // HorseFadeCrashGuard: discovery, fail-closed copies, install, the guard with a fake destructor
+#include "selftest_starlight.h"     // StarlightWorldChangeFix: discovery, fail-closed copies, install, the hook with fakes
+#include "selftest_starlightload.h" // StarlightLoadFix: discovery, fail-closed copies, install, the hooks with fakes (#58)
+#include "selftest_persub.h"        // PersuasionSubtitleFix: discovery, fail closed, install, the hook with fakes
+#include "selftest_pairedref.h"     // PairedRefLoadedGuard: discovery, fail closed, install, the stub
+#include "selftest_taskguard.h"     // TaskMapReadGuard: discovery, fail closed, install, the game's iterator on fakes
+#include "selftest_padbt.h"         // PadBluetoothFix: discovery, translations, install, the hooks with fake devices
+#include "selftest_riddenhorse.h"   // RiddenHorseRemovalFix: discovery, install, the hook with fake objects (S-066)
+#include "selftest_fxload.h"        // EffectShaderAfterLoadFix: discovery, fail closed, install, the hook with fakes (S-111)
 #include "selftest_standup.h"      // FurnitureStandUpFix: discovery, install, the decision on fake characters
+#include "selftest_gateparent.h"   // GateParentStateFix: discovery, fail closed, install, the hooks on fake gate chains (S-113)
+#include <limits>
+#include "selftest_armswim.h"      // ArmsAfterSwimFix: discovery, install, the stub on fakes
+#include "selftest_compass.h"      // CompassMountedHeadingFix: discovery, the maths, install
+#include "selftest_horseturn.h"     // HorseTurnDeadBand: discovery, the decision on stick sequences, install
 #include "selftest_animpar.h"      // AnimTeardownParallel's shapes and the helper queue with fakes
 #include "selftest_cellbuf.h"      // CellBufferPacedEvict's shapes, the clamp stub and the buffer LRU with and without the fix
 #include "selftest_rowpreload.h"   // RowPreload: sites (CellBufferPacedEvict's too) and the preload logic with fakes
@@ -2717,6 +2734,28 @@ int wmain(int argc, wchar_t** argv)
         }
     }
 
+    // HorseFadeCrashGuard (selftest_horsefade.h): discovery, fail-closed copies, install, the guard with a fake destructor (#38).
+    hfade::Run(game);
+
+    // StarlightWorldChangeFix (selftest_starlight.h): discovery, fail-closed copies, install, the hook with fakes (#58).
+    starlight::Run(game);
+
+    // StarlightLoadFix (selftest_starlightload.h): discovery, fail-closed copies, install, the hooks with fakes (#58).
+    starlightload::Run(game);
+
+    // PersuasionSubtitleFix (selftest_persub.h): discovery, fail closed, install, the hook with fakes (#57).
+    persub::Run(game);
+    // PairedRefLoadedGuard (selftest_pairedref.h): issue #65.
+    pairedref::Run(game);
+    // TaskMapReadGuard (selftest_taskguard.h): S-109.
+    taskguard::Run(game);
+    // PadBluetoothFix (selftest_padbt.h): S-104, a DualShock 4 over Bluetooth.
+    padbt::Run(game);
+    // RiddenHorseRemovalFix (selftest_riddenhorse.h): S-066.
+    riddenhorse::Run(game);
+    // EffectShaderAfterLoadFix (selftest_fxload.h): S-111.
+    fxload::Run(game);
+
     // BowSneakAttackFix: a player's arrow hits the old engine's hit function once, the old engine's own impact with the
     // Unreal side's sneak multiplier instead of its fixed 1.0.
     {
@@ -3705,6 +3744,8 @@ int wmain(int argc, wchar_t** argv)
     BarFinishRun(game);
     // TopicSort / PluginPrefetch (selftest_gapfix.h): the game's sort run from the mapped exe against ours; the prefetch's path and list rules.
     GapFixRun(game);
+    // FormCastCache / OwnerScanHint (selftest_s058cut.h): the game's casts and walk run from the mapped exe against the hooks.
+    S058CutRun(game);
     // GcPassAfterBusy (selftest_gchold.h): discovery on the mapped exe (nothing patched), the hold with a fake engine.
     GcHoldRun(game);
     // GcPrepAhead (selftest_gcprep.h): discovery on the mapped exe (nothing patched; altered bytes refused), the step with fakes.
@@ -3757,6 +3798,14 @@ int wmain(int argc, wchar_t** argv)
     rbind::Run(game);
     // FurnitureStandUpFix (selftest_standup.h): IsDocked's exec function call, then the decision on fakes.
     stup::Run(game);
+    // GateParentStateFix (selftest_gateparent.h): S-113, SetDisabled, the HUD map-marker loop and its update; fakes.
+    gateparent::Run(game);
+    // ArmsAfterSwimFix (selftest_armswim.h): the arm pitch's after-swim blend, then the stub on fakes.
+    aswim::Run(game);
+    // CompassMountedHeadingFix (selftest_compass.h): the compass setter, bridge, offset function and HUD heading; maths; install.
+    cmps::Run(game);
+    // HorseTurnDeadBand (selftest_horseturn.h): PhysicsRotation, the horse's turn target and its vtable slot; decision; install.
+    hturn::Run(game);
     // CellBufferPacedEvict (lab prototype): spare cell buffer slots, overflow torn down one cell per OT frame (selftest_cellbuf.h); after
     // the ledger's test, which detours the same grid-change entry. RowPreload first: it reads CellBufferPacedEvict's real
     // sites, which the cell buffer test replaces with fakes.
@@ -5969,6 +6018,69 @@ int wmain(int argc, wchar_t** argv)
                               ranL2 == std::vector<int>({910, 911, 912, 913}) && minAt(atL2) > 0.0f && !heldL2,
                           "pacing + shownhold (fix102): a 250 ms frame before the spread: the units still run in order before "
                           "the fade's last 0.25 s; one into it: due now runs the rest before the fade's end, in order");
+                    // PacingGateDueHold (bhhold 2026-11-30, S-005): six 1 ms units of one actor on 24 ms frames never fit
+                    // (24 + 1.5 + 1 > 25) and today's budget (4 ms) has room for several; once the game's value is down to 2.7
+                    // (0.43 s before due now) the frames grow to 44 ms (a crossing's busy second), so the spread's period
+                    // estimate rises and the whole set becomes soft-due at once at rate 1. Key off: the soft-due units past the
+                    // frame's rate count as not held and may run by today's rule in the same frame (printed). On: one a frame
+                    // (the spread's rate), in order, all before the fade's last 0.25 s, none as due now, the hold list left
+                    // with the last unit; and the near-first case (F1) and the 8 ms run above give the same result.
+                    {
+                        const uintptr_t a0 = reinterpret_cast<uintptr_t>(&g_pcActors[0]);
+                        auto leakRun = [&](int dueHold, int idBase, size_t* most, std::vector<float>* at, bool* heldAfter) {
+                            SetNpcPacingGateDueHold(dueHold);
+                            ShownHoldTestSetup(nullptr, nullptr, -1, 1000, 10);
+                            g_pcDelRan.clear();
+                            at->clear();
+                            *most = 0;
+                            s_gv0 = 5.0f;
+                            frame(24000, {newUnit(idBase, 0, 1000), newUnit(idBase + 1, 0, 1000), newUnit(idBase + 2, 0, 1000),
+                                          newUnit(idBase + 3, 0, 1000), newUnit(idBase + 4, 0, 1000), newUnit(idBase + 5, 0, 1000)});
+                            for (int k = 0; k < 120 && NpcPacingTestRead().fifo; ++k) {
+                                const bool busy = s_gv0 <= 2.7f;
+                                s_gv0 = std::max(0.0f, s_gv0 - (busy ? 0.176f : 0.096f));
+                                const GateFrame r = frame(busy ? 44000 : 24000, {});
+                                *most = std::max(*most, r.ran);
+                                for (size_t i = 0; i < r.ran; ++i) at->push_back(s_gv0);
+                            }
+                            *heldAfter = NpcGateHoldsActor(a0);
+                            SetNpcPacingGateDueHold(0);
+                        };
+                        std::vector<float> atLk0, atLk1;
+                        size_t mostLk0 = 0, mostLk1 = 0;
+                        bool heldLk0 = true, heldLk1 = true;
+                        leakRun(0, 930, &mostLk0, &atLk0, &heldLk0);
+                        const std::vector<int> ranLk0 = g_pcDelRan;
+                        uint64_t dueLk[2] = {};
+                        ShownHoldTestDueCounts(dueLk);
+                        leakRun(1, 940, &mostLk1, &atLk1, &heldLk1);
+                        ShownHoldTestDueCounts(dueLk);
+                        const std::vector<int> ranLk1 = g_pcDelRan;
+                        printf("      (PacingGateDueHold, six 1 ms units, 24 then 44 ms frames: off %zu units, most a frame %zu, lowest "
+                               "value %.2f; on %zu units, most a frame %zu, lowest value %.2f, due soft %llu now %llu)\n",
+                               atLk0.size(), mostLk0, minAt(atLk0), atLk1.size(), mostLk1, minAt(atLk1),
+                               (unsigned long long)dueLk[0], (unsigned long long)dueLk[1]);
+                        Check(ranLk1 == std::vector<int>({940, 941, 942, 943, 944, 945}) && mostLk1 == 1 && minAt(atLk1) > 1.0f &&
+                                  !heldLk1 && dueLk[1] == 0,
+                              "pacing + shownhold (PacingGateDueHold): soft-due units past the spread's rate keep waiting: "
+                              "one a frame, in order, before the fade's last 0.25 s, none as due now");
+                        std::vector<float> atNh, atOh;
+                        size_t mostNh = 0, mostOh = 0;
+                        bool heldNh = true, heldOh = true;
+                        SetNpcPacingGateDueHold(1);
+                        dueRun(1000, 950, true, &atNh, &mostNh, &heldNh);
+                        const std::vector<int> ranNh = g_pcDelRan;
+                        SetNpcPacingGateDueHold(1);
+                        dueRun(1000, 960, false, &atOh, &mostOh, &heldOh);
+                        const std::vector<int> ranOh = g_pcDelRan;
+                        SetNpcPacingGateDueHold(0);
+                        Check(ranNh.size() == 5 && ranNh[0] == 959 &&
+                                  std::vector<int>(ranNh.begin() + 1, ranNh.end()) == std::vector<int>({950, 951, 952, 953}) &&
+                                  minAt(atNh) > 1.0f && !heldNh && ranOh == std::vector<int>({960, 961, 962, 963}) &&
+                                  minAt(atOh) > 1.0f && mostOh == 1 && !heldOh,
+                              "pacing + shownhold (PacingGateDueHold): the near-first unit still runs first (F1) and 8 ms "
+                              "units on 20 ms frames run as with the key off");
+                    }
                     // fix102 (rev102a S2): the period ring: one long frame of 8 is not the spread's period, two are
                     {
                         for (int k = 0; k < 9; ++k) frame(20000, {});
@@ -7444,6 +7556,7 @@ int wmain(int argc, wchar_t** argv)
     Check(InstallBulkIndexInsert(true), "BulkIndexInsert: the physics step's swap, FlushInternalAccelerationQueue and its switch found, detour placed");
     BulkInsertSelfTest();
     ShrinkSelfTest(game);  // PhysicsQueueShrinkOnce (rides on BulkIndexInsert's catch-up detour)
+    wlg::WaterLineSelfTest(game);   // WaterLineGate
     svb::SaveBytesSelfTest(game);   // SaveBytesBulk / SaveThumbnailAsync
     srid::SaveRefIdSelfTest(game);  // SaveRefIdIndex
     rsu::RigSetupSelfTest(game);    // RigVmHashMemo / RigLogicMapCache
@@ -7588,6 +7701,65 @@ int wmain(int argc, wchar_t** argv)
         FadeVtFlushTestCall(nullptr, false);
         Check(calls == 3, "fade VT flush: off again passes through");
         FadeVtFlushTestSetup(nullptr, nullptr, nullptr, nullptr, false);
+    }
+
+    // FoliageDetailTrim: the console variable's name in the exe; then the game-thread rules on fake variables with the
+    // engine's two value copies (vtable: GetFlags +0x18, Set +0x80, GetFloat +0x98; Set writes both copies as the engine does
+    // on the game thread): level 1 sets Min 0.5 at the variable's own priority (never raised), 2 or higher act as 1 (a fake HW-edge variable beside it is never written),
+    // the monitor thread's key alone writes nothing, a re-apply by the game's settings is undone, a console value (0x0B)
+    // is left alone, 0 puts the game's exact value and priority back, a Set without effect is logged once.
+    Check(FoliageDetailTrimNamesInGame(), "FoliageDetailTrim: r.Nanite.ViewMeshLODBias.Min in the exe");
+    {
+        struct FCv { void** vt; float v[2]; uint32_t flags; bool refuse; };
+        static void* vt[32];
+        vt[0x18 / 8] = reinterpret_cast<void*>(+[](void* c) -> uint32_t { return static_cast<FCv*>(c)->flags; });
+        vt[0x98 / 8] = reinterpret_cast<void*>(+[](void* c) -> float { return static_cast<FCv*>(c)->v[0]; });
+        vt[0x80 / 8] = reinterpret_cast<void*>(+[](void* c, const wchar_t* s, uint32_t by) {
+            FCv* f = static_cast<FCv*>(c);
+            if (f->refuse || (by & 0xFF000000u) < (f->flags & 0xFF000000u)) return;
+            f->v[0] = f->v[1] = static_cast<float>(wcstod(s, nullptr));
+            f->flags = (f->flags & 0x00FFFFFFu) | (by & 0xFF000000u);
+        });
+        auto nearf = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+        FCv mn{vt, {-0.567f, -0.567f}, 0x01000020u, false}, hw{vt, {32.0f, 32.0f}, 0x00000020u, false};
+        FoliageDetailTrimTestSetup(&mn);
+        SetFoliageDetailTrim(0);
+        FoliageDetailTrimOnGameThread();
+        Check(mn.v[0] == -0.567f && hw.v[0] == 32.0f, "FoliageDetailTrim: 0 leaves the game's values");
+        SetFoliageDetailTrim(1);
+        Check(mn.v[0] == -0.567f && mn.v[1] == -0.567f, "FoliageDetailTrim: the monitor thread's key alone writes nothing");
+        FoliageDetailTrimOnGameThread();
+        Check(nearf(mn.v[0], 0.5f) && nearf(mn.v[1], 0.5f) && hw.v[0] == 32.0f && hw.v[1] == 32.0f,
+              "FoliageDetailTrim: 1 sets Min 0.5 (both copies) and leaves the HW edge");
+        Check((mn.flags & 0xFF000000u) == 0x01000000u && (mn.flags & 0x20u), "FoliageDetailTrim: the variable's priority is not raised");
+        SetFoliageDetailTrim(2);
+        FoliageDetailTrimOnGameThread();
+        Check(nearf(mn.v[0], 0.5f) && nearf(mn.v[1], 0.5f) && hw.v[0] == 32.0f && hw.v[1] == 32.0f && hw.flags == 0x20u,
+              "FoliageDetailTrim: 2 acts as 1 (Min 0.5, the HW edge stays at the game's 32: level 2 dropped)");
+        SetFoliageDetailTrim(7);
+        for (int i = 0; i < 20; ++i) FoliageDetailTrimOnGameThread();
+        Check(nearf(mn.v[1], 0.5f) && hw.v[0] == 32.0f && hw.v[1] == 32.0f, "FoliageDetailTrim: 7 acts as 1 too");
+        SetFoliageDetailTrim(2);
+        mn.v[0] = mn.v[1] = -0.567f;  // the game's settings applied again at the same priority
+        for (int i = 0; i < 20; ++i) FoliageDetailTrimOnGameThread();
+        Check(nearf(mn.v[1], 0.5f), "FoliageDetailTrim: set again after the game's settings put its value back");
+        SetFoliageDetailTrim(1);
+        FoliageDetailTrimOnGameThread();
+        Check(nearf(mn.v[1], 0.5f) && hw.v[0] == 32.0f && hw.v[1] == 32.0f, "FoliageDetailTrim: 2 -> 1 keeps Min 0.5, the HW edge untouched");
+        SetFoliageDetailTrim(0);
+        FoliageDetailTrimOnGameThread();
+        Check(mn.v[0] == -0.567f && mn.v[1] == -0.567f && mn.flags == 0x01000020u && hw.flags == 0x20u,
+              "FoliageDetailTrim: 0 puts the game's exact value and priority back");
+        mn.flags = 0x0B000020u;  // the player's console
+        SetFoliageDetailTrim(1);
+        FoliageDetailTrimOnGameThread();
+        Check(mn.v[0] == -0.567f, "FoliageDetailTrim: a console value (priority 0x0B) is left alone");
+        FCv st{vt, {-0.567f, -0.567f}, 0x01000020u, true};
+        FoliageDetailTrimTestSetup(&st);
+        SetFoliageDetailTrim(1);
+        for (int i = 0; i < 100; ++i) FoliageDetailTrimOnGameThread();
+        Check(FoliageDetailTrimSets() <= 3, "FoliageDetailTrim: a Set without effect is tried at most 3 times");
+        FoliageDetailTrimTestSetup(nullptr);
     }
 
     // VtStreamingUploads : the registration of r.VT.MaxUploadsPerFrame.Streaming (exe+0xA69B5B, build 19115871).
@@ -7926,6 +8098,130 @@ int wmain(int argc, wchar_t** argv)
         Check(noneSeen && onInside && onAfter && offInside && offAfter && kvNoChange && onAgain,
               "frame generation quiet: none seen quiet; on = not quiet; inside any configure not quiet; quiet once the \"off\" returned");
         FrameGenQuietTestReset(false);
+
+        // FrameGenOffRaceFix (S-076): an "on" that reaches us while an "off" from another thread is inside AMD's configure is
+        // counted; with the key on it returns OK without reaching AMD (the "off" stays) and the configures are passed one at a
+        // time. Sequential off / on, and an "on" next to another "on", pass as before. The thread inside AMD's configure is named.
+        static std::atomic<int> rOns{0}, rOffs{0};
+        static HANDLE offGo = nullptr, offIn = nullptr, onGo = nullptr, onIn = nullptr;
+        static bool insideOk = false, nestOnce = false;
+        static int insideOn = -1;
+        struct FakeR {
+            static uint32_t Configure(void**, const void* d) {
+                const bool on = static_cast<const uint8_t*>(d)[56] != 0;
+                uint32_t tid = 0; uint64_t since = 0; uintptr_t caller = 0; int o = -1;
+                if (on && nestOnce) {  // AMD's code calling ffxConfigure again on this thread (not seen; must not deadlock)
+                    nestOnce = false;
+                    alignas(8) uint8_t nd[144] = {};
+                    const uint64_t t = 0x00020002;
+                    memcpy(nd, &t, 8);
+                    FrameGenOrderTestCall(true, nd);
+                }
+                if (on) {
+                    ++rOns;
+                    if (onIn) SetEvent(onIn);
+                    if (onGo) WaitForSingleObject(onGo, 5000);  // an "on" that stays inside AMD until released
+                    return 0;
+                }
+                if (FrameGenConfigureInside(&tid, &since, &caller, &o) && tid == GetCurrentThreadId() && since && caller && !insideOk) { insideOk = true; insideOn = o; }  // the first "off" inside
+                ++rOffs;
+                if (offIn) SetEvent(offIn);
+                if (offGo) WaitForSingleObject(offGo, 5000);  // the "off" stays inside AMD until released
+                return 0;
+            }
+        };
+        struct Caller {
+            static DWORD WINAPI Run(void* p) {
+                alignas(8) uint8_t d[144] = {};
+                const uint64_t t = 0x00020002;
+                memcpy(d, &t, 8);
+                d[56] = static_cast<uint8_t>(reinterpret_cast<uintptr_t>(p));
+                d[57] = 1;
+                return FrameGenOrderTestCall(true, d);
+            }
+        };
+        const auto overlapRun = [&](bool fix) {
+            SetFrameGenOffRaceFix(fix);
+            rOns = 0; rOffs = 0;
+            offGo = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            offIn = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            HANDLE tOff = CreateThread(nullptr, 0, &Caller::Run, reinterpret_cast<void*>(0), 0, nullptr);
+            WaitForSingleObject(offIn, 5000);  // the "off" is inside AMD
+            HANDLE tOn = CreateThread(nullptr, 0, &Caller::Run, reinterpret_cast<void*>(1), 0, nullptr);
+            DWORD onEarly = WAIT_TIMEOUT;
+            if (!fix) {
+                onEarly = WaitForSingleObject(tOn, 5000);  // without the key the "on" passes beside the "off" (event-driven)
+            } else {
+                // with the key the "on" waits for the lock: seen as a waiter, and not finished while the "off" is inside
+                for (int w = 0; w < 5000 && FrameGenRaceTestCounters().waiters < 1; ++w) Sleep(1);
+                onEarly = WaitForSingleObject(tOn, 0);
+            }
+            SetEvent(offGo);
+            WaitForSingleObject(tOff, 5000);
+            WaitForSingleObject(tOn, 5000);
+            DWORD onRet = 99;
+            GetExitCodeThread(tOn, &onRet);
+            CloseHandle(tOff); CloseHandle(tOn); CloseHandle(offGo); CloseHandle(offIn);
+            offGo = offIn = nullptr;
+            return std::make_pair(onEarly == WAIT_OBJECT_0, onRet);
+        };
+        FrameGenOrderTestReset(reinterpret_cast<void*>(&FakeR::Configure), reinterpret_cast<void*>(&Fake::Dispatch));
+        FrameGenQuietTestReset(true);
+        FrameGenRaceTestReset();
+        const auto off1 = overlapRun(false);
+        FrameGenRaceCounters rc = FrameGenRaceTestCounters();
+        const bool stockOverlap = off1.first && off1.second == 0 && rOns == 1 && rOffs == 1 && rc.overlap == 1 && rc.dropped == 0 &&
+                                  rc.offPending == 0;
+        const auto on1 = overlapRun(true);
+        rc = FrameGenRaceTestCounters();
+        const bool fixedOverlap = !on1.first && on1.second == 0 && rOns == 0 && rOffs == 1 && rc.overlap == 2 && rc.dropped == 1 &&
+                                  rc.offPending == 0;
+        // sequential: off, then on (no overlap) -> both reach AMD; on, on -> both
+        rOns = 0; rOffs = 0;
+        cfg[56] = 0; cfg[57] = 1; C(50);
+        cfg[56] = 1; C(51); C(52);
+        rc = FrameGenRaceTestCounters();
+        const bool sequential = rOns == 2 && rOffs == 1 && rc.overlap == 2 && rc.dropped == 1 && rc.offSeen == 3;
+        // an "on" holds the lock (inside AMD) while an "off" and a second "on" wait: the second "on" is dropped
+        rOns = 0; rOffs = 0;
+        SetFrameGenOffRaceFix(true);
+        onGo = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        onIn = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE tOn1 = CreateThread(nullptr, 0, &Caller::Run, reinterpret_cast<void*>(1), 0, nullptr);
+        WaitForSingleObject(onIn, 5000);  // the first "on" is inside AMD, holding the lock
+        CloseHandle(onIn);
+        onIn = nullptr;
+        HANDLE tOffW = CreateThread(nullptr, 0, &Caller::Run, reinterpret_cast<void*>(0), 0, nullptr);
+        for (int w = 0; w < 5000 && FrameGenRaceTestCounters().waiters < 1; ++w) Sleep(1);
+        HANDLE tOn2 = CreateThread(nullptr, 0, &Caller::Run, reinterpret_cast<void*>(1), 0, nullptr);
+        for (int w = 0; w < 5000 && FrameGenRaceTestCounters().waiters < 2; ++w) Sleep(1);
+        const bool bothWaiting = FrameGenRaceTestCounters().waiters == 2 && FrameGenRaceTestCounters().offPending == 1;
+        SetEvent(onGo);
+        HANDLE three[3] = {tOn1, tOffW, tOn2};
+        WaitForMultipleObjects(3, three, TRUE, 5000);
+        for (HANDLE h : three) CloseHandle(h);
+        CloseHandle(onGo);
+        onGo = nullptr;
+        rc = FrameGenRaceTestCounters();
+        const bool heldCase = bothWaiting && rOns == 1 && rOffs == 1 && rc.dropped == 2 && rc.offPending == 0 && rc.waiters == 0;
+        Check(heldCase, "FrameGenOffRaceFix on: while an \"on\" holds the lock, an \"off\" and a second \"on\" wait; the second "
+                        "\"on\" is dropped, the \"off\" reaches AMD");
+        // a configure nested on the same thread passes straight on (no second lock, no count)
+        rOns = 0; rOffs = 0;
+        nestOnce = true;
+        const uint64_t offBefore = FrameGenRaceTestCounters().offSeen;
+        cfg[56] = 1; C(60);
+        rc = FrameGenRaceTestCounters();
+        Check(rOns == 1 && rOffs == 1 && rc.offSeen == offBefore && rc.offPending == 0 && rc.waiters == 0,
+              "FrameGenOffRaceFix on: a configure nested on the same thread passes straight to AMD (no deadlock, not counted)");
+        Check(stockOverlap, "FrameGenOffRaceFix off: an \"on\" from another thread while the game's \"off\" is inside AMD is counted "
+                            "and passed beside it (the game's way)");
+        Check(fixedOverlap, "FrameGenOffRaceFix on: that \"on\" waits its turn and returns OK without reaching AMD; the \"off\" stays");
+        Check(sequential, "FrameGenOffRaceFix on: an \"off\" then an \"on\" in turn, and \"on\" after \"on\", all reach AMD");
+        Check(insideOk && insideOn == 0, "FrameGenOffRaceFix: the thread inside AMD's configure, its start, call site and on/off are known for the hang record");
+        SetFrameGenOffRaceFix(false);
+        FrameGenRaceTestReset();
+        FrameGenQuietTestReset(false);
     }
 
     // FrameGenCameraInfo: the camera desc linked to the frame generation prepare desc (build 19115871: the pNext store at
@@ -8126,10 +8422,14 @@ int wmain(int argc, wchar_t** argv)
         Check(crFails == 0, "CrashReport / HangReport self-test (handled AV dropped, AV in a slow handler written with its key, UE "
                             "fatal message, no recursion, exit writer, owners, hang clock, stack set, ring, report file kept / gone)");
         Check(FindGFrameCounter() != nullptr, "HangReport: the engine's GFrameCounter found (ConditionalCollectGarbage's compare)");
-        char alWhy[400];
+        char alWhy[600];
         const int alFails = NpcPacingActorLocationSelfTest(alWhy, sizeof alWhy);
         printf("      (%s)\n", alWhy);
         Check(alFails == 0, "NpcCreationPacing ActorLocation: the class check gives the old reads' results, without their faults on non-actors");
+        char npWhy[400];
+        const int npFails = npool::Run(npWhy, sizeof npWhy);
+        printf("      (%s)\n", npWhy);
+        Check(npFails == 0, "FName pool scan (S-103): false candidates and a span past the region answered false without an access violation, the real pool found");
     }
     GpuMemRun2();  // GpuMemoryRecord part 2: the GPU crash record in the crash file (after CrashReport's own self-test)
 

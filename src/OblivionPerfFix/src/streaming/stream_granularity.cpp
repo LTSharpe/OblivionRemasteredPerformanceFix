@@ -383,6 +383,7 @@ void StreamGranBeforeAdd(bool considerTimeLimit)
 {
     if (!g_active) return;
     NavQueryPriorityOnGameThread();  // NavQueryPriority (npcs/nav_query_priority.cpp): two loads per call once settled
+    FoliageDetailTrimOnGameThread(); // FoliageDetailTrim (render/foliage_detail_trim.cpp): a few loads per call once settled
     PhysicsSubstepCapOnGameThread(); // PhysicsSubstepCap (physics/physics_substep_cap.cpp): two loads per call once settled
     if (!considerTimeLimit) return;  // without the time limit the call registers everything (granularity 0)
     const int key = g_key.load(std::memory_order_relaxed);

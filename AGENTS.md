@@ -112,7 +112,7 @@ and an image comparison. Run `python tools\find_patterns.py --save tools\pattern
 
 **Another PC:** the fix has no paths and no per-PC settings; helper-thread counts follow the logical processors the
 game may use, and the helper-heavy fixes stay off below 8 of them (hidden key `ParallelMinProcessors`). For the benchmark: `tools\Setup-Bench.ps1` (the
-official UE4SS experimental build >= 1181 and PresentMon, downloaded from their own projects, SHA-256 recorded; UE4SS is in the game folder only while a benchmark game runs), game and
+official UE4SS release >= 4.0.0 (or experimental build >= 1181) and PresentMon, downloaded from their own projects, SHA-256 recorded; UE4SS is in the game folder only while a benchmark game runs), game and
 Documents paths from `tools\GamePaths.ps1` (override with `$env:OBLIVION_GAME_DIR` / `$env:OBLIVION_SAVED_DIR`),
 display/quality profiles in `bench/profiles.json` (`small` is the quiet default; `native` uses the monitor's
 resolution). `tools\Bench-Report.ps1` = stock vs fix, shareable report.

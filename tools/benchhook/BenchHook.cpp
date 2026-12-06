@@ -73,7 +73,7 @@ struct Shared {
     // since 2026-10-12 (observer mode); zero in a game that still has an older build of this DLL
     LONG observer;            // set by the runner: 1 = NPC AI treats the player as not there (observer mode)
     LONG talkGuard;           // in the game talkGuardPid: 1 = installed; < 0 = not: -1 RTTI, -2 command, -3 slot,
-                              // -4 write, -5 Activate slot, -6 SetPackageTarget slot
+                              // -4 write, -5 Activate slot, -6 SetPackageTarget slot, -7 low-detail combat slot
     LONG talkGuardPid;        // the game process talkGuard is about
     LONG talksRefused;        // conversation starts refused (all games since the mapping was created)
     LONG lastRefusedForm;     // form ID of the NPC refused last
@@ -83,8 +83,14 @@ struct Shared {
     LONG targetSlot;          // the AI processes' SetPackageTarget slot that was wrapped (+0x1C8 in build 19115871)
     LONG targetsRefused;      // package targets refused (the player as an AI package's target)
     LONG targetCallers[16];   // where in the game's AI the refused targets came from: 8 pairs of { exe RVA, count }
+    // since 2026-12-04 (low-detail combat); zero in a game that still has an older build of this DLL
+    LONG combatSlot;          // LowProcess's low-detail combat slot that was wrapped (+0xA80 in build 19115871)
+    LONG combatsEnded;        // low-detail fights against the player ended as the game does without a target (see below)
+    // since 2026-12-04 (call sites that read the target back unchecked); zero with an older build
+    LONG targetsPassed;       // the player let through as a package target at such a call site (see ObservedTarget)
+    LONG passedSite;          // exe RVA of the last such call site (its return address)
 };
-static_assert(sizeof(Shared) == 432, "layout is mirrored in tools\\BenchLib.cs");
+static_assert(sizeof(Shared) == 448, "layout is mirrored in tools\\BenchLib.cs");
 
 const wchar_t kMapping[] = L"Local\\OblvBenchHook";
 // A hidden tool GUI (RGP, RMV, the Radeon Developer Panel) uses its own mapping, so it never overwrites the game's
@@ -348,6 +354,27 @@ void GuardAgainstCrashUi() {
 //     refused (false: nothing activated).
 // NPCs among themselves are untouched: their packages, conversations and their cost are part of every scene.
 //
+// A refused target leaves the process with no target (null at +0x48), as when a package's target is not there. The AI
+// procedures handle that (they look for the target again and end their step if there is none; audit and review
+// 2026-12-04), with two exceptions. One is HighProcess's procedure 30 (vtable +0xAB8, exe+0x669AFA0 and its helper
+// exe+0x669CC70), used only by the "Clear Mount Position" package (an NPC steps off the spot where someone mounts a
+// horse; our mounted scenes can give it): it sets the target and reads it straight back without a check (return
+// addresses exe+0x669B432, exe+0x669CFC9), so a refusal there would crash. A target that is the player only makes it
+// move or face (the procedure classifies the target's base form; NPC_/CREA have no action case), not detect, follow,
+// fight or talk, so ObservedTarget lets the player through at any call site whose next instructions read the target
+// back unchecked (counted `targetsPassed`, last site `passedSite`; the talk and activate refusals still hold). The
+// other is LowProcess's low-detail combat (the fight of a far NPC, resolved in rounds without
+// animation): it looks for the target and then starts the rounds without checking that it found one; the first round reads
+// the missing target (crash exe+0x65C83C0 reading 0x138, seen twice in bench runs: 2026-10-14 Kvatch, 2026-12-04
+// Aleswell). In the stock game that fight's target is the player, and the procedure takes its own player branch. So the
+// fourth slot, while "observer" is set:
+//   - LowProcess's low-detail combat (process, actor): if the process has no target, it first looks for one exactly as
+//     the procedure itself does (its "pick the package target" slot); if there is still none, the procedure of
+//     MiddleLowProcess runs instead, which is the game's own answer to the same fight without a target: the actor
+//     stops combat and ends its interrupt package (Actor::StopCombat, "%.20s stops combat."). That is what already
+//     happened to the same NPC in middle-low detail under observer mode. With a target, or with observer off, the
+//     game's procedure runs unchanged.
+//
 // The slots are found, not hard-coded. StartConversation: the script command StartConversation (its command table
 // entry: name pointer first, execute function at +0x30) calls it; of the vtable offsets its execute function calls,
 // exactly one must be a slot that Character overrides while Actor and PlayerCharacter share their base version (RTTI
@@ -355,8 +382,12 @@ void GuardAgainstCrashUi() {
 // checks for the dialogue menu (`cmp eax, 3F1h`, menu type 1009) and calls StartConversation's slot. SetPackageTarget:
 // exactly one slot of HighProcess's vtable must start with `mov [rcx+48h], rdx` and a call with `dl = 1` (marking the
 // target); MiddleHighProcess has the same function there, and MiddleLow/LowProcess share one that stores the target at
-// +0x48 too (`mov [rdi+48h], rbx`) and calls the same marker. Anything else: not installed (talkGuard < 0), the game
-// runs as without it.
+// +0x48 too (`mov [rdi+48h], rbx`) and calls the same marker. Low-detail combat: exactly one slot where LowProcess and
+// MiddleLowProcess hold different functions, LowProcess's starting with `cmp qword ptr [rcx+48h], 0` and a virtual call
+// (the pick slot, which LowProcess and MiddleLowProcess share) and calling, within 0x200 bytes, the actor's forwarder to SetPackageTarget
+// (`mov rcx, [rcx+138h]` ... `jmp [rax+<SetPackageTarget slot>]`), MiddleLowProcess's loading the target
+// (`mov rcx, [rcx+48h]`) early. Anything else: not installed (talkGuard < 0), the game runs as without it (no slot is
+// wrapped: without this one, observer mode would leave the crash open).
 
 struct Range {
     const BYTE* begin = nullptr;
@@ -452,6 +483,7 @@ template <typename F> void ForEachVirtualCall(const BYTE* begin, const BYTE* end
 
 const void* g_playerVtable = nullptr;
 const BYTE* g_imageBase = nullptr;
+Range g_text;   // the exe's code, for ReadsTargetUnchecked
 
 bool IsPlayer(const void* ref) { return ref && *static_cast<const void* const*>(ref) == g_playerVtable; }
 bool Observing() { return g_shared && g_shared->observer; }
@@ -491,10 +523,24 @@ using SetPackageTargetFn = UINT_PTR (*)(void* process, void* target);
 SetPackageTargetFn g_setTargetHigh = nullptr;   // HighProcess, MiddleHighProcess
 SetPackageTargetFn g_setTargetLow = nullptr;    // MiddleLowProcess, LowProcess
 
+// True when the caller's next instructions read the package target back without a check: `mov rcx,[r64+48h]` then
+// `mov rax|rdx,[rcx]` (a null target would crash there at once). In build 19115871 exactly the two call sites of
+// HighProcess's procedure 30 (see "observer mode" above).
+bool ReadsTargetUnchecked(const BYTE* ret) {
+    if (!g_text.Contains(ret, 7)) return false;
+    return (ret[0] == 0x48 || ret[0] == 0x49) && ret[1] == 0x8B && (ret[2] & 0xF8) == 0x48 && ret[2] != 0x4C &&
+           ret[3] == 0x48 && ret[4] == 0x48 && ret[5] == 0x8B && (ret[6] == 0x01 || ret[6] == 0x11);
+}
+
 void* ObservedTarget(void* target, const void* returnAddress) {
     if (!Observing() || !IsPlayer(target)) return target;
-    InterlockedIncrement(&g_shared->targetsRefused);
     const LONG rva = static_cast<LONG>(static_cast<const BYTE*>(returnAddress) - g_imageBase);
+    if (ReadsTargetUnchecked(static_cast<const BYTE*>(returnAddress))) {
+        InterlockedIncrement(&g_shared->targetsPassed);
+        InterlockedExchange(&g_shared->passedSite, rva);
+        return target;
+    }
+    InterlockedIncrement(&g_shared->targetsRefused);
     for (int i = 0; i < 16; i += 2) {
         LONG* slot = &g_shared->targetCallers[i];
         const LONG was = InterlockedCompareExchange(slot, rva, 0);
@@ -507,6 +553,29 @@ void* ObservedTarget(void* target, const void* returnAddress) {
 }
 UINT_PTR ObserverSetTargetHigh(void* process, void* target) { return g_setTargetHigh(process, ObservedTarget(target, _ReturnAddress())); }
 UINT_PTR ObserverSetTargetLow(void* process, void* target) { return g_setTargetLow(process, ObservedTarget(target, _ReturnAddress())); }
+
+// Low-detail combat (see "observer mode" above): (process, actor), no result.
+using ProcedureFn = void (*)(void* process, void* actor);
+ProcedureFn g_lowCombat = nullptr;         // LowProcess's: looks for the target, then fights in rounds (needs one)
+ProcedureFn g_middleLowCombat = nullptr;   // MiddleLowProcess's: with no target, the actor stops combat
+LONG g_pickTargetSlot = 0;                 // the processes' "pick the package target" slot LowProcess's calls first
+
+void ObserverLowCombat(void* process, void* actor) {
+    if (Observing()) {
+        void* volatile* target = reinterpret_cast<void* volatile*>(static_cast<BYTE*>(process) + 0x48);
+        if (!*target) {
+            // what the procedure does first when it has no target (it skips this when it has one)
+            const auto pick = *reinterpret_cast<ProcedureFn const*>(*static_cast<const BYTE* const*>(process) + g_pickTargetSlot);
+            pick(process, actor);
+            if (!*target) {
+                InterlockedIncrement(&g_shared->combatsEnded);
+                g_middleLowCombat(process, actor);
+                return;
+            }
+        }
+    }
+    g_lowCombat(process, actor);
+}
 
 // The target of the first `call rel32` within 6 bytes after a `mov dl, 1` in [p, end), or null.
 const BYTE* CallAfterDl1(const BYTE* p, const BYTE* end) {
@@ -538,7 +607,7 @@ LONG WrapSlot(const Image& img, void* const* slotIn, void** original, void* hook
 }
 
 // 1 installed, 0 nothing to do (another build of this DLL in the game wrapped the slots already), < 0 not installed.
-LONG WrapConversationStarts(LONG* talkSlot, LONG* activateSlot, LONG* targetSlot) {
+LONG WrapConversationStarts(LONG* talkSlot, LONG* activateSlot, LONG* targetSlot, LONG* combatSlot) {
     const Image img = GameImage();
     void* const* actor = FindVtable(img, FindTypeDescriptor(img, ".?AVActor@@"));
     void* const* character = FindVtable(img, FindTypeDescriptor(img, ".?AVCharacter@@"));
@@ -613,11 +682,54 @@ LONG WrapConversationStarts(LONG* talkSlot, LONG* activateSlot, LONG* targetSlot
         CallAfterDl1(lowFn, lowFn + 0x30) != marker)
         return -6;
 
+    // Low-detail combat: the one slot where LowProcess's function (looks for its target, then fights in rounds through
+    // the actor's SetPackageTarget forwarder) differs from MiddleLowProcess's (checks its target first); see above
+    static const BYTE kCmpTargetZero[] = { 0x48, 0x83, 0x79, 0x48, 0x00 };          // cmp qword ptr [rcx+48h], 0
+    static const BYTE kLoadTarget[] = { 0x48, 0x8B, 0x49, 0x48 };                   // mov rcx, [rcx+48h]
+    static const BYTE kForwarder[] = { 0x48, 0x8B, 0x89, 0x38, 0x01, 0x00, 0x00,     // mov rcx, [rcx+138h]
+                                       0x48, 0x85, 0xC9, 0x74 };                     // test rcx, rcx; jz
+    static const BYTE kJmpSlot[] = { 0x48, 0x8B, 0x01, 0x48, 0xFF, 0xA0 };          // mov rax, [rcx]; jmp [rax+disp32]
+    LONG combat = -1, pick = -1;
+    candidates = 0;
+    for (size_t i = 0; i < 1024 && img.rdata.Contains(low + i, sizeof(void*)) && img.rdata.Contains(middleLow + i, sizeof(void*)) &&
+                       img.text.Contains(low[i]) && img.text.Contains(middleLow[i]); ++i) {
+        const BYTE* l = static_cast<const BYTE*>(low[i]);
+        const BYTE* m = static_cast<const BYTE*>(middleLow[i]);
+        if (l == m || !img.text.Contains(l, 0x30) || !img.text.Contains(m, 0x50)) continue;
+        if (!HasBytes(l, 0x10, kCmpTargetZero, sizeof(kCmpTargetZero)) || !HasBytes(m, 0x50, kLoadTarget, sizeof(kLoadTarget))) continue;
+        LONG firstCall = -1;
+        ForEachVirtualCall(l, l + 0x24, [&](DWORD disp) { if (firstCall < 0) firstCall = static_cast<LONG>(disp); });
+        if (firstCall <= 0 || firstCall % sizeof(void*) || firstCall >= 0x2000) continue;
+        const size_t p = firstCall / sizeof(void*);
+        if (!img.rdata.Contains(low + p, sizeof(void*)) || !img.rdata.Contains(middleLow + p, sizeof(void*)) ||
+            low[p] != middleLow[p] || !img.text.Contains(low[p]))
+            continue;
+        // the rounds are in a separate chunk of the function (.pdata splits it), within 0x200 bytes of its start
+        if (!img.text.Contains(l, 0x200)) continue;
+        bool forwards = false;
+        for (const BYTE* c = l; c + 5 <= l + 0x200 && !forwards; ++c) {
+            if (*c != 0xE8) continue;
+            const BYTE* f = c + 5 + *reinterpret_cast<const INT32*>(c + 1);
+            if (!img.text.Contains(f, 0x18) || memcmp(f, kForwarder, sizeof(kForwarder))) continue;
+            forwards = !memcmp(f + 12, kJmpSlot, sizeof(kJmpSlot)) && *reinterpret_cast<const LONG*>(f + 18) == target;
+        }
+        if (!forwards) continue;
+        combat = static_cast<LONG>(i * sizeof(void*));
+        pick = firstCall;
+        ++candidates;
+    }
+    if (candidates != 1) return -7;
+    const size_t c = combat / sizeof(void*);
+    g_pickTargetSlot = pick;
+    g_middleLowCombat = reinterpret_cast<ProcedureFn>(middleLow[c]);
+
     *talkSlot = talk;
     *activateSlot = activate;
     *targetSlot = target;
+    *combatSlot = combat;
     g_playerVtable = player;
     g_imageBase = img.base;
+    g_text = img.text;
     const LONG wrapped[] = {
         WrapSlot(img, character + talk / sizeof(void*), reinterpret_cast<void**>(&g_startConversation),
                  reinterpret_cast<void*>(&ObserverStartConversation)),
@@ -627,6 +739,7 @@ LONG WrapConversationStarts(LONG* talkSlot, LONG* activateSlot, LONG* targetSlot
         WrapSlot(img, middleHigh + t, reinterpret_cast<void**>(&g_setTargetHigh), reinterpret_cast<void*>(&ObserverSetTargetHigh)),
         WrapSlot(img, middleLow + t, reinterpret_cast<void**>(&g_setTargetLow), reinterpret_cast<void*>(&ObserverSetTargetLow)),
         WrapSlot(img, low + t, reinterpret_cast<void**>(&g_setTargetLow), reinterpret_cast<void*>(&ObserverSetTargetLow)),
+        WrapSlot(img, low + c, reinterpret_cast<void**>(&g_lowCombat), reinterpret_cast<void*>(&ObserverLowCombat)),
     };
     LONG status = 1;
     for (LONG w : wrapped) {
@@ -644,13 +757,17 @@ void InstallTalkGuard() {
     wchar_t name[64];
     wsprintfW(name, L"Local\\OblvBenchHook.Observer.%lu", GetCurrentProcessId());
     const HANDLE first = CreateEventW(nullptr, TRUE, FALSE, name);
+    // A second, newer build in a reused game therefore keeps the first build's wrappers (and its shared-memory layout):
+    // with a build from before 2026-12-04 combatSlot stays 0, and the runner warns that the low-detail combat wrap is
+    // missing (BenchLib TalkGuardText, Run-Benchmark's "NPC conversation guard" line).
     if (first && GetLastError() == ERROR_ALREADY_EXISTS) return;
-    LONG talk = 0, activate = 0, target = 0;
-    const LONG status = WrapConversationStarts(&talk, &activate, &target);
+    LONG talk = 0, activate = 0, target = 0, combat = 0;
+    const LONG status = WrapConversationStarts(&talk, &activate, &target, &combat);
     if (!g_shared || status == 0) return;
     InterlockedExchange(&g_shared->talkGuardPid, static_cast<LONG>(GetCurrentProcessId()));
     InterlockedExchange(&g_shared->talkSlot, talk);
     InterlockedExchange(&g_shared->activateSlot, activate);
+    InterlockedExchange(&g_shared->combatSlot, combat);
     InterlockedExchange(&g_shared->targetSlot, target);
     InterlockedExchange(&g_shared->talkGuard, status);
 }

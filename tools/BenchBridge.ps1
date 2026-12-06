@@ -620,13 +620,18 @@ function Copy-SharedFile([string]$from, [string]$to) {
 <# Is the lab DLL writing its crash dumps right now? (FullCrashDump: the crashed game waits in UE's crash handling while
    OblivionPerfFix-dumpwriter.exe writes the full dump; the memory snapshot before the writer starts took ~20 s at 4K on
    2026-10-20.) A reason string while it is, $null when not (no lab dump, finished, or the game gone with no writer left). #>
+# Start markers of the dump in the DLL log: UE's crash handler reached the lab DLL's minidump hook, or (crash65ef design,
+# 2026-12-04) the DLL's crash watchdog starts the full dump itself for a crash that UE's handler never sees (a thread
+# without UE frames, e.g. BSTaskManagerThread, whose crash goes to UE4SS's filter: "Fatal Error!" dialog, no UE dump).
+$script:LabDumpStartMarkers = @('[crash] UE is reporting a crash', '[crash] full dump for a crash outside UE')
 function Get-LabCrashDumpState {
     if (Get-Process OblivionPerfFix-dumpwriter -ErrorAction SilentlyContinue) { return 'the lab dump writer is running' }
     if (-not (Get-Game)) { return $null }
     $tail = Read-FileTail (Join-Path $script:GameWin64 $script:FixLogName) 1MB
-    $i = $tail.LastIndexOf('[crash] UE is reporting a crash')
+    $i = -1
+    foreach ($m in $script:LabDumpStartMarkers) { $i = [math]::Max($i, $tail.LastIndexOf($m)) }
     if ($i -lt 0) { return $null }
-    if ($tail.Substring($i) -match 'UE goes on with the crash|full memory dump (written|FAILED|skipped)') { return $null }
+    if ($tail.Substring($i) -match '(UE|the game) goes on with the crash|full memory dump (written|FAILED|skipped)') { return $null }
     'the game is writing its crash dumps (the DLL log has the crash, not yet the end of its dump)'
 }
 
@@ -634,8 +639,15 @@ function Get-LabCrashDumpState {
    note ('' when there was nothing to wait for). #>
 # 1800 s: the lab DLL now writes a complete full dump at every crash, from the game itself when no snapshot can be taken
 # (minutes at 4K; 542.7 s for 23.3 GB on 2026-10-21), and the game must not be ended under it (2026-10-21, worker crashfull)
-function Wait-LabCrashDump([int]$MaxSec = 1800) {
+# -GraceSec (crash65ef, 2026-12-04): after a crash the runner saw, wait up to that long for a dump to START: the DLL's
+# watchdog starts the full dump of a crash outside UE's handler only once the crashing thread has been inside the
+# exception's handling for 3 s, and the runner may see the crash dialog sooner. 0 = no grace (the old behaviour).
+function Wait-LabCrashDump([int]$MaxSec = 1800, [int]$GraceSec = 0) {
     $why = Get-LabCrashDumpState
+    if (-not $why -and $GraceSec -gt 0 -and (Get-Game)) {
+        $g = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $why -and $g.Elapsed.TotalSeconds -lt $GraceSec -and (Get-Game)) { Start-Sleep -Milliseconds 500; $why = Get-LabCrashDumpState }
+    }
     if (-not $why) { return '' }
     Write-Host "waiting for the lab crash dump ($why; at most $MaxSec s)"
     $sw = [Diagnostics.Stopwatch]::StartNew()

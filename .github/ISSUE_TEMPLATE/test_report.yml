@@ -1,5 +1,5 @@
 name: Test report (it works / it doesn't on my PC)
-description: Tried the beta? Tell us how it went on your hardware. This is how the fix gets out of beta.
+description: Tried it? Tell us how it went on your hardware, so we can see what still needs work.
 labels: [test-report]
 body:
   - type: markdown

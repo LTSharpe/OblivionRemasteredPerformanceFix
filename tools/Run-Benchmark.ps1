@@ -877,7 +877,9 @@ function Invoke-Recovery([string]$runDir, [int]$n, [string]$problem, [datetime]$
     # full memory dump (UE's minidump file stays open until then): let it finish before copying and ending the game.
     # Since 2026-10-20 (npcpromo) also before the writer exists: the memory snapshot before it can take ~20 s at 4K, and
     # a run that checked only for the writer copied too early and failed, after which the next run ended the game under it.
-    $w = Wait-LabCrashDump
+    # crash65ef (2026-12-04): a crash UE's handler never sees (UE4SS's "Fatal Error!" dialog) gets its full dump from the
+    # DLL's watchdog 3 s after the fault: give it up to 8 s to start before deciding there is nothing to wait for
+    $w = Wait-LabCrashDump -GraceSec $(if ($problem -match 'crash|dialog') { 8 } else { 0 })
     if ($w) { $notes.Add($w); Step $w }
     # UE's crash report folder of this game process (crash context, minidump, breadcrumbs: about 1 MB)
     $crashes = Join-Path $script:GameSaved 'Crashes'
@@ -1173,7 +1175,10 @@ function Invoke-Session([string]$kind, [string]$runDir, [object[]]$sceneList, [i
                 # NPC AI treats the invisible player as not there: forced greetings need no detection, so `tdetect` does
                 # not stop them, and the open conversation pauses the world (the hook DLL turns them away)
                 $session.talkGuard = Set-BenchObserver $true $game.Id
-                if ([OblvBench.GameHider]::TalkGuardFor($game.Id) -eq 1) { Step "NPC conversation guard: $($session.talkGuard)" }
+                if ([OblvBench.GameHider]::TalkGuardFor($game.Id) -eq 1) {
+                    if ($session.talkGuard -match 'OLDER hook build') { Warn "NPC conversation guard: $($session.talkGuard)" }
+                    else { Step "NPC conversation guard: $($session.talkGuard)" }
+                }
                 else { Warn "NPCs can still start conversations with the player (a forced greeting pauses the world for the rest of its scene): the hook's conversation guard is $($session.talkGuard)" }
                 $script:talksSeen = [OblvBench.GameHider]::TalksRefused; $script:targetsSeen = [OblvBench.GameHider]::TargetsRefused
             }
@@ -1539,14 +1544,15 @@ function Invoke-Session([string]$kind, [string]$runDir, [object[]]$sceneList, [i
 
         # NPCs whose AI went for the player during the scene, turned away by the hook (spectator mode): AI packages that
         # found no target in the player, and conversation starts refused. A package aimed at the player looks for its
-        # target again on the NPC's next AI update, so one NPC can count many times.
+        # target again on the NPC's next AI update, so one NPC can count many times. A far NPC's low-detail fight against the player
+        # ends instead (as the game does when that fight has no target; 2026-12-04): "fights ended".
         function Test-Talks([string]$scene) {
             if ($SelfTest -or $NoSpectate) { return }
             $n = [OblvBench.GameHider]::TalksRefused; $t = [OblvBench.GameHider]::TargetsRefused
             $dn = $n - [int]$script:talksSeen; $dt = $t - [int]$script:targetsSeen
             if ($dn -gt 0 -or $dt -gt 0) {
                 $who = if ($dn -gt 0) { " (last NPC: form $([OblvBench.GameHider]::LastRefusedForm), from $([OblvBench.GameHider]::LastRefusedCaller))" } else { '' }
-                Step "${scene}: NPC AI turned away from the player: $dt package target(s), $dn conversation start(s)$who; target call sites so far: $([OblvBench.GameHider]::TargetCallers)"
+                Step "${scene}: NPC AI turned away from the player: $dt package target(s), $dn conversation start(s)$who; target call sites so far: $([OblvBench.GameHider]::TargetCallers)$(if (($ce = [OblvBench.GameHider]::CombatsEnded) -gt 0) { "; far low-detail fights against the player ended so far: $ce" })$(if (($tp = [OblvBench.GameHider]::TargetsPassed) -gt 0) { "; player let through where the game reads the target back unchecked: $tp (last at exe+0x$('{0:X}' -f [OblvBench.GameHider]::PassedSite))" })"
                 $session.talksRefused = [int]$session.talksRefused + $dn
                 $session.targetsRefused = [int]$session.targetsRefused + $dt
             }
@@ -1571,6 +1577,11 @@ function Invoke-Session([string]$kind, [string]$runDir, [object[]]$sceneList, [i
                 $null = Move-ToFlightStart $first
                 $script:place = $null
                 Send-Bench 'prep' | Out-Null
+                # Its hour and weather too (2026-12-05, promo3watch): the warm-up then compiles and streams in the light
+                # the flight is measured in. Before, a showcase-midday flight warmed up at 01:15 and was set to 12:00
+                # 3.5 s before it started (two 52-55 ms frames in its first 3 s). The scene sets them again (same values).
+                Set-Conditions $first
+                Step "conditions of $($first.id) set before the warm-up$(if ($script:sceneCond) { ": $($script:sceneCond.atSet)" })"
             }
             Set-BenchStatus @{ phase = 'shader warm-up' }
             if ($NoWarmup) { $session.quietSec = 0; Step 'no shader warm-up wait (-NoWarmup)' }
@@ -1956,7 +1967,16 @@ function Invoke-Session([string]$kind, [string]$runDir, [object[]]$sceneList, [i
                             Step "$($scene.id): recorded $($video.file) ($($video.seconds) s)"
                         }
                         $shot = if ($flyOpt -match '\bfadeout=') { $null } else { Save-Shot $scene.id }
-                        Add-Segment @{ id = $scene.id; type = 'fly'; t0 = $t0; t1 = $t1; shot = $shot; state = Get-BenchState; events = $events; video = $video }
+                        # Fades are not measured (user, 2026-12-05): the scene's numbers cover the flight from the end of
+                        # its fade-in to the start of its fade-out (m0..m1). t0/t1 stay the timed flight (fly=start..done),
+                        # which the analysis tools use as flight second 0.
+                        $fi = if ($flyOpt -match '\bfadein=([\d.]+)') { [double]$Matches[1] } else { 0 }
+                        $fo = if ($flyOpt -match '\bfadeout=([\d.]+)') { [double]$Matches[1] } else { 0 }
+                        $m0 = $t0 + 1000 * $fi
+                        $m1 = if ($done -and $done.Text -match 'reason=arrived') { $t1 - 1000 * $fo } else { $t1 }    # a flight cut short did not fade out
+                        $flySeg = @{ id = $scene.id; type = 'fly'; t0 = $t0; t1 = $t1; shot = $shot; state = Get-BenchState; events = $events; video = $video }
+                        if (($fi -gt 0 -or $fo -gt 0) -and $m1 -gt $m0) { $flySeg.m0 = $m0; $flySeg.m1 = $m1; $flySeg.fadeIn = $fi; $flySeg.fadeOut = $fo }
+                        Add-Segment $flySeg
                     } finally {
                         if ($rec -and -not $recStop) { try { $null = Stop-ObsRecord } catch { Warn "OBS: $_" } }
                         if ($music -and -not $music.HasExited) { try { $music.Kill() } catch {} }
@@ -2022,9 +2042,13 @@ function Invoke-Session([string]$kind, [string]$runDir, [object[]]$sceneList, [i
         $log = [OblvBench.FrameLog]::Load($framesCsv)
         $sampler.WriteTimeline((Join-Path $runDir "$tag-threads.csv"), $session.segments[0].t0)
         $results = foreach ($seg in $session.segments) {
-            $f = $log.Stats($seg.t0, $seg.t1)
-            $wall = $seg.t1 - $seg.t0
-            $use = $sampler.Query($seg.t0, $seg.t1)
+            # the measured window: a fading flight's m0..m1 (fades left out), else the whole scene. t0/t1 (t0Ms/t1Ms in
+            # result.json) stay the scene's own start and end.
+            $mA = if ($null -ne $seg.m0) { $seg.m0 } else { $seg.t0 }
+            $mB = if ($null -ne $seg.m1) { $seg.m1 } else { $seg.t1 }
+            $f = $log.Stats($mA, $mB)
+            $wall = $mB - $mA
+            $use = $sampler.Query($mA, $mB)
             $threads = [ordered]@{}
             foreach ($n in 'GameThread', 'RenderThread', 'RHIThread', 'OblivionThread') {
                 $ms = ($use | Where-Object Name -eq $n | Measure-Object CpuMs -Sum).Sum
@@ -2048,18 +2072,19 @@ function Invoke-Session([string]$kind, [string]$runDir, [object[]]$sceneList, [i
                 frameGen = ($wall -gt 0 -and $fgMs / $wall -gt 0.01)          # FSR frame generation ran: fps counts generated frames too
                 # on-screen runs (-Visible/-Watch): share of the measured time the game was not the foreground window (the
                 # game turns frame generation off and lowers its sound then); hidden runs: $null (never in front, by design)
-                notForegroundPct = if ($Visible -and ($fgs = $sampler.ForegroundShare($seg.t0, $seg.t1)) -ge 0) { Rnd (100 * (1 - $fgs)) 1 } else { $null }
+                notForegroundPct = if ($Visible -and ($fgs = $sampler.ForegroundShare($mA, $mB)) -ge 0) { Rnd (100 * (1 - $fgs)) 1 } else { $null }
                 threads = $threads; workerCores = Rnd ($workers / $wall) 2; driverCompileCores = Rnd ($d3d / $wall) 2; processCores = Rnd ($total / $wall) 2
-                ioReadMBps = Rnd ($sampler.IoReadMB($seg.t0, $seg.t1) / ($wall / 1000)); privateGB = Rnd ($sampler.PrivateGB($seg.t1)) 2
+                ioReadMBps = Rnd ($sampler.IoReadMB($mA, $mB) / ($wall / 1000)); privateGB = Rnd ($sampler.PrivateGB($mB)) 2
                 # memory state (2026-10-06): door and hitch numbers follow the PC's memory pressure (hard paging)
-                wsGB = Rnd ($sampler.WorkingSetGB($seg.t1)) 2; faultsPerSec = Rnd ($sampler.FaultsPerSec($seg.t0, $seg.t1))
-                hardFaultsPerSec = Rnd ($sampler.HardFaultsPerSec($seg.t0, $seg.t1)) 1
-                availMinMB = Rnd ($sampler.AvailMinMB($seg.t0, $seg.t1)); pageInsPerSec = Rnd ($sampler.PageInsPerSec($seg.t0, $seg.t1))
-                pageInsMaxPerSec = Rnd ($sampler.PageInsMaxPerSec($seg.t0, $seg.t1))
+                wsGB = Rnd ($sampler.WorkingSetGB($mB)) 2; faultsPerSec = Rnd ($sampler.FaultsPerSec($mA, $mB))
+                hardFaultsPerSec = Rnd ($sampler.HardFaultsPerSec($mA, $mB)) 1
+                availMinMB = Rnd ($sampler.AvailMinMB($mA, $mB)); pageInsPerSec = Rnd ($sampler.PageInsPerSec($mA, $mB))
+                pageInsMaxPerSec = Rnd ($sampler.PageInsMaxPerSec($mA, $mB))
                 # other processes' CPU (2026-10-26): a parallel build on this PC made bursts of 25-80 ms game frames
-                otherCores = Rnd ($sampler.OtherCores($seg.t0, $seg.t1)) 2; otherCoresMax = Rnd ($sampler.OtherCoresMax($seg.t0, $seg.t1)) 2
+                otherCores = Rnd ($sampler.OtherCores($mA, $mB)) 2; otherCoresMax = Rnd ($sampler.OtherCoresMax($mA, $mB)) 2
                 shot = $seg.shot
             }
+            if ($null -ne $seg.m0) { $r.m0Ms = Rnd $mA 1; $r.m1Ms = Rnd $mB 1; $r.fadeInSec = $seg.fadeIn; $r.fadeOutSec = $seg.fadeOut }
             # CPU ms per frame of every thread name that used at least 0.05 ms per frame (RHISubmissionThread, workers, pools, ...)
             $all = [ordered]@{}
             if ($f.Frames) { foreach ($u in $use) { $v = $u.CpuMs / $f.Frames; if ($v -ge 0.05) { $all[$u.Name] = Rnd $v 2 } } }
@@ -2074,8 +2099,8 @@ function Invoke-Session([string]$kind, [string]$runDir, [object[]]$sceneList, [i
             }
             if ($seg.type -ne 'static') {
                 $plot = Join-Path $plotDir (($seg.id -replace '[\/]', '-') + '.png')
-                $marks = if ($seg.type -eq 'door') { , [double[]]@(($seg.tA - $seg.t0)) } else { , [double[]]@() }
-                $labels = if ($seg.type -eq 'door') { , [string[]]@('arrived') } else { , [string[]]@() }
+                $marks = if ($seg.type -eq 'door') { , [double[]]@(($seg.tA - $seg.t0)) } elseif ($null -ne $seg.m0) { , [double[]]@(($mA - $seg.t0), ($mB - $seg.t0)) } else { , [double[]]@() }
+                $labels = if ($seg.type -eq 'door') { , [string[]]@('arrived') } elseif ($null -ne $seg.m0) { , [string[]]@('faded in', 'fade-out') } else { , [string[]]@() }
                 [OblvBench.Plot]::FrameTimes($log.Series($seg.t0, $seg.t1), $plot, "$($seg.id): frame time", $marks, $labels)
                 $r.plot = 'plots/' + (Split-Path $plot -Leaf)
                 # which thread was busy when: one row per 250 ms sample
@@ -2167,7 +2192,7 @@ function Write-Report($result, [string]$runDir) {
     $perf = $result.sessions | Where-Object { $_.kind -eq 'perf' }
     if ($perf -and $perf.scenes) {
         $md.Add('## Scenes'); $md.Add('')
-        $md.Add('static = standing still; fly and walk = moving through the world (streaming shows up as hitches). ms columns are CPU time per frame on that thread. FG = frame generation ran (fps include generated frames).'); $md.Add('')
+        $md.Add('static = standing still; fly and walk = moving through the world (streaming shows up as hitches); a flight that fades in or out from black is measured without its fades. ms columns are CPU time per frame on that thread. FG = frame generation ran (fps include generated frames).'); $md.Add('')
         $md.Add('| Scene | type | fps | 1% low | worst ms | hitches | hitch ms | Game ms | Render ms | RHI ms | GPU ms | limited by | IO MB/s | plot |')
         $md.Add('|---|---|---|---|---|---|---|---|---|---|---|---|---|---|')
         foreach ($s in $perf.scenes | Where-Object { $_.type -ne 'door' }) {

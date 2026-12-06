@@ -1,4 +1,4 @@
-# Builds the fix DLL on every push and pull request. For a version tag (v1.0.0-beta) it also packages the release zips
+# Builds the fix DLL on every push and pull request. For a version tag (v2.0.0) it also packages the release zips
 # (the fix in three layouts, and the benchmark kit),
 # attests where it was built (gh attestation verify) and creates a DRAFT release: a maintainer reviews and publishes it.
 # Then virustotal.yml scans the zips and adds the results to the draft. Publishing it starts nexus.yml (Nexus Mods).
@@ -32,7 +32,7 @@ jobs:
         if: github.ref_type == 'tag'
         shell: pwsh
         run: |
-          # v1.0.0 or v1.0.0-beta both belong to OPF_VERSION "1.0.0"; the CHANGELOG must have a section for the full tag.
+          # v2.0.0 or v2.0.0-rc both belong to OPF_VERSION "2.0.0"; the CHANGELOG must have a section for the full tag.
           $tag = '${{ github.ref_name }}'.Substring(1)
           $ver = (Select-String -Path src/OblivionPerfFix/src/core/common.h -Pattern '#define OPF_VERSION "([^"]+)"').Matches[0].Groups[1].Value
           if (($tag -split '-')[0] -ne $ver) { throw "Tag $tag does not match OPF_VERSION $ver in common.h" }
@@ -161,7 +161,7 @@ jobs:
           $ghArgs = @('release', 'create', '${{ github.ref_name }}', '${{ steps.pkg.outputs.zip }}', '${{ steps.pkg.outputs.zipGamePass }}',
                       '${{ steps.pkg.outputs.zipObse }}', '${{ steps.pkg.outputs.zipBench }}', 'SHA256SUMS.txt', 'src/OblivionPerfFix/build/OblivionPerfFix.pdb',
                       '--draft', '--title', 'OblivionPerfFix ${{ steps.pkg.outputs.version }}', '--notes-file', 'release-notes.md')
-          # Betas are normal releases (Latest once published); only -rc / -test tags are pre-releases.
+          # Normal releases are Latest once published; only -rc / -test tags are pre-releases (the -beta tags of 1.x were normal releases).
           if ('${{ steps.pkg.outputs.version }}' -match '-(rc|test)') { $ghArgs += '--prerelease' } else { $ghArgs += '--latest' }
           gh @ghArgs
           if ($LASTEXITCODE) { throw "gh release create failed ($LASTEXITCODE)" }

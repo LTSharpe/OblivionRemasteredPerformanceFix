@@ -616,6 +616,7 @@ float ShownHoldLevel(const uint8_t* comp)
     return s && (s->phase == kHold || s->phase == kConv) ? s->h : 0.0f;
 }
 
+
 // rev96g follow-up (port102): how much faster than the game's fade this component's shown level falls (hRel / vRel while a
 // released hold converges, else 1): PacingHairActor's fade rate reads the shown level and assumed the game's speed. Game
 // thread.

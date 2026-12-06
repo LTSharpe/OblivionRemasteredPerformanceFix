@@ -7,6 +7,8 @@
 // body, its first 10 bytes relocated to the trampoline and a jmp written; the refresh's `call [rax+0x608]` at exe+0x48301FE
 // replaced by a call to a stub + nop; the decision with fakes inside / outside the view-switch scope and the CreateChildActor
 // hook against a fake vtable (skipped only once, only right after a keep, only for that component).
+// Mesh guard (fix102, 2026-12-01; S-102): the body-part mesh offset +0x330 read from the refresh's SetCastShadow tail; a piece
+// whose mesh is null or dying is not kept (the game's calls run, counted), a piece with its mesh is kept as before.
 #pragma once
 
 namespace ers {
@@ -24,6 +26,7 @@ void SelfTest(const GameModule& game)
     EquipOneSpawnSites s{};
     const char* why = "";
     const bool found = EquipRefreshOneSpawnLocate(game, &s, &why);
+    const EquipOneSpawnSites s0 = s;  // the sites before the install (a second locate below clears s)
     if (!found) printf("    one spawn locate: %s\n", why);
     Check(found && at(s.refresh, 0x4830170) && at(s.call, 0x48301DC) && at(s.setClass, 0x3043D90),
           "one spawn: refresh exe+0x4830170, its SetChildActorClass call exe+0x48301DC -> exe+0x3043D90");
@@ -57,6 +60,24 @@ void SelfTest(const GameModule& game)
     Check(back == swAt + 10, "keep: the trampoline jumps back to SwitchPOV+0x0A");
     Check(EquipRefreshKeepTestViewOff() == 0x97A && EquipRefreshKeepTestSkipOff() != 0 && EquipRefreshKeepTestSkipOff() < 0x2000,
           "keep: SwitchPOV's view byte +0x97A and skip flag read from its code");
+    Check(EquipRefreshKeepTestMeshOff() == 0x330 && memcmp(game.base + 0x483026B, "\x48\x8B\x8F\x30\x03\x00\x00", 7) == 0,
+          "keep: the body-part mesh +0x330 read from the refresh's SetCastShadow tail (mov rcx,[rdi+0x330] at exe+0x483026B)");
+    Check(found && s0.meshOff == 0x330, "keep: locate pins the tail (the dead test's jne skips exactly SetCastShadow + the three event calls)");
+    {   // review fix102rev: the mesh offset not found (or odd) -> the keep is refused before anything is written
+        uint8_t swNow[10], vcNow[6];
+        memcpy(swNow, swAt, 10);
+        memcpy(vcNow, game.base + 0x48301FE, 6);
+        const char* w = "";
+        EquipOneSpawnSites bad = s0;
+        bad.meshOff = 0;
+        const bool r0 = EquipRefreshKeepTestInstall(bad, &w);
+        const bool why0 = w && strstr(w, "mesh read") != nullptr;
+        bad.meshOff = 0x334;
+        const bool r1 = EquipRefreshKeepTestInstall(bad, &w);
+        const bool why1 = w && strstr(w, "mesh read") != nullptr;
+        Check(!r0 && why0 && !r1 && why1 && !memcmp(swNow, swAt, 10) && !memcmp(vcNow, game.base + 0x48301FE, 6),
+              "keep: mesh offset not found (0) or odd (0x334) -> the keep install refuses first, with its log reason, nothing written");
+    }
     {  // review S1-1: the scope is entered only on a real view change (SwitchHook against a fake trampoline)
         using SwFn = uint64_t (*)(uint8_t*, uint64_t, uint64_t, uint64_t);
         const SwFn sh = reinterpret_cast<SwFn>(EquipRefreshKeepTestSwitchHook());
@@ -86,10 +107,15 @@ void SelfTest(const GameModule& game)
     void* const orig = EquipRefreshOneSpawnTestSetup(reinterpret_cast<void*>(&FakeSetClass), 0x2C0, 0x2C8, 0x2D0);
     using HookFn = void (*)(uint8_t*, void*, void*);
     const HookFn hook = reinterpret_cast<HookFn>(EquipRefreshOneSpawnTestHook());
-    alignas(16) static uint8_t clsA[0x60], clsB[0x60], child[0x40], tpl[0x40], cac[0x300];
+    alignas(16) static uint8_t clsA[0x60], clsB[0x60], child[0x400], tpl[0x40], cac[0x300], mesh[0x40];
+    auto setMesh = [&](bool has, uint32_t flags) {  // the piece's body-part mesh at child+0x330 (fix102)
+        memset(mesh, 0, sizeof mesh); memcpy(mesh + 8, &flags, 4);
+        void* m = has ? static_cast<void*>(mesh) : nullptr; memcpy(child + 0x330, &m, 8);
+    };
     auto setup = [&](void* childCls, uint32_t flags, void* tplCls, bool hasChild) {
         memset(child, 0, sizeof child); memset(tpl, 0, sizeof tpl); memset(cac, 0, sizeof cac);
         memcpy(child + 8, &flags, 4); memcpy(child + 0x10, &childCls, 8); memcpy(tpl + 0x10, &tplCls, 8);
+        setMesh(true, 0);
         void* k = clsA; memcpy(cac + 0x2C0, &k, 8);
         void* c = hasChild ? static_cast<void*>(child) : nullptr; memcpy(cac + 0x2C8, &c, 8);
         void* tp = tplCls ? static_cast<void*>(tpl) : nullptr; memcpy(cac + 0x2D0, &tp, 8);
@@ -136,6 +162,24 @@ void SelfTest(const GameModule& game)
     Check(g_creates == 1, "keep: the skip is armed for one call only");
     setup(clsA, 0x20000000u, nullptr, true);
     Check(refresh(clsA, cac) == 11, "keep: inside a view switch, dying child -> the game's two calls");
+    {   // fix102 (S-102): a piece that has lost its body-part mesh is rebuilt, not kept
+        const uint64_t n0 = EquipRefreshKeepTestNoMesh();
+        setup(clsA, 0, nullptr, true);
+        setMesh(false, 0);
+        Check(refresh(clsA, cac) == 11 && EquipRefreshKeepTestNoMesh() == n0 + 1,
+              "keep: inside a view switch, the piece's mesh null -> the game's two calls (rebuilt), counted");
+        setMesh(true, 0x40000000u);
+        Check(refresh(clsA, cac) == 11 && EquipRefreshKeepTestNoMesh() == n0 + 2, "keep: the piece's mesh dying (garbage) -> the game's two calls");
+        setMesh(true, 0x20000000u);
+        Check(refresh(clsA, cac) == 11, "keep: the piece's mesh pending kill -> the game's two calls");
+        SetEquipRefreshOneSpawn(1);
+        setMesh(false, 0);
+        Check(refresh(clsA, cac) == 1, "keep + one spawn: the piece's mesh null -> one build (the refresh's CreateChildActor)");
+        SetEquipRefreshOneSpawn(0);
+        setMesh(true, 0);
+        Check(refresh(clsA, cac) == 0 && EquipRefreshKeepTestNoMesh() == n0 + 4, "keep: the mesh back -> kept again, no count");
+        Check(!EquipRefreshKeepMeshOk(other), "keep: a component without a child has no mesh");
+    }
     setup(clsA, 0, nullptr, true);
     SetEquipRefreshKeepActor(0);
     Check(refresh(clsA, cac) == 11, "keep off (live), one spawn off: the game's two calls");

@@ -999,7 +999,7 @@ int g_recordNo = 0;                // records written this session (the summary 
 
 // The verdict line: where our code is, by the stack. A hook stub or patched site on the route names the key it belongs to;
 // it is called the cause only when the fault is in it.
-void Verdict(const uint64_t* pc, int depth, bool fault)
+void Verdict(const uint64_t* pc, int depth, bool fault, const char* rtNote = nullptr, bool rtCausal = false)
 {
     const char* route = nullptr;  // the first named owner of a stub / patched site on the stack
     bool faultOurs = false, inStub = false, opfOnStack = false;
@@ -1022,12 +1022,92 @@ void Verdict(const uint64_t* pc, int depth, bool fault)
             inStub || route ? (route ? route : "?") : "", inStub || route ? ")" : "");
     else if (opfOnStack)
         Out("verdict: OblivionPerfFix code on the stack (hook of %s), %s elsewhere\n", route ? route : "no named key", fault ? "the fault" : "the thread waits");
+    else if (rtNote && rtCausal)
+        Out("verdict: no OblivionPerfFix code on the game thread; it waits for the render thread (next line)\n");
     else
         Out("verdict: no OblivionPerfFix code involved\n");
+    if (rtNote) Out("%s\n", rtNote);
+}
+
+bool WindowsModule(const Mod* m)
+{
+    static const char* const sys[] = {"ntdll.dll", "KERNELBASE.dll", "kernel32.dll", "win32u.dll", "user32.dll", "D3D12Core.dll",
+                                      "d3d12.dll", "dxgi.dll"};
+    for (const char* n : sys)
+        if (m && _stricmp(m->name, n) == 0) return true;
+    return false;
+}
+
+// S-076: a line about the render thread for the hang summary, when the game thread waits on it: the render thread has begun no
+// frame since the game thread's frame began (or its frames are not counted). Names the render thread's first frame outside
+// Windows / D3D12, our code on its stack (the hook's key when a stub or patched site names it), and, when the render thread is
+// inside AMD's frame generation configure that our ffxConfigure redirection passes on, that call (on/off, the game's call site,
+// how long). Returns false (no line) when the render thread made frames during the hang or has no stack.
+// S-076: a line about the render thread for the hang summary when it has begun no frame since the game thread's frame began (or
+// its frames are not counted). It names the render thread's first frame outside Windows / D3D12, our code on its stack (the
+// hook's key when a stub or patched site names it), and, when the render thread is inside AMD's frame generation configure that
+// our ffxConfigure redirection passed on, that call (on/off, the game's call site, how long). *causal = the render thread is busy
+// in a known place (inside AMD's configure, or our code on its stack): only then does the verdict say the game thread waits for
+// it; otherwise the line says it "has begun no frame either" (the frame count is sampled on the watchdog's tick, so a game
+// thread hanging alone also shows 0 render frames). Returns false (no line) when the render thread made frames or has no stack.
+bool RenderThreadNote(char* out, size_t cap, const uint64_t* pc, int depth, uint32_t rtTid, bool counted, uint64_t framesSince,
+                      double lastAgoS, uint64_t nowQpc, bool* causal = nullptr)
+{
+    if (causal) *causal = false;
+    if (!out || cap < 64 || !pc || depth <= 0 || (counted && framesSince > 0)) return false;
+    int first = -1;
+    for (int k = 0; k < depth && first < 0; ++k)
+        if (!WindowsModule(ModOf(pc[k]))) first = k;
+    const char* route = nullptr;
+    int ours = -1;
+    bool amdFg = false;
+    for (int k = 0; k < depth; ++k) {
+        const char* owner = nullptr;
+        uint32_t by = 0;
+        const int kind = TryOwnerOf(reinterpret_cast<const void*>(pc[k]), &owner, &by, nullptr, k > 0);
+        const Mod* m = ModOf(pc[k]);
+        if ((kind == 1 || kind == 2) && !route) route = owner ? owner : "a key of ours";
+        if (ours < 0 && (kind == 1 || kind == 2 || (m && m->base == reinterpret_cast<uint64_t>(g_selfBase)))) ours = k;
+        if (m && (_strnicmp(m->name, "amd_fidelityfx", 14) == 0 || _strnicmp(m->name, "amdxcffx", 8) == 0)) amdFg = true;
+    }
+    uint32_t cfgTid = 0;
+    uint64_t since = 0;
+    uintptr_t caller = 0;
+    int on = 0;
+    const bool inConfigure = FrameGenConfigureInside(&cfgTid, &since, &caller, &on) && cfgTid == rtTid;
+    const bool busy = inConfigure || ours >= 0;
+    if (causal) *causal = busy;
+    int n = busy ? (counted ? snprintf(out, cap, "render thread: no frame begun for %.1f s", lastAgoS)
+                            : snprintf(out, cap, "render thread (its frames not counted)"))
+                 : (counted ? snprintf(out, cap, "render thread: has begun no frame either (the last %.1f s ago)", lastAgoS)
+                            : snprintf(out, cap, "render thread (its frames not counted; nothing shows it holds the game thread)"));
+    auto add = [&](const char* fmt, auto... a) {
+        if (n > 0 && static_cast<size_t>(n) < cap) n += snprintf(out + n, cap - n, fmt, a...);
+    };
+    char f[96];
+    if (first >= 0) {
+        FrameShort(pc[first], f, sizeof f);
+        add(", in %s", f);
+        if (first > 0) { FrameShort(pc[0], f, sizeof f); add(" (top %s)", f); }
+    }
+    if (inConfigure) {
+        FrameShort(caller, f, sizeof f);
+        add("; inside AMD's frame generation configure (ffxConfigure, the game's frame generation %s from %s) for %.1f s, passed on by "
+            "OblivionPerfFix's ffxConfigure redirection (FrameGenPacingTuning, FrameGenOffRaceFix %s)",
+            on ? "\"on\"" : "\"off\"", f, nowQpc > since ? QSec(static_cast<int64_t>(nowQpc - since)) : 0.0,
+            FrameGenOffRaceFixOn() ? "on" : "off");
+    } else if (ours >= 0) {
+        FrameShort(pc[ours], f, sizeof f);
+        add("; OblivionPerfFix code on its stack (%s%s%s)", f, route ? ", hook of " : "", route ? route : "");
+        if (amdFg) add(", inside AMD's frame generation");
+    } else {
+        add("; no OblivionPerfFix code on its stack%s", amdFg ? " (inside AMD's frame generation)" : "");
+    }
+    return n > 0;
 }
 
 void Summary(const char* kind, const char* what, const char* where, const uint64_t* pc, int depth, const char* extra = nullptr,
-             bool fault = true)
+             bool fault = true, const char* rtNote = nullptr, bool rtCausal = false)
 {
     const bool gdk = strstr(g_exeName, "WinGDK") != nullptr;
     ++g_recordNo;
@@ -1063,7 +1143,7 @@ void Summary(const char* kind, const char* what, const char* where, const uint64
     Out("stack:");
     for (int k = 0; k < depth && k < 6; ++k) { FrameShort(pc[k], f, sizeof f); Out("%s %s", k ? " <" : "", f); }
     Out(depth ? "\n" : " not read\n");
-    Verdict(pc, depth, fault);
+    Verdict(pc, depth, fault, rtNote, rtCausal);
     Out("last events (seconds before, game frame):\n");
     Ring(5);
     Out("---- end of summary ----\n");
@@ -1662,6 +1742,7 @@ int StillDispatching(const Slot& s)
 
 int g_liveCheckMs = 1000;  // the late check looks from this age on (marks sawLive, drops handled ones); writes at g_lateCheckMs
 
+
 void LateCheck()
 {
     if (IsDebuggerPresent()) return;
@@ -2042,8 +2123,20 @@ void WriteHang(int stage, double openS, uint64_t frame, uint64_t rt0, uint64_t p
                 snprintf(extra + n, sizeof extra - n, "\noutcome: still stuck when this was written (a \"# the frame ... ended\" line at the end of the file says if it recovered)");
         }
         static const uint64_t none[1] = {0};
+        // S-076: the render thread, when the game thread waits on it (no render frame begun during this game frame)
+        char rtNote[512] = "";
+        bool rtCausal = false;
+        if (stage != 3) {
+            const Row* rr = nullptr;
+            for (int i = 0; i < threads && !rr; ++i)
+                if (strncmp(g_rows[i].name, "RenderThread", 12) == 0 && g_rows[i].tid != gt) rr = &g_rows[i];
+            const uint64_t rtL = g_rtLast.load(), rtN = g_rtFrames.load();
+            if (rr && !RenderThreadNote(rtNote, sizeof rtNote, rr->pc, rr->depth, rr->tid, rtL != 0, rtN - rt0,
+                                        rtL ? QSec(static_cast<int64_t>(now - rtL)) : 0.0, now, &rtCausal))
+                rtNote[0] = 0;
+        }
         Summary(stage == 3 ? "fatal exit" : "hang", what, "the game thread's stack now", gr && gr->depth ? gr->pc : none, gr ? gr->depth : 0,
-                extra[0] ? extra : nullptr, stage == 3);
+                extra[0] ? extra : nullptr, stage == 3, rtNote[0] ? rtNote : nullptr, rtCausal);
         OutFlush();
         KeepFile();  // from here the file stays even if the process ends in the middle of the rest
     }
@@ -2773,6 +2866,44 @@ int CrashReportSelfTest(const wchar_t* dir)
         Log("[crash] self-test: ring %llu events, %d read (%d while written), %d torn, %d out of order", static_cast<unsigned long long>(h1 - h0),
             seen, whileWritten, torn, order);
         check(h1 - h0 == 800000 && torn == 0 && seen > 0 && order == 0, "event ring: 8 threads x 100,000 events, no torn entry read, order kept");
+    }
+    // S-076: the hang summary's render-thread line
+    {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        g_freq = f.QuadPart;
+        const uint8_t* const savedSelf = g_selfBase;
+        MEMORY_BASIC_INFORMATION mbi{};
+        VirtualQuery(reinterpret_cast<const void*>(&RenderThreadNote), &mbi, sizeof mbi);
+        g_selfBase = static_cast<const uint8_t*>(mbi.AllocationBase);
+        const uint64_t nt = reinterpret_cast<uint64_t>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtDelayExecution")) + 2;
+        const uint64_t pcs[3] = {nt, reinterpret_cast<uint64_t>(&RenderThreadNote) + 8, reinterpret_cast<uint64_t>(&CrashReportSelfTest) + 8};
+        char note[512];
+        FrameGenConfigureTestInside(0, 0, 0, 0);
+        const bool a = RenderThreadNote(note, sizeof note, pcs, 3, 1234, true, 0, 12.5, Qpc()) && strstr(note, "no frame begun for 12.5 s") &&
+                       strstr(note, "OblivionPerfFix code on its stack") && strstr(note, "(top ntdll.dll+");
+        Log("[crash] self-test: render thread note: %s", note);
+        const bool b = !RenderThreadNote(note, sizeof note, pcs, 3, 1234, true, 3, 0.1, Qpc());
+        FrameGenConfigureTestInside(1234, Qpc() - 3 * static_cast<uint64_t>(g_freq), static_cast<uintptr_t>(pcs[2]), 0);
+        const bool c = RenderThreadNote(note, sizeof note, pcs, 3, 1234, false, 0, 0, Qpc()) && strstr(note, "frames not counted") &&
+                       strstr(note, "inside AMD's frame generation configure") && strstr(note, "\"off\"") && strstr(note, "for 3.0 s");
+        Log("[crash] self-test: render thread note: %s", note);
+        FrameGenConfigureTestInside(999, Qpc(), static_cast<uintptr_t>(pcs[2]), 1);  // another thread is inside: not this one
+        const bool d = RenderThreadNote(note, sizeof note, pcs, 3, 1234, true, 0, 1, Qpc()) && !strstr(note, "configure (ffxConfigure");
+        // a render thread with no code of ours and not inside AMD's configure: "no frame either", not causal
+        FrameGenConfigureTestInside(0, 0, 0, 0);
+        const uint64_t crt = reinterpret_cast<uint64_t>(GetProcAddress(LoadLibraryW(L"msvcrt.dll"), "memcpy")) + 4;  // a module neither Windows-listed nor ours
+        const uint64_t plain[2] = {nt, crt};
+        bool causalE = true, causalA = false;
+        const bool e = RenderThreadNote(note, sizeof note, plain, 2, 1234, true, 0, 11.0, Qpc(), &causalE) && !causalE &&
+                       strstr(note, "has begun no frame either") && strstr(note, "msvcrt.dll+") && strstr(note, "no OblivionPerfFix code");
+        Log("[crash] self-test: render thread note: %s", note);
+        RenderThreadNote(note, sizeof note, pcs, 3, 1234, true, 0, 12.5, Qpc(), &causalA);
+        g_selfBase = savedSelf;
+        check(e && causalA, "hang summary: the render thread line says \"has begun no frame either\" (not \"the game thread waits for it\") "
+                            "when it is not busy in our code or AMD's configure; causal when our code is on its stack");
+        check(a && b && c && d, "hang summary: the render thread named when it made no frame (its place, our code on it, AMD's "
+                                "frame generation configure when it is inside one); no line when it made frames");
     }
     // the handler and the late check, with the report file in the test folder
     wchar_t testDir[MAX_PATH];

@@ -150,7 +150,8 @@ DWORD WINAPI MonitorThread(LPVOID)
         // LoadPeakKeepsBack: our keeps given back behind a loading screen near the budget, at once (no release ramp; the
         // upload hand-back only in loading frames). The loading state is read by the frame hook only while a reader key is on.
         SetLoadingStateWanted(cfg.loadPeakKeepsBack != 0 || cfg.rtSceneGrowToPeak != 0 || cfg.loadPeakDrain != 0 ||
-                              cfg.uploadPagePreGrow != 0 || cfg.uploadPageScreenRelease != 0 || cfg.dfMappingReserve != 0);
+                              cfg.uploadPagePreGrow != 0 || cfg.uploadPageScreenRelease != 0 || cfg.dfMappingReserve != 0 ||
+                              cfg.loadStagingRam != 0);
         SetLoadPeakDrain(cfg.loadPeakDrain != 0);  // LoadPeakDrain: live (the page part only does something once installed)
         SetLoadPeakDrainPages(cfg.loadPeakDrainPages);
         SetUploadPageScreenRelease(cfg.uploadPageScreenRelease != 0, cfg.uploadPageScreenReleaseMs);  // live once its stub is installed
@@ -162,6 +163,15 @@ DWORD WINAPI MonitorThread(LPVOID)
         }
         const bool pagePreGrow = cfg.uploadPagePreGrow != 0 && cfg.uploadMemoryKeep && UploadPagePreGrowReady();
         SetUploadPagePreGrow(pagePreGrow, cfg.uploadPagePreGrowTarget, cfg.uploadPagePreGrowQuietMs, cfg.uploadPageStats != 0, pageTight);
+        // LoadStagingRam (S-106): needs UploadPagePreGrow's probe and floor (it counts only video-memory pages against it)
+        {
+            static bool told = false;
+            if (cfg.loadStagingRam && !pagePreGrow && !told) {
+                told = true;
+                Log("[loadstaging] LoadStagingRam needs UploadPagePreGrow=1 and UploadMemoryKeep=1: not active");
+            }
+            LoadStagingRamTick(cfg.loadStagingRam != 0 && pagePreGrow && !relief.osCache && !relief.shared);  // review S3
+        }
         bool otherUploadRelief = relief.upload;  // MemoryRelief's own (RAM short): never gated
         const bool loadPeakRelief = LoadPeakKeepsTick(cfg.loadPeakKeepsBack != 0, cfg.loadPeakKeepsBackMarginMB);
         if (loadPeakRelief) relief.upload = true;
@@ -190,9 +200,23 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetRiderBindGuard(cfg.riderBindGuard);  // RiderBindGuard: no-op unless installed at start-up
         SetFurnitureStandUpFix(cfg.furnitureStandUpFix);  // FurnitureStandUpFix: no-op unless installed at start-up
         SetTrapTargetGuardEnabled(cfg.trapCrashGuard);
+        SetHorseFadeGuardEnabled(cfg.horseFadeCrashGuard);  // HorseFadeCrashGuard: no-op unless installed at start-up
+        SetStarlightWorldChangeFixEnabled(cfg.starlightWorldChangeFix);  // StarlightWorldChangeFix: no-op unless installed at start-up
+        SetStarlightLoadFixEnabled(cfg.starlightLoadFix);  // StarlightLoadFix: no-op unless installed at start-up
+        SetPersuasionSubtitleFixEnabled(cfg.persuasionSubtitleFix);  // PersuasionSubtitleFix: no-op unless installed at start-up
+        SetRiddenHorseRemovalFix(cfg.riddenHorseRemovalFix);  // RiddenHorseRemovalFix: no-op unless installed at start-up
+        SetEffectShaderAfterLoadFix(cfg.effectShaderAfterLoadFix);  // EffectShaderAfterLoadFix: no-op unless installed at start-up
+        SetDialogueSubtitlesSettingFixEnabled(cfg.dialogueSubtitlesSettingFix);  // DialogueSubtitlesSettingFix: same
         SetBowSneakAttackFixEnabled(cfg.bowSneakAttackFix);  // BowSneakAttackFix: no-op unless installed at start-up
         SetStuckEffectLookFix(cfg.stuckEffectLookFix);  // StuckEffectLookFix: no-op unless installed at start-up
+        SetGateParentStateFix(cfg.gateParentStateFix);  // GateParentStateFix: no-op unless installed at start-up
         SetWeaponCameraStateFix(cfg.weaponCameraStateFix);  // WeaponCameraStateFix: no-op unless installed at start-up
+        SetArmsAfterSwimFix(cfg.armsAfterSwimFix);  // ArmsAfterSwimFix: no-op unless installed at start-up
+        SetCompassMountedHeadingFix(cfg.compassMountedHeadingFix);  // CompassMountedHeadingFix: no-op unless installed at start-up
+        CompassMountedHeadingTick();  // CompassMountedHeadingFix: the name pool, every second until found (not the stats interval)
+        SetHorseTurnDeadBand(cfg.horseTurnDeadBand);  // HorseTurnDeadBand: no-op unless installed at start-up
+        NoteHorseTurnDeadBandIni(cfg.horseTurnDeadBandRead);  // a line once per out-of-range value
+        HorseTurnDeadBandTick();  // HorseTurnDeadBand: the name pool, every second until found
         SetInventoryScriptWalkFix(cfg.inventoryScriptWalkFix);  // InventoryScriptWalkFix: no-op unless installed at start-up
         SetWorldSoundPositionFix(cfg.worldSoundPositionFix);  // WorldSoundPositionFix: no-op unless installed at start-up
         SetArrowHitSoundFixEnabled(cfg.arrowHitSoundFix);  // ArrowHitSoundFix: no-op unless installed at start-up
@@ -208,6 +232,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         TaskWaitGuardTick();
         SetFrameGenCameraInfoEnabled(cfg.frameGenCameraInfo);
         SetFrameGenPacingTuning(cfg.frameGenPacingTuning);
+        SetFrameGenOffRaceFix(cfg.frameGenOffRaceFix);  // FrameGenOffRaceFix: live (acts once AMD's ffxConfigure is watched)
         if (g_displayRetries > 0) {
             const int r = ApplyDisplayModeCache(true);
             if (r > 0) g_displayHooked = true;
@@ -225,6 +250,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetMenuOpenFlashFix(cfg.menuOpenFlashFix);  // MenuOpenFlashFix: no-op unless installed at start-up
         if (g_physAnimHooked) SetPhysAnimNoEmptyLock(cfg.physAnimNoEmptyLock);
         SetRigTraceReuse(cfg.rigTraceReuse);  // RigTraceReuse: no-op unless installed at start-up
+        SetWaterLineGate(cfg.waterLineGate);  // WaterLineGate: no-op unless installed at start-up
         SetRigImportTemplate(cfg.rigImportTemplate);  // RigImportTemplate: no-op unless installed at start-up
         SetPerceptionLosPrefetch(cfg.perceptionLosPrefetch, cfg.perceptionLosPrefetchMin, ParallelHelpersAllowed(cfg), cfg.perceptionLosPrefetchOverlap, cfg.perceptionLosIgnoreCache, cfg.perceptionLosCrossRound);  // no-op unless installed
         SetFarPawnMove(cfg.farPawnMoveHalfRate, cfg.farPawnMoveHz, cfg.farHorseMove);  // FarPawnMove: no effect unless installed
@@ -236,6 +262,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetCreateAhead(cfg.createAhead, cfg.createAheadSlackMs);  // CreateAhead: no effect unless installed at start-up
         SetCreateAheadPool(cfg.createAheadPool);      // CreateAheadPool: live
         SetCreateAheadLevelled(cfg.createAheadLevelled);  // CreateAheadLevelled: live
+        SetCreateAheadMenuKeep(cfg.createAheadMenuKeep);  // CreateAheadMenuKeep: live
         SetCreateAheadDue(cfg.createAheadDueMs);      // CreateAheadDueMs: live
         SetCellObjectPreload(cfg.cellObjectPreload);  // CellObjectPreload: no effect unless installed at start-up
         SetCellObjectPreloadRelook(cfg.cellObjectPreloadRelook);  // CellObjectPreloadRelook: live (a sub-option of CellObjectPreload)
@@ -273,6 +300,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         if (g_pacingHooked) SetNpcPacingLeanFlowDrain(cfg.pacingLeanFlowDrain);  // PacingLeanFlowDrain: live
         if (g_pacingHooked) SetNpcPacingFlowProgress(cfg.pacingFlowProgress);  // PacingFlowProgress: live
         if (g_pacingHooked) SetNpcPacingGateBounds(cfg.pacingGateBoundFrames, cfg.pacingGateCalmMs, cfg.pacingGateNearM, cfg.pacingGateFadeHoldMs);
+        if (g_pacingHooked) SetNpcPacingGateDueHold(cfg.pacingGateDueHold);  // PacingGateDueHold: live
         if (g_pacingHooked) SetNpcPacingBaseGate(cfg.pacingBaseGate);  // PacingBaseGate: live
         if (g_pacingHooked) SetFadeInUnseen(cfg.fadeInUnseen, cfg.fadeInUnseenWindowMs);  // FadeInUnseen: live
         if (g_pacingHooked) SetShownHold(cfg.pacingGateShownHoldMs, cfg.pacingGateShownHoldEnd);  // PacingGateShownHoldMs/End: live (0 when not installed)
@@ -297,6 +325,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetEquipRefreshKeepActor(cfg.equipRefreshKeepActor);     // EquipRefreshKeepActor: live once installed
         SetEquipRefreshKeepCloth(cfg.equipRefreshKeepCloth);     // EquipRefreshKeepCloth (dlgedge): live
         SetUnfreezeClothSkip(cfg.unfreezeClothSkip, cfg.unfreezeWalkProbe != 0);  // UnfreezeClothSkip (dlgedge): live once installed
+        SetUnfreezeClothCarry(cfg.unfreezeClothCarry);  // UnfreezeClothCarry (dlgclose3): live once installed
         SetMenuLoadPreload(cfg.menuLoadPreload);                  // MenuLoadPreload (dlgedge): live
         SetClothBuildDefer(cfg.clothBuildDefer, cfg.clothDeferQuietFrames);  // ClothBuildDefer: live once installed (no-op otherwise)
         if (g_bodiesHooked) SetParallelStaticBodies(ParallelHelpersAllowed(cfg) && cfg.parallelStaticBodies, cfg.parallelStaticBodiesMin);
@@ -306,6 +335,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetGpuSceneParallelUpload(cfg.gpuSceneParallelUpload);  // GpuSceneParallelUpload: a console variable, set once registered
         SetSeparableSkinAbove4K(cfg.separableSkinAbove4K);    // SeparableSkinAbove4K: r.SSS.Burley.Quality 0 while wider than 4K (game bug fix)
         SetVtStreamingUploads(cfg.vtStreamingUploads);          // VtStreamingUploads: a console variable (0 = the game's)
+        SetFoliageDetailTrim(cfg.foliageDetailTrim);            // FoliageDetailTrim: one console variable (0 = the game's)
         SetDirtyTreeQuickInsert(cfg.dirtyTreeQuickInsert);  // no-op unless installed at start-up
         SetBulkIndexInsert(cfg.bulkIndexInsert, cfg.bulkIndexInsertMin, cfg.physicsInternalFlushParallel);  // BulkIndexInsert: no-op unless installed
         SetPhysicsQueueShrinkOnce(cfg.physicsQueueShrinkOnce);  // PhysicsQueueShrinkOnce: no-op unless installed with BulkIndexInsert
@@ -316,6 +346,8 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetResetLoadersNoFlush(cfg.resetLoadersNoFlush);      // ResetLoadersNoFlush: no-op unless installed at start-up
         SetStartupBarFinish(cfg.startupBarFinish);            // StartupBarFinish: no-op unless installed at start-up
         SetTopicSort(cfg.topicSort);                          // TopicSort: no-op unless installed at start-up
+        SetFormCastCache(cfg.formCastCache);                  // FormCastCache: no-op unless installed at start-up
+        SetOwnerScanHint(cfg.ownerScanHint);                  // OwnerScanHint: no-op unless installed at start-up
         SetGcMarkPriority(cfg.gcMarkPriority);                // GcMarkPriority (live once installed)
         SetGcPassAfterBusy(cfg.gcPassAfterBusy, relief.osCache);  // GcPassAfterBusy (live once installed; RAM/commit short = never hold)
         SetGcPrepAhead(cfg.gcPrepAhead, cfg.gcPrepAheadMinAgeMs, cfg.gcPrepAheadMaxPerFrame, cfg.gcPrepAheadBudgetUs,
@@ -400,6 +432,8 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogResetLoadersNoFlushStats();    // ResetLoadersNoFlush (no line when not called)
             LogStartupBarFinishStats();       // StartupBarFinish (no line when no finish loop ran)
             LogTopicSortStats();              // TopicSort (no line when no topic list was sorted)
+            LogFormCastCacheStats();          // FormCastCache (no line when no table was filled)
+            LogOwnerScanHintStats();          // OwnerScanHint (no line when no walk ran)
             LogParallelFileReadsStats();      // ParallelFileReads (no line when nothing was read since the last)
             LogGcPassAfterBusyStats();        // GcPassAfterBusy (no line when no timer pass fell due)
             LogGcPrepAheadStats();            // GcPrepAhead (no line when nothing happened)
@@ -430,7 +464,14 @@ DWORD WINAPI MonitorThread(LPVOID)
             if (g_navLinkHooked) LogNavLinkFastStats();
             LogEditorIdLookupGuardStats();
             LogTrapTargetGuardStats();
+            LogHorseFadeGuardStats();
+            LogStarlightWorldChangeFixStats();
+            LogStarlightOthersStats();
+            LogStarlightLoadFixStats();
+            LogPersuasionSubtitleFixStats();
+            LogDialogueSubtitlesSettingFixStats();
             LogBowSneakAttackFixStats();
+            LogGateParentStateStats();  // GateParentStateFix (a line when a gate chain was corrected)
             LogStuckEffectLookStats();
             LogWorldSoundPositionStats();
             LogArrowHitSoundFixStats();
@@ -443,6 +484,7 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogFrameGenAsyncComputeState();
             LogFrameGenCameraInfoStats();
             LogFrameGenPacingStats();
+            LogFrameGenOffRaceFixStats();
             LogHdrGammaStats();       // HdrGamma22 (no-op unless it wrote)
             LogHdrMenuBackgroundStats();  // HdrMenuBackground (no-op unless it converted)
             LogHdrSaveThumbnailStats();   // HdrSaveThumbnail (no-op unless a save's picture passed)
@@ -465,11 +507,17 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogMenuOpenFlashStats();
             if (g_physAnimHooked) LogPhysAnimNoEmptyLockStats();
             LogRigTraceReuseStats();
+            LogWaterLineGateStats();
             LogRigImportTemplateStats();
             LogCellEvictSplitStats();  // CellEvictSplit (a line when steps ran)
             LogPerceptionLosPrefetchStats();  // PerceptionLosPrefetch (no line when no round ran)
             LogFarPawnMoveStats();  // FarPawnMoveHalfRate / FarHorseMove (no line when nothing qualified)
             LogCreatePreloadStats();  // CreatePreload (no line when nothing waited)
+            LogRiddenHorseRemovalStats();  // RiddenHorseRemovalFix (a line when a ridden horse was removed)
+            LogEffectShaderAfterLoadStats();  // EffectShaderAfterLoadFix (a line when a played-out shader was kept off)
+            LogPairedRefStats();      // PairedRefLoadedGuard (a line when its skip count changed)
+            LogTaskMapGuardStats();   // TaskMapReadGuard (a line when its skip count changed)
+            LogPadBluetoothStats();   // PadBluetoothFix (a line when an error count changed)
             LogImpactPreloadStats();  // ImpactPreload (a line when its state or count changed)
             LogRowPreloadStats();     // RowPreload (a line when its counts changed)
             LogCreateAheadStats();    // CreateAhead (a line when its counts changed)
@@ -481,6 +529,9 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogRiderBindGuardStats();       // RiderBindGuard (no line unless a horse item was cleared)
             LogFurnitureStandUpStats();     // FurnitureStandUpFix (no line unless a character was asked about at sit state 5)
             LogWeaponCameraStateStats();    // WeaponCameraStateFix (no line unless the camera was reset)
+            LogArmsAfterSwimStats();        // ArmsAfterSwimFix (no line unless an after-swim arm blend ran)
+            LogCompassMountedHeadingStats();  // CompassMountedHeadingFix (a line when the counts changed)
+            LogHorseTurnDeadBandStats();      // HorseTurnDeadBand (a line when the counts changed)
             LogInventoryScriptWalkStats();  // InventoryScriptWalkFix (no line unless a walk was restarted)
             LogFlowOverlapsOnceStats();      // FlowOverlapsOnce (no line when no adoption batched)
             LogHeadCancelNoWaitStats();       // HeadCancelNoWait (no line unless a head build was not waited for)
@@ -682,12 +733,43 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     // TrapCrashGuard (a crash guard, not a speed-up): installed only if enabled at startup; afterwards the ini switches it live.
     if (cfg.trapCrashGuard) ApplyTrapTargetGuard();
     else Log("[trap] disabled in OblivionPerfFix.ini (takes a restart to switch on)");
+    // HorseFadeCrashGuard (a crash guard for a game bug, not a speed-up): an entry jump in the reference destructor, written
+    // only before game code runs and only if on at start-up; afterwards the ini switches it live.
+    if (cfg.horseFadeCrashGuard) {
+        if (!beforeGameCode) Log("[horsefade] crash guard: can only be installed at start-up (loaded late here), not installed");
+        else OPF_INSTALL("HorseFadeCrashGuard", ApplyHorseFadeGuard());
+    } else Log("[horsefade] disabled in OblivionPerfFix.ini (takes a restart to switch on)");
+    // StarlightWorldChangeFix (a game bug fix: the player's Light spell shines again after a door or world change): an entry
+    // jump in the old engine's pawn-arrival handler, written only before game code runs and only if on at start-up; then live.
+    if (cfg.starlightWorldChangeFix) {
+        if (!beforeGameCode) Log("[starlight] can only be installed at start-up (loaded late here), not installed");
+        else OPF_INSTALL("StarlightWorldChangeFix", ApplyStarlightWorldChangeFix());
+    } else Log("[starlight] StarlightWorldChangeFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // StarlightLoadFix (a game bug fix: the player's Light spell stays lit after a save load): an entry jump in the status-effect
+    // start handler, the stop handler's tail jump and the load callback's add call, written only before game code runs and only if
+    // on at start-up; then live.
+    if (cfg.starlightLoadFix) {
+        if (!beforeGameCode) Log("[starlight-load] can only be installed at start-up (loaded late here), not installed");
+        else OPF_INSTALL("StarlightLoadFix", ApplyStarlightLoadFix());
+    } else Log("[starlight-load] StarlightLoadFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // DialogueSubtitlesSettingFix (a game bug fix: dialogue lines follow the Dialogue Subtitles option): one call in
+    // GetSubtitleVisibilityCVarSettings' exec function, written only before game code runs and only if on at start-up; then live.
+    if (cfg.dialogueSubtitlesSettingFix) {
+        if (!beforeGameCode) Log("[dlgsub] can only be installed at start-up (loaded late here), not installed");
+        else OPF_INSTALL("DialogueSubtitlesSettingFix", ApplyDialogueSubtitlesSettingFix());
+    } else Log("[dlgsub] DialogueSubtitlesSettingFix off in OblivionPerfFix.ini (takes a restart to switch on)");
     // BowSneakAttackFix (a game bug fix that changes damage back to the intended value): two calls in the OblivionThread's
     // code, written only before game code runs and only if on at start-up; afterwards the ini switches it live.
     if (cfg.bowSneakAttackFix) {
         if (!beforeGameCode) Log("[bowsneak] can only be installed at start-up (loaded late here), not installed");
         else if (ApplyBowSneakAttackFix()) SetBowSneakAttackFixEnabled(true);
     } else Log("[bowsneak] BowSneakAttackFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // GateParentStateFix (S-113: an Oblivion gate or its map marker enabled although the main quest has not opened it): SetDisabled's
+    // entry, the HUD map-marker loop's disabled test and the HUD update's vtable slot, written only before game code runs and
+    // only if on at start-up; then live.
+    if (cfg.gateParentStateFix) {
+        if (OPF_INSTALL("GateParentStateFix", InstallGateParentStateFix(beforeGameCode))) SetGateParentStateFix(true);
+    } else Log("[gateparent] GateParentStateFix off in OblivionPerfFix.ini (takes a restart to switch on)");
     // AutosaveFollowsMenu (a game bug fix: no autosave the menu's options say not to make): two calls in the
     // OblivionThread's code, written only before game code runs and only if on at start-up; afterwards the ini switches it live.
     if (cfg.autosaveFollowsMenu) {
@@ -750,6 +832,9 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     // remembers the swap chain context and logs each context's provider), so the ini can switch the tuning live; 0 leaves the
     // game's pacing untouched.
     ApplyFrameGenPacingTuning(beforeGameCode, cfg.frameGenPacingTuning);
+    // FrameGenOffRaceFix (S-076): acts in the same ffxConfigure redirection; live from here on
+    SetFrameGenOffRaceFix(cfg.frameGenOffRaceFix);
+    if (!cfg.frameGenOffRaceFix) Log("[fgrace] FrameGenOffRaceFix off in OblivionPerfFix.ini (live)");
     // DisplayModeCache: installed only if enabled at startup (one import-slot write, safe at any time); afterwards the ini
     // switches it live. If the loader has not filled the slot yet, the monitor thread installs it a little later.
     if (cfg.displayModeCache) {
@@ -888,6 +973,7 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         if (g_pacingHooked) SetNpcPacingLeanFlowDrain(cfg.pacingLeanFlowDrain);  // PacingLeanFlowDrain: live
         if (g_pacingHooked) SetNpcPacingFlowProgress(cfg.pacingFlowProgress);  // PacingFlowProgress: live
         if (g_pacingHooked) SetNpcPacingGateBounds(cfg.pacingGateBoundFrames, cfg.pacingGateCalmMs, cfg.pacingGateNearM, cfg.pacingGateFadeHoldMs);
+        if (g_pacingHooked) SetNpcPacingGateDueHold(cfg.pacingGateDueHold);  // PacingGateDueHold: live
         if (g_pacingHooked) SetNpcPacingBaseGate(cfg.pacingBaseGate);  // PacingBaseGate: live
         // FadeInUnseen: one rel32 in the fade tick's caller, written at start-up only when != 0; then live. The same hook
         // carries the lab fade hold of PacingBaseGate (PacingGateFadeHoldMs, gate2; rev96e F10: installed for it only when
@@ -1089,12 +1175,71 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         if (!g_pacingHooked) Log("[stuckfx] NpcCreationPacing's frame hook is not installed: StuckEffectLookFix not installed");
         else if (OPF_INSTALL("StuckEffectLookFix", InstallStuckEffectLook(beforeGameCode))) SetStuckEffectLookFix(true);
     } else Log("[stuckfx] StuckEffectLookFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // PersuasionSubtitleFix (a game bug fix, #57: the persuasion reaction line shown once, the persuasion screen's; none
+    // with Dialogue Subtitles off): one call in the OblivionThread's per-frame HUD subtitle code, written only before game
+    // code runs and only if on at start-up; the HUD layer's widget function is found from NpcCreationPacing's frame hook
+    // (a walk in slices once the HUD is loaded; without that hook only the Dialogue Subtitles off part works). Then live.
+    if (cfg.persuasionSubtitleFix) {
+        if (!beforeGameCode) Log("[persub] can only be installed at start-up (loaded late here), not installed");
+        else OPF_INSTALL("PersuasionSubtitleFix", ApplyPersuasionSubtitleFix(g_pacingHooked));
+    } else Log("[persub] PersuasionSubtitleFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // PairedRefLoadedGuard (#65: the crash after an arrest's jail transfer): the old engine's
+    // ReverseAltarRefLoadedState calls its reference getter through a stub that returns a scratch block of ours for a
+    // released (null) reference, so its one write cannot crash; NotifyPrePlacedActorLoadedOnAltar's getter call gets a
+    // zeroed stand-in (its own "nothing to do" branch) and ReverseDoorTeleportation's goes through a jump stub to its own
+    // exit; six pairing actions (special idle, docking, undocking, knock states) get the stand-in (their own cast-failed
+    // branch) and docking's second entry a jump stub. Ten sites, each installed on its own, written only before game code
+    // runs.
+    // TaskMapReadGuard (S-109: the loader thread's crash in the old engine's task map): its iterator's three copies of a
+    // node's task (per copy of the template) go through TaskMapAssignIfLive, which skips a node being removed. Written only
+    // before game code runs.
+    if (cfg.taskMapReadGuard) OPF_INSTALL("TaskMapReadGuard", InstallTaskMapReadGuard(beforeGameCode));
+    else Log("[taskguard] TaskMapReadGuard off in OblivionPerfFix.ini (takes a restart to switch on)");
+    if (cfg.pairedRefLoadedGuard) OPF_INSTALL("PairedRefLoadedGuard", InstallPairedRefLoadedGuard(beforeGameCode));
+    else Log("[pairedref] PairedRefLoadedGuard off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // PadBluetoothFix (S-104: a DualShock 4 over Bluetooth gave no input): the Sony pad library's HID imports, its read
+    // wrapper call and its WriteFile call; a Bluetooth DS4 is shown to it as a wired one, everything else passes through.
+    if (cfg.padBluetoothFix) OPF_INSTALL("PadBluetoothFix", InstallPadBluetoothFix(beforeGameCode));
+    else Log("[padbt] PadBluetoothFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // RiddenHorseRemovalFix (S-066: the crash after the game removed the horse the player still rode on the Unreal side):
+    // Destroy_Actor's AActor::Destroy call goes through a stub; for a player controller the dismount is done first and the
+    // player controller is never destroyed there. One call target, written only before game code runs; then live.
+    if (cfg.riddenHorseRemovalFix) OPF_INSTALL("RiddenHorseRemovalFix", InstallRiddenHorseRemovalFix(beforeGameCode, true));
+    else Log("[riddenhorse] RiddenHorseRemovalFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // EffectShaderAfterLoadFix (S-111: a script's magic shader that had played out, e.g. the Mages Guild portal's lightning,
+    // restarted for ever by a load): the magic shader init's one Trigger call goes to a hook, written only before game code
+    // runs and only if on at start-up; then live.
+    if (cfg.effectShaderAfterLoadFix) {
+        if (OPF_INSTALL("EffectShaderAfterLoadFix", InstallEffectShaderAfterLoadFix(beforeGameCode))) SetEffectShaderAfterLoadFix(true);
+    } else Log("[fxload] EffectShaderAfterLoadFix off in OblivionPerfFix.ini (takes a restart to switch on)");
     // WeaponCameraStateFix (S-078: the horse camera too close after a load): no code patched; a check every 16th frame from
     // NpcCreationPacing's frame hook, only if on at start-up; afterwards the ini switches it live.
     if (cfg.weaponCameraStateFix) {
         if (!g_pacingHooked) Log("[weapcam] NpcCreationPacing's frame hook is not installed: WeaponCameraStateFix not installed");
         else if (OPF_INSTALL("WeaponCameraStateFix", InstallWeaponCameraStateFix())) SetWeaponCameraStateFix(true);
     } else Log("[weapcam] WeaponCameraStateFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // ArmsAfterSwimFix (S-100, issue #37; game bug; default 0 until a release): a 26-byte jump in the player controller's arm
+    // pitch to a stub, written only before the game's code runs; installed off, then switched (live) by the key. Lab builds
+    // install it always, for live A/B.
+    const bool armsSwimInstall = cfg.armsAfterSwimFix;
+    if (armsSwimInstall) {
+        if (OPF_INSTALL("ArmsAfterSwimFix", InstallArmsAfterSwimFix(beforeGameCode))) SetArmsAfterSwimFix(cfg.armsAfterSwimFix);
+    } else Log("[armswim] ArmsAfterSwimFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // CompassMountedHeadingFix (S-105; game bug; default 0 until a release): three rel32 re-points (the compass bridge's tail
+    // jump, the controller's two offset-setter calls) to small stubs, written only before the game's code runs; installed
+    // off, then switched (live) by the key. Lab builds install it always (live A/B).
+    const bool compassInstall = cfg.compassMountedHeadingFix;
+    if (compassInstall) {
+        if (OPF_INSTALL("CompassMountedHeadingFix", InstallCompassMountedHeadingFix(beforeGameCode)))
+            SetCompassMountedHeadingFix(cfg.compassMountedHeadingFix);
+    } else Log("[compass] CompassMountedHeadingFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // HorseTurnDeadBand (S-105; game bug; default 0 until a release): one vtable slot (VHorseMovementComponent's
+    // ComputeOrientToMovementRotation), installed off and then switched (live) by the key. Lab builds install it always.
+    const bool horseTurnInstall = cfg.horseTurnDeadBand > 0;
+    NoteHorseTurnDeadBandIni(cfg.horseTurnDeadBandRead);  // outside 0-10: a log line (taken as 0)
+    if (horseTurnInstall) {
+        if (OPF_INSTALL("HorseTurnDeadBand", InstallHorseTurnDeadBand())) SetHorseTurnDeadBand(cfg.horseTurnDeadBand);
+    } else Log("[horseturn] HorseTurnDeadBand off in OblivionPerfFix.ini (takes a restart to switch on)");
     // InventoryScriptWalkFix (S-080, GitHub #53: a crash in the inventory item-script walk; game bug): the walk's script
     // call redirected to a stub, written only before game code runs and only if on at start-up (the lab watch / repro
     // need the same stub); afterwards the ini switches it live.
@@ -1167,11 +1312,11 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     // PhysicsSubstepCap (physkey 2026-11-20: writes the physics settings object on the game thread at AddToWorld) too; its
     // two pattern searches run whenever the hook is installed (13 ms measured), before anything patches the FName
     // constructor, so switching the key on live works.
-    if (cfg.streamRegisterGranularity || cfg.streamInBudget || cfg.navQueryPriority || cfg.physicsSubstepCap) {
+    if (cfg.streamRegisterGranularity || cfg.streamInBudget || cfg.navQueryPriority || cfg.physicsSubstepCap || cfg.foliageDetailTrim) {
         PhysicsSubstepCapFindAtStart();
         OPF_INSTALL("StreamRegisterGranularity", InstallStreamRegisterGranularity(beforeGameCode, labAddHook));
     }
-    else Log("[streamgran] StreamRegisterGranularity, StreamInBudget, NavQueryPriority and PhysicsSubstepCap off in OblivionPerfFix.ini (takes a restart to switch on)");
+    else Log("[streamgran] StreamRegisterGranularity, StreamInBudget, NavQueryPriority, PhysicsSubstepCap and FoliageDetailTrim off in OblivionPerfFix.ini (takes a restart to switch on)");
     // HitchLedger's OblivionThread grid-change timer: last (the lab's CellRowDiag times the same entry and wins there).
     if (cfg.hitchLedger) OPF_INSTALL("HitchLedger", InstallHitchLedgerGrid(beforeGameCode));
     // CellBufferPacedEvict: the TES constructor's buffer clamp, the grid change's entry (chained after CellRowDiag's and
@@ -1215,6 +1360,12 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     if (rigTraceInstall) {
         if (OPF_INSTALL("RigTraceReuse", InstallRigTraceReuse(beforeGameCode, g_iniPath.c_str()))) SetRigTraceReuse(cfg.rigTraceReuse);
     } else Log("[rigtrace] RigTraceReuse disabled in OblivionPerfFix.ini (takes a restart to switch on)");
+    // WaterLineGate (default 0 until a release): FindWaterLine's entry detour, written only before the game's code runs,
+    // installed only if not 0 at start-up (lab builds: always, for live A/B and the check mode), then live.
+    const bool waterLineInstall = cfg.waterLineGate != 0;
+    if (waterLineInstall) {
+        if (OPF_INSTALL("WaterLineGate", InstallWaterLineGate(beforeGameCode))) SetWaterLineGate(cfg.waterLineGate);
+    } else Log("[waterline] WaterLineGate off in OblivionPerfFix.ini (takes a restart to switch on)");
     // PerceptionLosPrefetch (default off): two call redirections in the NPC perception round, written only before the
     // game's code runs (version.dll route), installed only if not 0 at start-up, then live.
     if (cfg.perceptionLosPrefetch != 0) {
@@ -1308,6 +1459,7 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         else {
             SetCreateAheadPool(cfg.createAheadPool);  // before the install, so its log line names the pool size (rev-pool N1)
             SetCreateAheadLevelled(cfg.createAheadLevelled);
+            SetCreateAheadMenuKeep(cfg.createAheadMenuKeep);
             SetCreateAheadDue(cfg.createAheadDueMs);
             if (OPF_INSTALL("CreateAhead", InstallCreateAhead(beforeGameCode))) SetCreateAhead(cfg.createAhead, cfg.createAheadSlackMs);
         }
@@ -1370,6 +1522,12 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     // TopicSort (gapfix; S-058): the old engine's dialogue-topic list sort (a bubble sort) runs as a stable merge sort with
     // the game's own _stricmp (identical order). Start-up when != 0 (lab: always, timing the sorts), then live.
     OPF_INSTALL("TopicSort", InstallTopicSort(beforeGameCode, cfg.topicSort));
+    // FormCastCache (s058cut; S-058): the old engine's per-form component table (26 dynamic_casts, exe+0x692E4D0) written
+    // from a cache per form class (classes whose RTTI makes every cast a constant offset). Start-up when != 0, then live.
+    OPF_INSTALL("FormCastCache", InstallFormCastCache(beforeGameCode, cfg.formCastCache));
+    // OwnerScanHint (s058cut; S-058): the info reset's topic-of-info walk (exe+0x684DB60) checks the topic of the previous
+    // answer first (the start-up burst only). Start-up when != 0, then live.
+    OPF_INSTALL("OwnerScanHint", InstallOwnerScanHint(beforeGameCode, cfg.ownerScanHint));
     // EquipRefreshOneSpawn (povkeep; S-050): the equipment-slot refresh's redundant SetChildActorClass skipped for a same-class
     // slot (its own CreateChildActor right after builds the clothing actor once). After ClothRegisterLiteRefresh's search and the
     // lab EquipRefreshProbe (both read the call this redirects; ClothRegister also accepts EquipRefreshOneSpawnSetClass()).
@@ -1381,7 +1539,9 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     // UnfreezeClothSkip (dlgedge; S-050): the freeze restore's cloth walk (every level actor's skeletal meshes) replaced by the
     // RecreateClothingActors calls of the registered legacy-clothing components the walk would reach (design B); the entry is
     // watched from the start to keep the registry. Start-up when != 0, then live.
-    OPF_INSTALL("UnfreezeClothSkip", InstallUnfreezeClothSkip(beforeGameCode, cfg.unfreezeClothSkip, cfg.unfreezeWalkProbe != 0));
+    // UnfreezeClothCarry (dlgclose3; S-050) uses the same hooks (installed when either key is on at start-up).
+    OPF_INSTALL("UnfreezeClothSkip", InstallUnfreezeClothSkip(beforeGameCode, cfg.unfreezeClothSkip, cfg.unfreezeWalkProbe != 0,
+                                                              cfg.unfreezeClothCarry));
     // InstanceBufferFloor: the GPU scene instance buffer at 192 MiB at its first large need (inside GpuSceneKeepCapacity's reserve;
     // no patch of its own; the lab build also patches lab SceneBufferFloorMiB and times the buffer's creations); start-up only.
     OPF_INSTALL("InstanceBufferFloor", InstallBufferFloor(beforeGameCode, cfg.instanceBufferFloor, g_gpuSceneHooked, g_iniPath.c_str()));
@@ -1452,7 +1612,7 @@ struct OBSEPluginVersionData {
 extern "C" {
 __declspec(dllexport) OBSEPluginVersionData OBSEPlugin_Version = {
     OBSEPluginVersionData::kVersion,
-    0x010700,  // plugin version 1.7.0
+    0x020000,  // plugin version 2.0.0
     "OblivionPerfFix",
     "OblivionPerfFix",
     // Addresses come from byte-pattern scans and we use no OBSE game structures,

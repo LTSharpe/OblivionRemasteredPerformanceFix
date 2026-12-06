@@ -14,10 +14,10 @@
 #include <utility>
 #include <vector>
 
-#define OPF_VERSION "1.7.0"
+#define OPF_VERSION "2.0.0"
 // The release label after the version (the tag is v<OPF_VERSION><OPF_RELEASE_SUFFIX>): in the log's first line and the DLL's
 // version resource (build.ps1 reads both lines; CI checks the tag against OPF_VERSION).
-#define OPF_RELEASE_SUFFIX "-beta"
+#define OPF_RELEASE_SUFFIX ""
 
 namespace opf {
 
@@ -100,10 +100,36 @@ struct Config {
     bool prepareCollisionBehindLoadingScreen = true;   // PrepareCollisionBehindLoadingScreen: hand a transition's new area to physics while still frozen (A-B clean, 2026-10-05)
     bool editorIdLookupGuard = true;   // NameLookupCrashGuard: name lookups skip freed name-table entries instead of crashing (game bug)
     bool trapCrashGuard = true;        // TrapCrashGuard: traps drop actors that no longer exist instead of crashing (game bug)
+    bool horseFadeCrashGuard = true;  // HorseFadeCrashGuard: the camera forgets a faded horse that was destroyed (game bug, #38;
+                                      // PR #62 by luisAzcuaga; on since 2.0.0)
+    bool starlightWorldChangeFix = true;  // StarlightWorldChangeFix: the player's Light spell shines again after a door or world
+                                          // change (game bug, #58; on since 2.0.0)
+    bool starlightLoadFix = true;  // StarlightLoadFix: the player's Light spell stays lit after a save made while it ran is
+                                   // loaded (game bug, #58; on since 2.0.0)
+    bool persuasionSubtitleFix = true;  // PersuasionSubtitleFix: the persuasion reaction line drawn once, not twice, and none with
+                                        // Dialogue Subtitles off (game bug, #57; on since 2.0.0)
+    bool taskMapReadGuard = true;  // TaskMapReadGuard: the old engine's task maps read or replace a node's task only while
+                                   // the node is not being removed (game bug, S-109; on since 2.0.0); start-up
+    bool pairedRefLoadedGuard = true;  // PairedRefLoadedGuard: a released reference's "actor loaded" reply skips its write
+                                        // instead of crashing (our bug since 1.3.0-beta via CreatePreload, at a check the
+                                        // game's code lacks; #65; off until the next release); start-up
+    bool padBluetoothFix = true;        // PadBluetoothFix: a DualShock 4 over Bluetooth works as a wired one (game bug, S-104;
+                                        // on since 2.0.0); start-up
+    bool riddenHorseRemovalFix = true;  // RiddenHorseRemovalFix (S-066): a removed horse the player still rides on the Unreal
+                                         // side gets the game's undock request and does not take the player controller with
+                                         // it (crash); on since 2.0.0
+    bool effectShaderAfterLoadFix = true;   // EffectShaderAfterLoadFix (S-111): a script's magic shader that already played out
+                                            // (e.g. the Mages Guild portal's lightning) is not started again for ever by a load
+                                            // (game bug); on since 2.0.0; start-up, then live
+    bool dialogueSubtitlesSettingFix = true;  // DialogueSubtitlesSettingFix: dialogue lines follow the Dialogue Subtitles option
+                                              // (game bug; on since 2.0.0)
     int pairReleaseOnce = 1;           // PairReleaseOnce (game bug fix, on; findings crash4590f5c): guards/pair_race.cpp, a pairing
                                        // session's buffer ids released once (the destructor's), not twice; start-up only
     bool bowSneakAttackFix = true;     // BowSneakAttackFix (game bug fix, on; user 2026-10-31): one hit per player arrow, the old engine's with the Unreal side's sneak
                                        // multiplier (game bug: bow sneak attacks at 1x or hit twice)
+    bool gateParentStateFix = true;   // GateParentStateFix (S-113): an Oblivion gate or its map marker left enabled under a disabled
+                                      // enable parent (quest has not opened it) is disabled again (game bug); on since 2.0.0;
+                                      // start-up, then live
     bool stuckEffectLookFix = true;   // StuckEffectLookFix (game bug fix #48; default off until it has been tested in play, then on; stuckfx2
                                        // 2026-11-20): guards/stuck_effect_look.cpp, a status effect's overlay look left on weapons,
                                        // the quiver or a dismounted rider after the effect ended is taken off (or the look under it
@@ -135,6 +161,7 @@ struct Config {
                                        // wait; only 0 is the game's code). PsoCompileThreadPool keeps it at 1.
     bool frameGenAsyncCompute = true;  // FrameGenAsyncCompute: r.FidelityFX.FI.AllowAsyncWorkloads 1 at start-up (frame generation on its own GPU queue)
     bool frameGenCameraInfo = true;   // FrameGenCameraInfo: the camera desc for AMD's ML frame generation (SDK 2.x DLLs)
+    bool frameGenOffRaceFix = true;    // FrameGenOffRaceFix (S-076): FG configures reach AMD one at a time; an "on" overlapping the game's "off" is not passed on (live; on since 2.0.0)
     int frameGenPacingTuning = 1;      // FrameGenPacingTuning: AMD's FG present pacing tuning (FSR 3.1.4 or SDK 2.x DLLs): 0 game's, 1 Set B but the driver's own swap chain left alone, 2 Set A, 3 Set B everywhere (1)
     bool displayModeCache = true;      // DisplayModeCache: GetMonitorsInfo reads each monitor's mode list once (checked each time)
     bool monitorNativeFromWindows = true;   // MonitorNativeFromWindows (game bug, on by default): a monitor's native
@@ -278,6 +305,19 @@ struct Config {
     bool furnitureStandUpFix = true;  // FurnitureStandUpFix (tpose1123 2026-11-23, S-074): guards/furniture_standup.cpp, a
                                        // character left seated with a pending stand-up is led through the game's own
                                        // stand-up (the T-pose after getting up); start-up install when on, then live
+    bool armsAfterSwimFix = true;   // ArmsAfterSwimFix (arminertia3 2026-12-02, S-100, issue #37): guards/arms_after_swim.cpp, the
+                                       // first-person arms' after-swim blend ends at the normal pose (game bug: it never ended, the
+                                       // arms lagged on every upward look and snapped back); on in the public build since 2.0.0 (lab
+                                       // builds: always installed); start-up install, then live
+    int horseTurnDeadBand = 2;        // HorseTurnDeadBand (s105deadband 2026-12-02, S-105): guards/horse_turn_deadband.cpp, degrees
+    int horseTurnDeadBandRead = 0;    // ... the value as read (outside 0-10 it is taken as 0, with a log line)
+                                       // (0-10) of the ridden horse's turn dead band on the stick's angle (game bug: the horse
+                                       // zigzagged with a gamepad's stick noise); public default 2 since 2.0.0 (lab builds:
+                                       // always installed); live
+    bool compassMountedHeadingFix = true;  // CompassMountedHeadingFix (s105 2026-12-02, S-105): guards/compass_heading.cpp, mounted
+                                       // in third person the compass heading from the camera at the offset's moment (game bug: it
+                                       // shook with analog steering); public default 1 since 2.0.0 (lab builds: always
+                                       // installed); start-up install, then live
     bool weaponCameraStateFix = true; // WeaponCameraStateFix (horsecamfix 2026-11-24, S-078): guards/weapon_camera_state.cpp,
                                        // the camera state machine left in its weapon state with the weapon away (after a
                                        // save load: the horse camera too close) is restarted; start-up install when on, then live
@@ -324,6 +364,9 @@ struct Config {
                                        // restore's walk over every level actor's skeletal meshes (RecreateClothingActors on each) left
                                        // out while no legacy clothing was ever seen (start-up install when != 0, then live; lab 2 verify)
     int unfreezeWalkProbe = 0;         // lab UnfreezeWalkProbe: a log line per freeze restore (walk time, actors, components)
+    int unfreezeClothCarry = 1;        // UnfreezeClothCarry (dlgclose3 2026-12-03, S-050; public, on since 2.0.0): 1 = at the unfreeze after
+                                       // an in-game menu or a conversation, legacy cloth whose actors exist and that nothing touched
+                                       // since carries on instead of being rebuilt (installs with UnfreezeClothSkip or alone; live)
     int equipRefreshKeepCloth = 0;     // EquipRefreshKeepCloth (dlgedge 2026-11-26; S-050): npcs/cloth_register.cpp, Blueprint cloth
                                        // rebuilds of the kept clothing: 0 game, 1 lite + identical completion, 2 (optional tweak) left
                                        // out (cloth continues); live, needs ClothRegisterLite installed
@@ -364,6 +407,8 @@ struct Config {
                                        // once no page was made for 100 ms, the engine's idle upload pages above the floor go back within
                                        // UploadPageScreenReleaseMs of RHI time a frame instead of one a frame (start-up install, then live)
     int uploadPageScreenReleaseMs = 24;  // hidden: RHI-thread time a frame for those releases (4..100 ms)
+    int loadStagingRam = 1;            // LoadStagingRam (loadpeak 2026-12-03; S-106): memory/load_staging_ram.cpp, fast-allocator pages
+                                       // made behind a loading screen live in system memory (lower load peak); live; needs UploadPagePreGrow
     int dfAtlasKeep = 0;               // DfAtlasKeep (dfatlas 2026-11-26; S-001): render/df_atlas_keep.cpp, the distance-field brick
                                        // atlas is not re-created smaller (power-of-two sizes up to BrickAtlasMaxSizeZ); start-up
                                        // install when != 0, then live 1 keep / 0, 2 the game's way (re-creations still logged)
@@ -423,6 +468,9 @@ struct Config {
     int rigTraceReuse = 1;               // RigTraceReuse: npcs/rig_trace_reuse.cpp, a Control Rig sphere trace repeated with identical
                                          // inputs inside one rig execution reuses its result (equivalent): 1 on, 2 verify (runs and
                                          // compares), 0 off; installed only if not 0 at start-up (version.dll route), then live
+    int waterLineGate = 0;               // WaterLineGate: physics/water_line_gate.cpp, a character's water-line trace skipped when no
+                                         // water volume's box touches its line (identical): 1 on, 2 check only, 0 off (default off
+                                         // until a release); installed only if not 0 at start-up (lab: always), then live
     int perceptionLosPrefetch = 1;       // PerceptionLosPrefetch: npcs/perception_los_prefetch.cpp, a perception round's line-of-sight
                                          // checks precomputed on helper threads and served in the game's order (equivalent): 1 on,
                                          // 2 verify, 0 off (default off until reviewed); installed only if not 0 at start-up
@@ -484,6 +532,8 @@ struct Config {
     int parallelFileReads = 8;         // ParallelFileReads (vtfix 2026-11-14; off until played): up to N reads of a game container
                                        // file in flight instead of the engine's one at a time (streaming/parallel_file_reads.cpp);
                                        // 0 / 1 = the engine's reader; 2..16; live once installed at start-up; identical data
+    int foliageDetailTrim = 0;         // FoliageDetailTrim (optional tweak, off): 1 = r.Nanite.ViewMeshLODBias.Min 0.5; 2 or higher
+                                       // act as 1, logged (level 2 dropped, S-114) (render/foliage_detail_trim.cpp; live)
     int vtStreamingUploads = 0;        // VtStreamingUploads (off by default): r.VT.MaxUploadsPerFrame.Streaming set to
                                        // this (streamed virtual texture pages uploaded per frame; the game's 4; 0 = the game's
                                        // value; live)
@@ -565,7 +615,7 @@ struct Config {
                                        // rendered, so it stops animating then instead of 1 s after its first frames' stamps
                                        // (start-up install, then live; needs NpcCreationPacing)
     int fadeInUnseenWindowMs = 200;    // not in the shipped ini (lab): FadeInUnseenWindowMs (50-900)
-    int pacingBaseGate = 25;            // PacingBaseGate (basegate 2026-11-12): a far, unseen NPC's appearance / equipment / hair
+    int pacingBaseGate = 28;            // PacingBaseGate (basegate 2026-11-12): a far, unseen NPC's appearance / equipment / hair
                                        // step runs after the actor tick only if the frame stays within a target (0 = off, 1 = 25 ms,
                                        // 18-50 = that target in ms; live)
     int pacingGateBoundFrames = 45;    // PacingGateBoundFrames (gate2 2026-11-13): a unit PacingBaseGate holds runs by this age
@@ -577,6 +627,10 @@ struct Config {
     int pacingGateShownHoldEnd = 10;   // PacingGateShownHoldEnd: tenths of the game's fade value (5 at the start, 0 at its end,
                                        // 4 per second) at which a held character's units are due now (soft from +0.5); the
                                        // visual hold ends at +0.5 at the latest (5-25; live)
+    int pacingGateDueHold = 1;         // PacingGateDueHold (bhhold 2026-11-30, S-005; public, on since 2.0.0): a
+                                       // soft-due unit the shown-hold spread has no slot for this frame keeps waiting while the
+                                       // gate's own test would hold it, instead of running by today's rule / the fade rate; it
+                                       // may still run in a spread slot, by room, calm, the bound or due now (0 = off; live)
     int pacingGateCalmMs = 17;         // PacingGateCalmMs: a held unit may also run on a frame whose own time stays below this
                                        // (0 = off, 10-30; live)
     int pacingGateNearM = 100;         // PacingGateNearM: PacingBaseGate never holds an actor nearer than this (m, 0-500; live)
@@ -597,6 +651,10 @@ struct Config {
     int createAheadLevelled = 1;       // CreateAheadLevelled (rollahead 2026-11-18, S-005): 1 = the game's levelled spawns already
                                        // made (run-time references, ids FF......) in the cells RowPreload walks ahead are built
                                        // ahead as references, as placed characters are (live)
+    int createAheadMenuKeep = 1;       // CreateAheadMenuKeep (dlgclose2 2026-12-03, S-050; public, on since 2.0.0): 1 = actors built
+                                       // ahead are not destroyed when an in-game menu or a conversation opens (their physics
+                                       // removals would all land in the first physics step after the close); they are never
+                                       // taken by a create and are destroyed after the close, one per frame (live)
     int createAheadDueMs = 25;          // CreateAheadDueMs (gateahead 2026-11-27, S-005; public, default 0): 0 = builds only after
                                        // frames with cap slack; 18-33 = a reference noted in the row ahead may also be built after a
                                        // frame without slack when the next frame stays within this many ms with it (live)
@@ -620,6 +678,12 @@ struct Config {
     int topicSort = 1;                 // TopicSort (gapfix 2026-11-16, S-058; 0 until the release flips it): the old engine's
                                        // dialogue-topic list sort as a stable merge sort, same comparison, identical order
                                        // (start-up install when != 0, then live; lab: 2 = verify against the game's sort)
+    int formCastCache = 1;             // FormCastCache (s058cut 2026-12-03, S-058; on since 2.0.0): the old engine's
+                                       // per-form component table (26 dynamic_casts, exe+0x692E4D0) from a cache per form class
+                                       // (start-up install when != 0, then live; lab: 2 = compare against the game's casts)
+    int ownerScanHint = 1;             // OwnerScanHint (s058cut 2026-12-03, S-058; on since 2.0.0): the info reset's
+                                       // topic-of-info walk (exe+0x684DB60) checks the previous answer's topic first
+                                       // (start-up install when != 0, then live; lab: 2 = compare against the game's walk)
     bool resetLoadersNoFlush = true;  // ResetLoadersNoFlush (epicport 2026-11-12; Epic UE 5.4.0 0d790f0ba5): ResetLoaders of a
                                        // package without a loader linker returns without FlushAsyncLoading (start-up, then live)
     int gcMarkPriority = 1;            // GcMarkPriority (gc104 2026-11-15, gcprobe's design): a task worker below the level runs
@@ -783,6 +847,12 @@ bool InitGameModule(GameModule& out, HMODULE module = nullptr);
 bool NoteGameBuild(const GameModule& game);
 bool ParseModule(GameModule& out, HMODULE module);  // another module's sections (Game unchanged)
 const GameModule& Game();
+// Whether [p, p + n) is committed readable memory now (no guard page): one VirtualQuery per region the range touches (S-103).
+bool ReadableRange(const void* p, size_t n);
+// The FNamePool in the exe's .data (address of its FNameEntryAllocator), or nullptr: one scan; false candidates are answered
+// with readability checks instead of a caught access violation (S-103). tick_split, menu_load_keep and the lab name readers.
+const uint8_t* FindFNamePool(const GameModule& game);
+bool FNamePoolAt(const uint8_t* p, const uint8_t* regionEnd);  // one candidate {CurrentBlock, CurrentByteCursor} (self-test)
 
 // Byte pattern such as "C5 FC 28 1D ?? ?? ?? ?? 66 90".
 struct Pattern {
@@ -1230,6 +1300,347 @@ void HavokPickWarningGuardTestFunctions(void* fakeHandler, const void* returnAdd
 bool TrapTargetGuardInfo(TrapGuardInfo* out);
 void TrapTargetGuardTestFunctions(void* fakeUpdate, void* fakeRemove);  // self-test only
 bool TrapTargetGuardTestIsActor(const void* object);                   // self-test only: the guard's liveness check
+// horse_fade_guard.cpp (HorseFadeCrashGuard: the third-person camera's faded-horse pointer is cleared when that horse is
+// destroyed, so the camera no longer fades back a freed horse after a ride; game bug, issue #38)
+struct GameModule;
+struct HorseFadeGuardInfo {
+    uint8_t* fade;              // the camera fade's horse branch (pattern start)
+    void** faded;               // the camera's faded-horse pointer (a global in .data)
+    uint8_t* alphaUpdate;       // the alpha update both camera calls go to
+    uint8_t* dtor;              // TESObjectREFR's destructor (its entry jumps to the guard once installed)
+    const void* const* vtable;  // TESObjectREFR's vtable (stored by the destructor, checked through RTTI)
+    void* hook;                 // the guard (installed state only)
+    uint8_t* trampoline;        // the destructor's first bytes and a jump back (installed state only)
+};
+bool HorseFadeGuardDiscover(const GameModule& game, HorseFadeGuardInfo* out);  // patterns and checks only, nothing written
+bool ApplyHorseFadeGuard();                        // start-up only (an entry jump in a destructor every reference runs)
+void SetHorseFadeGuardEnabled(bool enabled);       // switchable live; off = the game's pointer is left as it is
+void LogHorseFadeGuardStats();
+bool HorseFadeGuardState(HorseFadeGuardInfo* out, uint64_t* cleared, uint64_t* offOt = nullptr);  // offOt: clears off the OblivionThread
+void HorseFadeGuardTestRedirect(void** faded, void* fakeDtor);  // self-test only: a test pointer and a fake destructor
+void HorseFadeGuardTestOnOt(int onOt);  // self-test only: the calling thread counts as the OblivionThread (1), not (0), as is (-1)
+// starlight_world_change.cpp (StarlightWorldChangeFix: the player's Light effect is sent to the Unreal side again when the
+// player's pawn arrives in a new world after a door, gate or fast travel; game bug, issue #58)
+struct StarlightFixInfo {
+    uint8_t* handler;           // the old engine's Reverse_Post_Seamless_Pawn handler (its entry jumps to the hook once installed)
+    uint8_t* remove;            // LightEffect vtable slot 15
+    uint8_t* refresh;           // the actor's Light refresh
+    uint8_t* destroy;           // LightEffect's light destroy (sends the stop)
+    uint8_t* create;            // LightEffect's light creator (sends the start)
+    uint8_t* startSite;         // the creator's Start_Light_Effect send (pattern start)
+    uint8_t* stopSite;          // the destroy's stop send (pattern start)
+    uint8_t* sendStart;         // the sender with type and value
+    uint8_t* sendStop;          // the sender with the type only
+    void* startHandler;         // the Unreal side's start handler
+    void* stopHandler;          // ... and stop handler
+    const char* name;           // "Start_Light_Effect"
+    const void* const* vtable;  // LightEffect's vtable (RTTI-checked)
+    void* const* player;        // the old engine's player pointer (.data)
+    void* hook;                 // installed state only
+    uint8_t* trampoline;        // installed state only
+    // other characters (fix58npc): pair null = that part not found / not installed (the player's part still is)
+    uint8_t* pair;              // the pawn creation, IVPairableItem slot 1 (Spawn_Paired_Actor; entry jumps to the hook once installed)
+    uint8_t* pawnClass;         // the start handler's StaticClass (its pawn test)
+    const void* const* actorVt;      // Actor's own table
+    const void* const* characterVt;  // Character's
+    const void* const* creatureVt;   // Creature's
+    void* pairHook;             // installed state only
+    uint8_t* pairTrampoline;    // installed state only
+    void* startGuard;           // installed state only: the handler the other characters' starts are sent with
+    void* creatorHook;          // installed state only: the creator's entry jump target (null: that part not patched)
+    uint8_t* creatorTrampoline; // installed state only
+    uint8_t* update;            // LightEffect slot 2 (the per-frame update), as the table holds it
+    void* updateHook;           // installed state only: what the table's slot 2 now holds
+    void** updateSlot;          // installed state only: LightEffect's table slot 2
+};
+struct StarlightFixCounters {
+    uint64_t arrivals, withLight, resent, unpaired, offOt, repeats;  // repeats: player arrivals within 2 s of a send (not sent)
+    uint64_t pairs, pairsLit, pairOffOt;              // other characters' new pawns (with a lit Light effect; off the OT)
+    uint64_t handedNow, held, createHeld, createPaired;  // starts handed over at once / held (of them from the creator) / creator sent itself
+    uint64_t heldHanded, heldStale, heldExpired, heldDropped;  // held starts: handed over when loaded / light made again / 60 s / other
+    uint64_t guardRan, guardSkipped;                  // game thread: starts handed to the game's handler / dropped (no pawn it accepts)
+    uint64_t npcArrivals;                             // carried non-player pawns with a Light effect (logged only)
+};
+// patterns and checks only, nothing written; the other characters' part is optional (out->pair null, *othersWhy says why)
+bool StarlightFixDiscover(const GameModule& game, StarlightFixInfo* out, const char** othersWhy = nullptr);
+bool ApplyStarlightWorldChangeFix();                   // start-up only (an entry jump in the old engine's pawn-arrival handler)
+void SetStarlightWorldChangeFixEnabled(bool enabled);  // switchable live; off = the game's behaviour (nothing sent again)
+void LogStarlightWorldChangeFixStats();
+bool StarlightWorldChangeFixState(StarlightFixInfo* out, StarlightFixCounters* counters);
+// self-test only: a fake game handler, fake senders and a test player pointer (null = keep)
+void StarlightFixTestRedirect(void* fakeTramp, void* fakeStart, void* fakeStop, void* const* fakePlayer);
+void StarlightFixTestOnOt(int onOt);  // self-test only: the calling thread counts as the OblivionThread (1), not (0), as is (-1)
+void StarlightFixTestForgetLastSend();  // self-test only: as if the last send was long ago
+void LogStarlightOthersStats();         // StarlightWorldChangeFix's other-characters part (pawns made again, carried pawns, guard)
+// self-test only: a fake pawn-creation trampoline, a fake start handler behind the guard and a fake pawn class (null = keep)
+void StarlightFixTestRedirectOthers(void* fakePairTramp, void* fakeStartHandler, void* fakePawnClass, void* fakeCreatorTramp = nullptr,
+                                    void* fakeUpdateOrig = nullptr);
+void StarlightFixTestOthersClock(uint64_t addMs);  // self-test only: added to the other-characters part's clock
+void StarlightFixTestClearHeld();                  // self-test only: forget every held start
+// starlight_load.cpp (StarlightLoadFix: a status-effect stop that finds nothing to stop and has no start on its way is not
+// kept to switch off the next visual of that kind; game bug, issue #58: the Light spell dark after a save load)
+struct StarlightLoadFixInfo {
+    uint8_t* startHandler;  // the Unreal side's status-effect start handler (its entry jumps to the hook once installed)
+    uint8_t* stopHandler;   // ... and stop handler
+    uint8_t* stopTail;      // the stop handler's tail jump to the stop (redirected once installed)
+    uint8_t* stop;          // the stop
+    uint8_t* queue;         // the remove's queue of a stop for a later add (inside the remove the stop calls)
+    uint8_t* addSite;       // the load callback's call of the add (redirected once installed)
+    uint8_t* add;           // the add
+    uint8_t* addEnd;        // the add's end check for queued stops
+    uint8_t* trampoline;    // installed state only: the start handler's first 8 bytes, then a jump back
+    void* startHook;        // installed state only
+    void* addHook;
+    void* stopHook;
+    uint8_t* shaderTrigger;     // Trigger_Magic_Shader_Hit_Effect's handler (its entry jumps to the hook once installed)
+    uint8_t* shaderRemove;      // Remove_Magic_Shader_Hit_Effect's handler
+    uint8_t* shaderStopCall;    // ... its call of the stop (redirected once installed)
+    uint8_t* shaderTrampoline;  // installed state only: the trigger handler's first 5 bytes, then a jump back
+    void* shaderTriggerHook;    // installed state only
+    void* shaderStopHook;
+};
+struct StarlightLoadFixCounters {
+    uint64_t starts, adds, shaderAdds, queued, dropped, kept;  // adds: after counted starts; shaderAdds: hit-shader visuals (type -1,
+                                                                // they release a trigger of their form); queued: stops that queued a
+                                                                // record; dropped: taken off again; kept: a start was on its way
+    uint64_t shaderTriggers, shaderQueued, shaderDropped, shaderKept;  // the same for magic hit shaders (by form id)
+};
+bool StarlightLoadFixDiscover(const GameModule& game, StarlightLoadFixInfo* out, const char** why = nullptr);  // patterns and checks only
+bool ApplyStarlightLoadFix();                   // start-up only (two entry jumps, two calls and a jump redirected)
+void SetStarlightLoadFixEnabled(bool enabled);  // switchable live; off = the game's behaviour (every such stop kept)
+void LogStarlightLoadFixStats();
+bool StarlightLoadFixState(StarlightLoadFixInfo* out, StarlightLoadFixCounters* counters);
+void StarlightLoadFixTestRedirect(void* fakeStart, void* fakeAdd, void* fakeStop, void* fakeShaderTrigger = nullptr);  // self-test only: fake game functions (null = keep)
+void StarlightLoadFixTestNow(uint64_t ms);  // self-test only: the clock (0 = GetTickCount64)
+void StarlightLoadFixTestResetKinds();      // self-test only: forget the visual kinds seen per old-engine type
+// subtitle_setting.cpp (the "Dialogue Subtitles" option as the old engine holds it: bDialogueSubtitles:GamePlay; shared by
+// PersuasionSubtitleFix and DialogueSubtitlesSettingFix)
+bool DiscoverDialogueSubtitlesSetting(const GameModule& game, const uint8_t** setting, const char** name);  // pattern only
+bool FindDialogueSubtitlesSetting();   // start-up, once (later calls return the first result)
+int DialogueSubtitlesOn();             // 1 on, 0 off, -1 not found or the object does not hold its name (keys stay stock)
+void DialogueSubtitlesSettingTestSetup(const uint8_t* fakeSetting, const char* fakeName);  // self-test; null = the real one back
+// persuasion_subtitle.cpp (PersuasionSubtitleFix: one copy of the NPC's reaction line while the persuasion wheel is open,
+// the persuasion screen's; none with Dialogue Subtitles off; game bug, issue #57)
+struct PersuasionSubtitleInfo {
+    uint8_t* gate;                 // HUDSubtitleMenu::Update's gate (pattern start)
+    uint8_t* site;                 // the redirected call (the dialogue tile's "visible" read)
+    uint8_t* getFloat;             // Tile::GetFloat (what the call went to)
+    uint8_t* menuTile;             // the old engine's menu look-up by type
+    uint8_t* hide;                 // the gate's hide branch
+    const uint8_t* setting;        // bDialogueSubtitles:GamePlay
+    void* hook;                    // the gate's tile-read hook
+    void* widgetHook;              // the Func set on WBP_ModernHud_Subtitle_C "Update Subtitle Visibility"
+    uint8_t* widgetFunc;           // that UFunction once set (installed state)
+    uint8_t* stub;                 // installed state only
+};
+bool PersuasionSubtitleDiscover(const GameModule& game, PersuasionSubtitleInfo* out);  // patterns and checks only
+bool ApplyPersuasionSubtitleFix(bool widgetPart);    // start-up only; widgetPart: NpcCreationPacing's frame hook is installed
+                                                     // (without it only the Dialogue Subtitles off part works)
+void PersuasionSubtitleFrameEnd();                    // game thread, once per frame (NpcCreationPacing's frame hook)
+void SetPersuasionSubtitleFixEnabled(bool enabled);   // switchable live; off = the game's two copies
+void LogPersuasionSubtitleFixStats();
+bool PersuasionSubtitleFixState(PersuasionSubtitleInfo* out, uint64_t* offFrames, uint64_t* hudHidden);
+// self-test only: fake tile read, menu look-up, FName constructor, GUObjectArray and the range ProcessInternal must be in;
+// all null = the real ones back (both reset the widget state)
+void PersuasionSubtitleTestSetup(void* fakeGetFloat, void* fakeMenuTile, void* fakeFName, uint8_t* fakeArray,
+                                 const void* textBegin, const void* textEnd);
+void PersuasionSubtitleTestSlice(int32_t items, bool widgetPart);  // self-test only: items per walk slice (0 = default)
+bool PersuasionSubtitleWalkState(uint32_t* walks, uint32_t* frames, bool* walking);  // self-test: walks so far; true = set
+// guards/paired_ref.cpp (issue #65, S-096): PairedRefLoadedGuard (ten getter calls in the old engine's replies and pairing
+// actions skip what needs a reference the old engine has already released, instead of crashing)
+enum PairedRefSite : int {
+    kPairedRefLoaded = 0,  // ReverseAltarRefLoadedState (exe+0x6554000): the "actor loaded" write
+    kPairedRefPlaced = 1,  // NotifyPrePlacedActorLoadedOnAltar (exe+0x6553E40): the "placed actor loaded" note
+    kPairedRefDoor = 2,    // ReverseDoorTeleportation (exe+0x6554080): a door teleport
+    kPairedRefIdle = 3,    // PlaySpecialIdle (exe+0x6556490)
+    kPairedRefDock = 4,    // RequestDockingToDockActor (exe+0x65567C0): the docking actor
+    kPairedRefDock2 = 5,   // RequestDockingToDockActor: the dock actor (second entry; detour)
+    kPairedRefUndock = 6,  // RequestUndockingFromDockActor (exe+0x6556CB0)
+    kPairedRefGetUp = 7,   // SetKnockState_GetUp (exe+0x6558420)
+    kPairedRefKnockedOut = 8,  // SetKnockState_KnockedOut (exe+0x65584C0)
+    kPairedRefNormal = 9,  // SetKnockState_Normal (exe+0x65585C0)
+    kPairedRefSites = 10,
+};
+struct PairedRefInfo {
+    uint8_t* handler = nullptr;  // the handler function
+    uint8_t* site = nullptr;     // the bytes we write (the getter call; detours: `mov rcx,rdi; call getter`)
+    uint8_t* getter = nullptr;   // exe+0xEA20E0: mov rax,[rcx]; ret
+    uint8_t* exit = nullptr;     // the handler's own exit (placed, door) / cast-failed branch (dock actor)
+    uint8_t* stub = nullptr;     // installed only
+    bool unwind = false;         // installed detours: the stub's unwind info registered
+};
+bool PairedRefDiscover(const GameModule& game, int which, PairedRefInfo* out);  // self-test (no writes)
+// start-up only; sites = bit mask of PairedRefSite (the self-test installs one at a time); true = at least one of them guarded
+bool InstallPairedRefLoadedGuard(bool beforeGameCode, unsigned sites = ~0u);
+bool PairedRefState(int which, PairedRefInfo* out, uint64_t* skips);  // installed state, skipped replies
+size_t PairedRefTestBuildStub(uint8_t* out, volatile uint64_t* counter, uint8_t* scratch);  // self-test: the getter stub's bytes
+size_t PairedRefTestBuildDoorStub(uint8_t* out, volatile uint64_t* counter, const uint8_t* back, const uint8_t* exit);  // self-test
+uint8_t* PairedRefScratch();  // self-test: the scratch block the loaded site's stub returns
+uint8_t* PairedRefStandIn();  // self-test: the zeroed block the other getter stubs return
+size_t PairedRefStandInSize();
+const char* PairedRefSiteName(int which);
+bool PairedRefSiteIsDetour(int which);
+size_t PairedRefTestUnwind(const uint8_t* base, const uint8_t* fnAt, uint8_t* out, size_t cap);  // self-test: a detour's unwind info
+void LogPairedRefStats();  // a [pairedref] line when a skip count changed
+// guards/task_map_guard.cpp (S-109): TaskMapReadGuard (the old engine's lock-free task maps: the iterator and GetAt
+// copy a node's task, and Insert with replace writes one, only while the node is not being removed)
+struct TaskMapGuardInfo {
+    static constexpr int kMaxCopies = 2;      // the template's copies: 64-bit keys (exe+0x67E0FA0), 32-bit keys
+    static constexpr int kSitesPerCopy = 5;   // first-step call, found / next inline blocks, GetAt block, replace call
+    static constexpr int kMaxSites = kSitesPerCopy * kMaxCopies;
+    int copies = 0;
+    uint8_t* assign = nullptr;                   // NiPointer assignment exe+0x65EF040
+    uint8_t* callSite[kMaxCopies] = {};          // E8 at exe+0x67E105E (and the twin's)
+    uint8_t* blockFound[kMaxCopies] = {};        // inline copy exe+0x67E1138 ([rbx+30h])
+    uint8_t* blockNext[kMaxCopies] = {};         // inline copy exe+0x67E11C7 ([rbx+28h])
+    uint8_t* blockGetAt[kMaxCopies] = {};        // GetAt's inline copy exe+0x67425BB ([rdi+28h] -> out r14)
+    uint8_t* replaceSite[kMaxCopies] = {};       // E8 at exe+0x67488C8 (Insert with replace)
+    uint8_t* thunk[kMaxCopies] = {};             // installed only
+    uint8_t* thunkReplace[kMaxCopies] = {};
+    uint8_t* stubFound[kMaxCopies] = {};
+    uint8_t* stubNext[kMaxCopies] = {};
+    uint8_t* stubGetAt[kMaxCopies] = {};
+    uint8_t* stubs = nullptr;
+    int unwindStubs = 0;                         // stubs with registered unwind info
+};
+bool TaskMapGuardDiscover(const GameModule& game, TaskMapGuardInfo* out);  // self-test (no writes)
+bool InstallTaskMapReadGuard(bool beforeGameCode);                         // start-up only
+bool TaskMapGuardState(TaskMapGuardInfo* out, int64_t* skips);             // installed state, skipped reads / writes
+int64_t TaskMapGuardReplaceCalls();                                        // Insert-with-replace calls seen
+void** TaskMapAssignIfLive(void** holder, void* const* src, uint32_t site);  // the reader guard (self-test calls it)
+void** TaskMapReplaceIfLive(void** slot, void* const* src, uint32_t site);   // the replace guard (self-test calls it)
+size_t TaskMapBuildCallThunk(uint8_t* out, uint32_t site, const void* fn);  // self-test: the stubs' bytes
+size_t TaskMapBuildBlockStub(uint8_t* out, int kind, uint32_t site, const void* fn, const void* back);  // 0 found 1 next 2 GetAt
+const RUNTIME_FUNCTION* TaskMapGameFunction(const uint8_t* base, const uint8_t* at);  // .pdata entry of a game address
+size_t TaskMapStubUnwind(const uint8_t* base, const uint8_t* at, uint8_t* out, size_t cap);  // a stub's unwind info
+void TaskMapGuardTestSetAssign(void* assign);  // self-test: the assignment the guard calls (before an install)
+void LogTaskMapGuardStats();  // a [taskguard] line when the skip count changed
+// guards/pad_bluetooth.cpp (S-104): PadBluetoothFix (a DualShock 4 over Bluetooth is shown to the game's Sony pad library
+// as a wired one: HID imports, the library's read wrapper call and its WriteFile call)
+struct PadValueCaps {
+    uint8_t raw[0x48];  // HIDP_VALUE_CAPS
+};
+struct PadBtSites {
+    uint8_t* readCall = nullptr;     // the pad reader's call of the read wrapper (exe+0x6AFACBF)
+    uint8_t* readWrapper = nullptr;  // exe+0x6AFDFA0
+    uint8_t* writeCall = nullptr;    // the output write's FF 15 [WriteFile] (exe+0x6AF8122)
+    uint8_t* isDs4 = nullptr;        // the library's DS4 check (exe+0x6AF6BC0)
+    uint32_t minVersion = 0;         // its minimum HID version (decimal of the BCD value; 23)
+    const uint32_t* btFlag = nullptr;  // the DualSense Bluetooth switch (diagnostic; may be null)
+    void** slots[8]{};               // HID.DLL imports: GetAttributes, GetPreparsedData, FreePreparsedData, GetCaps,
+                                     // GetValueCaps, GetFeature, SetFeature, GetSerialNumberString
+};
+bool PadBtDiscover(const GameModule& game, PadBtSites* out);  // self-test (no writes)
+bool InstallPadBluetoothFix(bool beforeGameCode);               // start-up only
+bool PadBluetoothState(PadBtSites* out);
+void LogPadBluetoothStats();  // a [padbt] line when an error count changed
+// pure translations (self-test)
+uint32_t PadBtCrc32(uint8_t seed, const uint8_t* p, size_t n);  // CRC-32 (IEEE) of {seed, p[0..n)}
+int PadBtDs4InputToUsb(const uint8_t* bt, size_t n, uint8_t usb[64]);  // 1 = 0x11 (CRC ok), 2 = basic 0x01, 0 = CRC bad, -1 = other
+bool PadBtDs4OutputToBt(const uint8_t* usb, size_t n, uint8_t* bt, size_t btLen);  // wired 0x05 -> Bluetooth 0x11 (+CRC)
+bool PadBtDs4CalibrationToUsb(const uint8_t* bt, size_t n, uint8_t usb[37], bool report05);  // 0x05 (CRC) / BT 0x02 -> wired 0x02
+void PadBtDs4PairingReport(const uint8_t mac[6], uint8_t out[16]);  // wired 0x12 from an address (display order)
+size_t PadBtFilterFeatureValueCaps(const PadValueCaps* in, size_t n, PadValueCaps* out, size_t cap);
+struct PadBtTestReal {  // fakes for the real functions (self-test)
+    void *getAttributes, *getPreparsed, *freePreparsed, *getCaps, *getValueCaps, *getFeature, *setFeature, *getSerial,
+        *readWrapper, *writeFile;
+    bool (*handleValid)(HANDLE);  // null = the real check (GetHandleInformation)
+};
+struct PadBtTestHooks {
+    void *getAttributes, *getPreparsed, *freePreparsed, *getCaps, *getValueCaps, *getFeature, *setFeature, *read, *write;
+};
+void PadBtTestSetReal(const PadBtTestReal& r);
+PadBtTestHooks PadBtTestGetHooks();
+void PadBtTestReset();
+int PadBtTestSlotOf(HANDLE h);  // self-test: the pad table slot of a handle (-1 = not tracked)
+// guards/ridden_horse_removal.cpp (S-066): RiddenHorseRemovalFix (Destroy_Actor on a horse the Unreal player controller still
+// possesses: the game's undock request first; the player controller is never destroyed there)
+struct RiddenHorseInfo {
+    uint8_t* handler = nullptr;     // Destroy_Actor's handler (exe+0x47282D0)
+    uint8_t* site = nullptr;        // its AActor::Destroy call (exe+0x47284F8), redirected to the stub
+    uint8_t* destroy = nullptr;     // AActor::Destroy (the call's original target, shape checked)
+    uint8_t* quick = nullptr;       // OTA_TriggerDismount_Quick's Unreal handler (exe+0x4736C80)
+    uint8_t* dockClass = nullptr;   // the class getter it tests the character with
+    uint8_t* weakValid = nullptr;   // FWeakObjectPtr::IsValid (its call)
+    uint8_t* request = nullptr;     // the undock request (exe+0x48CAD40), called
+    uint8_t* dockEnd = nullptr;     // the dock's end (exe+0x4854FE0): read only, for FWeakObjectPtr::Get
+    uint8_t* weakGet = nullptr;     // FWeakObjectPtr::Get (the dock end's first call)
+    uint8_t* undockSwap = nullptr;  // the undock's controller swap (exe+0x4853A30): read only, for the horse class getter
+    uint8_t* horseClass = nullptr;  // the horse class getter (exe+0x46B3F20)
+    uint8_t* travelSite = nullptr;  // FSeamlessTravelHandler::Tick's RouteEndPlay(actor, LevelTransition) call (exe+0x387176E)
+    uint8_t* routeEndPlay = nullptr; // AActor::RouteEndPlay (exe+0x2DC7830)
+    uint8_t* combatSite = nullptr;  // the combat-set handler's AActor::GetWorld call (exe+0x470BF1C)
+    uint8_t* combatSite2 = nullptr; // its second GetWorld call, at its end (exe+0x470C050)
+    uint8_t* getWorld = nullptr;    // AActor::GetWorld (exe+0x2DC0350)
+    uint8_t* playWorld = nullptr;   // UEngine::GetCurrentPlayWorld (exe+0x37E3350)
+    uint8_t* engine = nullptr;      // GEngine (exe+0x927E7D8)
+    uint8_t* stub = nullptr;        // installed only
+    uint32_t ctrlOff = 0, compOff = 0, stateOff = 0, weakOff = 0, pcPawnOff = 0;
+};
+struct RiddenHorseStats {
+    uint64_t calls, player, requested, swapped, kept, travelChecks, travelRequests, worldless;
+};
+struct RiddenHorseTestFakes {  // self-test: fakes instead of the game's functions
+    void *destroy, *request, *weakGet, *dockClass, *horseClass, *fname, *routeEndPlay;
+    uint32_t ctrlOff, compOff, weakOff, stateOff;
+    bool on;
+};
+bool RiddenHorseRemovalDiscover(const GameModule& game, RiddenHorseInfo* out);  // self-test (no writes)
+bool InstallRiddenHorseRemovalFix(bool beforeGameCode, bool enabled);          // start-up only, then live
+void SetRiddenHorseRemovalFix(bool enabled);                                    // live: AActor::Destroy as stock when off
+bool RiddenHorseRemovalState(RiddenHorseInfo* out, RiddenHorseStats* stats);
+void LogRiddenHorseRemovalStats();                                              // a line when a ridden horse was removed
+void RiddenHorseTestTravel(void* actor, uint32_t reason);                       // self-test: the travel site's hook
+void RiddenHorseTestFailInstall(bool travelWrite, bool restore);                // self-test: force the install's failure paths
+// guards/effect_shader_after_load.cpp (S-111): EffectShaderAfterLoadFix (the magic shader init's Trigger call redirected: a
+// script's non-persistent shader whose timeline ended before the save is not restarted at the load)
+struct EffectShaderAfterLoadInfo {
+    uint8_t* site = nullptr;     // the init's Trigger call (exe+0x68ABD25)
+    uint8_t* trigger = nullptr;  // Trigger_Magic_Shader_Hit_Effect's sender (exe+0x68AC0D0)
+    uint8_t* gate = nullptr;     // the update's remove gate (exe+0x68AC3AE)
+    uint8_t* saveFilter = nullptr;  // the save filter, vtB slot 22 (exe+0x68AB380)
+    uint8_t* stub = nullptr;     // installed only
+    void* hook = nullptr;        // installed only
+    uint32_t ownerOff = 0, efshOff = 0, targetOff = 0, elapsedOff = 0, sentOff = 0;
+    uint32_t unsavedOff = 0;     // byte the save filter requires 0 (+0x58; 1 = a process enchant-shader record, never saved)
+    float k1 = 0, k2 = 0;        // the update's persistence constants (1e-5, 0.2)
+    size_t tailMatches = 0, gateMatches = 0, filterMatches = 0;
+};
+bool EffectShaderAfterLoadDiscover(const GameModule& game, EffectShaderAfterLoadInfo* out);  // self-test (no writes)
+bool InstallEffectShaderAfterLoadFix(bool beforeGameCode);  // start-up only, then live
+void SetEffectShaderAfterLoadFix(bool on);                  // live: the game's call when off
+void LogEffectShaderAfterLoadStats();                       // a line when a played-out shader was kept off
+bool EffectShaderAfterLoadState(EffectShaderAfterLoadInfo* out, uint64_t* kept, uint64_t* started);
+bool EffectShaderAfterLoadKeepOff(const uint8_t* effect, uint32_t ownerOff, uint32_t efshOff, uint32_t elapsedOff, uint32_t sentOff,
+                                  uint32_t unsavedOff, float k1, float k2);  // the decision (pure)
+void EffectShaderAfterLoadTestSetup(void* fakeTrigger);  // self-test: a fake Trigger (nullptr restores), counts reset
+void EffectShaderAfterLoadTestCall(uint8_t* effect);     // self-test: the hook
+void* RiddenHorseTestCombatWorld(void* actor, bool add);                        // self-test: the combat-set handler's world hook
+size_t RiddenHorseTestBuildCombatStub(uint8_t* out, const void* target);        // self-test: its stub's bytes (17)
+void RiddenHorseTestWorldFakes(void* getWorld, void* playWorld, void** engine); // self-test: fakes for that hook
+void RiddenHorseTestUninstall();                                                // self-test: both calls back, not installed
+const void* RiddenHorseTestTravelAddress();                                     // self-test: where the travel stub jumps
+void RiddenHorseTestSetup(const RiddenHorseTestFakes* f);                       // self-test only
+bool RiddenHorseTestWrap(void* ctrl, void* pawn);                               // self-test: the stub's target
+size_t RiddenHorseTestBuildStub(uint8_t* out, const void* target);              // self-test: the stub's bytes (17)
+const void* RiddenHorseTestWrapAddress();                                       // self-test: where the stub jumps
+// dialogue_subtitles_setting.cpp (DialogueSubtitlesSettingFix: dialogue lines follow the Dialogue Subtitles option, as in
+// 2006; game bug)
+struct DialogueSubtitlesSettingInfo {
+    uint8_t* thunk;                // VDialogueMenuViewModel::GetSubtitleVisibilityCVarSettings's reflected exec function
+    uint8_t* site;                 // its redirected call to the cvar read
+    uint8_t* read;                 // the native read (Altar.Subtitle.Visibility)
+    const uint8_t* cvarSlot;       // the cvar's value pointer
+    const uint8_t* setting;        // bDialogueSubtitles:GamePlay
+    void* hook;
+    uint8_t* stub;                 // installed state only
+};
+bool DialogueSubtitlesSettingDiscover(const GameModule& game, DialogueSubtitlesSettingInfo* out);  // patterns and checks only
+bool ApplyDialogueSubtitlesSettingFix();                // start-up only
+void SetDialogueSubtitlesSettingFixEnabled(bool enabled);  // switchable live (from the next line); off = texts shown whatever the option says
+void LogDialogueSubtitlesSettingFixStats();
+bool DialogueSubtitlesSettingFixState(DialogueSubtitlesSettingInfo* out, uint64_t* hidden, uint64_t* shown);
+void DialogueSubtitlesFixTestSetup(void* fakeRead);  // self-test only: a fake cvar read; null = the real one back
 // bow_sneak.cpp (BowSneakAttackFix: a player's arrow hits the old engine's hit function once, the old engine's own
 // impact with the Unreal side's sneak multiplier instead of a fixed 1.0)
 struct BowSneakInfo {
@@ -1247,6 +1658,32 @@ void SetBowSneakAttackFixEnabled(bool enabled);    // switchable live; off = bot
 void LogBowSneakAttackFixStats();
 bool BowSneakAttackFixInfo(BowSneakInfo* out);
 void BowSneakAttackFixTestSetup(void* fakeThunk, void* const* fakePlayer, uint64_t (*clock)());  // self-test only
+// guards/gate_parent_state.cpp (S-113): GateParentStateFix (Oblivion-gate enable chains: SetDisabled replaced by the same
+// steps plus notes, the HUD map-marker loop's disabled test, the HUD update's vtable slot for the corrections)
+struct GateParentStateInfo {
+    uint8_t* setDisabled = nullptr;  // exe+0x6612310
+    uint8_t* sync = nullptr;         // the engine's enable-parent sync exe+0x658D8B0
+    uint8_t* getExtra = nullptr;     // BaseExtraList::GetExtraData exe+0x6617370
+    uint8_t* disable = nullptr;      // TESObjectREFR::Disable exe+0x657C050
+    uint8_t* enable = nullptr;       // TESObjectREFR::Enable exe+0x657C3C0
+    uint8_t* loopTest = nullptr;     // the HUD map-marker loop's disabled test exe+0x66FC5C8 (12 bytes)
+    uint8_t* hud = nullptr;          // the HUD update exe+0x66FC120
+    void** hudSlot = nullptr;        // its one vtable slot
+    uint8_t* stubs = nullptr;        // installed only
+    bool unwind = false;             // installed only: the loop stub's unwind info registered (crash stacks walk through it)
+    size_t syncMatches = 0, setterMatches = 0, loopMatches = 0, slotMatches = 0;
+};
+bool GateParentStateDiscover(const GameModule& game, GateParentStateInfo* out);  // self-test (no writes)
+bool InstallGateParentStateFix(bool beforeGameCode);  // start-up only, then live
+void SetGateParentStateFix(bool on);                  // live: the game's handling when off
+void LogGateParentStateStats();                       // a line when a gate chain was corrected
+bool GateParentStateState(GateParentStateInfo* out, uint64_t* corrected, uint64_t* heldBack);
+uint64_t GateParentStateGivenUp();  // references left to the game after repeated re-enabling (S2-1 budget)
+void GateParentStateTestSetup(void* getExtra, void* disable, void* hudOriginal, uint64_t (*clock)(), int onOt);  // self-test
+void GateParentStateTestSetDisabled(void* ref, uint8_t disabled);  // self-test: the SetDisabled hook
+bool GateParentStateTestMarker(void* ref, const void* data);       // self-test: the loop test
+void GateParentStateTestHud(void* hud);                            // self-test: the HUD wrapper
+size_t GateParentStateTestLoopStub(uint8_t* out, const void* hook);  // self-test: the loop stub's bytes
 // stuck_effect_look.cpp (StuckEffectLookFix, game bug #48): the stock status-effect blueprint puts its overlay material (a MID)
 // on the owner's meshes and attached actors, weapons included, but its removal skips weapons (and cannot reach a rider that
 // has dismounted): those keep the look. Every blueprint call of MeshComponent.SetOverlayMaterial is seen (its exec
@@ -1428,6 +1865,19 @@ void LogFrameGenPacingStats();
 // configured, and no configure under way); 0 = it can; -1 = can't be seen (the library is loaded, its ffxConfigure not watched).
 int FrameGenPresentsQuiet();
 uint32_t FrameGenSwitches();                 // changes of the configured frame generation state seen so far
+// FrameGenOffRaceFix (S-076): frame generation configures reach AMD one at a time, and an "on" (RHI thread) that overlaps the
+// game's "off" (render thread) returns OK without reaching AMD. Live; acts only once AMD's ffxConfigure is watched
+// (FrameGenPacingTuning's start-up redirection, installed whatever that key's value).
+bool FrameGenOffRaceFixOn();
+void SetFrameGenOffRaceFix(bool enabled);
+void LogFrameGenOffRaceFixStats();
+// For the hang record: the thread now inside AMD's frame generation configure (false = none), since when (QPC), the game's call
+// site (return address) and whether it turns generation on.
+bool FrameGenConfigureInside(uint32_t* tid, uint64_t* sinceQpc, uintptr_t* caller, int* on);
+struct FrameGenRaceCounters { uint64_t offSeen = 0, overlap = 0, dropped = 0, changes = 0; int offPending = 0, waiters = 0; };
+FrameGenRaceCounters FrameGenRaceTestCounters();  // self-test
+void FrameGenRaceTestReset();                     // self-test: counters 0
+void FrameGenConfigureTestInside(uint32_t tid, uint64_t sinceQpc, uintptr_t caller, int on);  // self-test: tid 0 = none
 void FrameGenQuietTestReset(bool watched);   // self-test: the state as if the configure were (not) watched, none seen
 int FrameGenQuietTestInConfigure();          // self-test: configures under way
 bool FrameGenPacingTestRun(void* fakeCreate, void* fakeDestroy, void* fakeConfigure, bool supported, int mode, void** outContext);
@@ -1862,6 +2312,20 @@ void SetRigTraceReuse(int mode);                                         // live
 void LogRigTraceReuseStats();
 uint32_t RigTraceUnitDiscover(const GameModule& game);     // self-test: the unit's RVA (0 = not found); no writes
 uint32_t RigTraceExecuteDiscover(const GameModule& game);  // self-test: UControlRig::Execute's RVA (0 = not found)
+// physics/water_line_gate.cpp (WaterLineGate, bhlever 2026-11-30, S-029 / S-012): a character's water-line trace (FindWaterLine)
+// skipped when no water physics volume's bounds touch its line (identical: the trace could only report -1)
+bool InstallWaterLineGate(bool beforeGameCode);  // start-up only (version.dll route)
+void SetWaterLineGate(int mode);                 // live, once installed: 0 off, 1 on, 2 check only
+void LogWaterLineGateStats();
+uint8_t* WaterLineGateFind(const GameModule& game, char* why, size_t whySize);  // FindWaterLine and the engine sites (no writes)
+void WaterLineGateTestSetup(void* fakeOrig, uint8_t* fakeObjArray, uint32_t pendingOffset);  // self-test: fakes (nullptr = reset)
+void WaterLineGateTestSetMode(int mode);
+void WaterLineGateTestCall(uint8_t* mc);
+bool WaterLineGateTestSelfOff();
+uint64_t WaterLineGateTestVerifyDiff();
+void WaterLineGateTestSetFrame(uint64_t frame);
+void WaterLineGateTestSetOffThread(bool off);
+void WaterLineGateTestSetRanOnce(bool ran);
 void RigTraceTestCall(uint8_t* ctx, const double* start, const double* end, const uint8_t* channel, float radius, uint8_t* hit,
                       double* loc, double* nrm, void* fakeUnit);  // self-test only
 uint64_t RigTraceTestExecute(void* fakeExec, void* self);         // self-test only
@@ -1958,6 +2422,9 @@ bool InstallCreateAhead(bool beforeGameCode);       // start-up only (needs NpcC
 void SetCreateAhead(int mode, int slackMs);         // live: 0 off (held actors destroyed), 1 on
 void SetCreateAheadPool(int pool);                  // live: CreateAheadPool (0 = 12 held, no eviction; 12-32 = cap + idle-spare eviction)
 void SetCreateAheadLevelled(int levelled);          // live: CreateAheadLevelled (1 = run-time references in the cells ahead built ahead)
+void SetCreateAheadMenuKeep(int keep);              // live: CreateAheadMenuKeep (1 = held actors kept through a menu, destroyed after)
+bool CreateAheadHasKept();                          // game thread: any actor kept through a menu is still held
+bool CreateAheadIsKept(const void* actor);          // game thread: actor is one CreateAhead kept through a menu (never handed over)
 void SetCreateAheadDue(int ms);                     // live: CreateAheadDueMs (0 off; 18-33 = the target of a build after a frame without slack)
 void CreateAheadCell(const uint8_t* cell);          // row_preload.cpp, old-engine thread: a cell loaded ahead
 void CreateAheadCreateBegin(uint32_t ref, uint32_t base);  // npc_pacing.cpp CreateExecHook, before the game's create
@@ -2276,6 +2743,114 @@ void RiderBindGuardTestReset(void* mtt);
 void RiderBindGuardTestOnOt(bool onOt);   // the calling thread counts as the OblivionThread or not
 uint64_t RiderBindGuardTestOffOt();       // items left off the OblivionThread
 const void* RiderBindGuardTestSentinel();
+// guards/arms_after_swim.cpp (ArmsAfterSwimFix, S-100, issue #37): the first-person arm pitch's after-swim blend (the
+// player controller's rotation update) returns toward the normal pose and ends there (a 26-byte jump to a stub in that
+// block), and looking down ends it (the down branch's jbe re-pointed to a small stub).
+struct GameModule;
+struct ArmsAfterSwimInfo {
+    uint8_t* block = nullptr;   // the blend block (cmp byte [rdi+flag],0 ...)
+    uint8_t* site = nullptr;    // +0x29: the test (26 bytes; the one patched)
+    uint8_t* back = nullptr;    // +0x43: the blend step
+    uint8_t* normal = nullptr;  // +0x85: the normal pose
+    uint8_t* setter = nullptr;  // the block's jmp target after the game's step (the root's setter)
+    uint8_t* downPose = nullptr;// +0xE5: the down-pose code (P <= 0)
+    uint8_t* downJbe = nullptr; // the down branch's jbe (0F 86 rel32; rel32 re-pointed)
+    uint8_t* getRoot = nullptr; // the first-person mesh root's getter
+    uint8_t* k = nullptr;       // the game's 1/90
+    double kValue = 0;
+    uint32_t flagOff = 0, upOff = 0, speedOff = 0, rotOff = 0;
+    size_t matches = 0, downMatches = 0;
+};
+bool InstallArmsAfterSwimFix(bool beforeGameCode);  // start-up only (installed off; SetArmsAfterSwimFix switches it)
+void SetArmsAfterSwimFix(bool on);                  // live: off = the game's own test, bit for bit
+void LogArmsAfterSwimStats();                       // one line when the counts changed
+bool ArmsAfterSwimDiscover(const GameModule& game, ArmsAfterSwimInfo* out);  // self-test (no writes)
+size_t ArmsAfterSwimBuildStub(uint8_t* code, void* data, const uint8_t* back, const uint8_t* normal, const uint8_t* setter,
+                              uint32_t flagOff, uint32_t upOff, uint32_t speedOff);  // the blend stub's bytes (self-test: landing pads)
+size_t ArmsAfterSwimBuildDownStub(uint8_t* code, void* data, const uint8_t* down, uint32_t flagOff);  // the down stub's bytes
+bool ArmsAfterSwimInstalledInfo(uint8_t** site, uint8_t** stub, uint8_t** downJbe);
+// guards/compass_heading.cpp (CompassMountedHeadingFix, S-105): mounted in third person, the HUD compass's heading is taken
+// from the camera at the moment the controller sets the compass offset (the game mixes the old engine's horse heading with
+// the Unreal horse's yaw, two samples of a turning horse: the compass shook).
+struct CompassHeadingInfo {
+    uint8_t* setter = nullptr;        // VHUDMainViewModel's compass setter (value = H + offset)
+    uint8_t* bridgeJmp = nullptr;     // the bridge's tail jmp to the setter (E9 rel32; re-pointed)
+    uint8_t* offsetFn = nullptr;      // VAltarPlayerController's compass offset function
+    uint8_t* tailCall = nullptr;      // its third-person call of the offset setter (E8 rel32; re-pointed)
+    uint8_t* zeroCall = nullptr;      // its first-person call (offset 0; re-pointed)
+    uint8_t* offsetSetter = nullptr;  // the offset setter
+    uint8_t* isValid = nullptr;       // FWeakObjectPtr::IsValid (the function's call)
+    uint8_t* weakGet = nullptr;       // FWeakObjectPtr::Get
+    uint8_t* playerSlot = nullptr;    // the old engine's player singleton (.data)
+    uint8_t* lookFn = nullptr;        // the player's heading-with-look vfunc
+    uint32_t valueOff = 0, offsetOff = 0, povOff = 0, pawnOff = 0, camOff = 0, vmOff = 0, rootOff = 0, quatOff = 0;
+    uint32_t cellOff = 0, interiorOff = 0, lookOff = 0, rotZOff = 0, vfOff = 0;
+    size_t setterMatches = 0, offsetFnMatches = 0, hudMatches = 0;
+};
+struct CompassSample {                // one reading at the offset function (game thread)
+    double pawnYaw = 0, camYaw = 0;   // the pawn's / camera's root world yaw (degrees, -180..180)
+    float look = 0, rotZ = 0;         // the old engine player's look offset and heading (radians)
+    uint8_t pov = 0, verdict = 0;     // POV (0 = first person); pawn class: 1 player character, 2 other, 0 not known
+    bool vmOk = false, playerOk = false, interior = false;
+};
+bool InstallCompassMountedHeadingFix(bool beforeGameCode);  // start-up only (installed off; SetCompassMountedHeadingFix switches it)
+void SetCompassMountedHeadingFix(bool on);                  // live: off = the game's values, bit for bit
+void CompassMountedHeadingTick();                           // monitor thread, every second: the name pool (until found)
+void LogCompassMountedHeadingStats();                       // monitor thread (stats interval): a line when the counts changed
+bool CompassHeadingDiscover(const GameModule& game, CompassHeadingInfo* out);  // self-test (no writes)
+bool CompassHeadingInstalledInfo(uint8_t** stub);
+double CompassYawFromQuat(double x, double y, double z, double w);  // FQuat::Rotator's yaw in degrees
+float CompassTargetHeading(double camYaw, double lookRad, float offset);  // the heading passed to the setter, [0, 360)
+// guards/horse_turn_deadband.cpp (HorseTurnDeadBand, S-105): the ridden horse's turn target (VHorseMovementComponent's
+// ComputeOrientToMovementRotation, one vtable slot) gets play of the band's width around the horse, for the player's horse
+// in gamepad mode only (a gamepad stick's small movements made the horse zigzag).
+struct HorseTurnInfo {
+    uint8_t* physRot = nullptr;   // UCharacterMovementComponent::PhysicsRotation
+    uint8_t* horseCo = nullptr;   // VHorseMovementComponent::ComputeOrientToMovementRotation (the slot's original)
+    uint8_t* horsePr = nullptr;   // VHorseMovementComponent::PhysicsRotation (calls physRot)
+    uint8_t* horseAiv = nullptr;  // VHorseMovementComponent::AddInputVector (keeps the raw input vector; read only)
+    void** slot = nullptr;        // the horse's vtable slot holding horseCo
+    void** vtable = nullptr;      // slot - coDisp
+    uint32_t ownerOff = 0, controllerOff = 0, coDisp = 0, gdrDisp = 0, accelOff = 0;
+    uint32_t rawInputOff = 0;     // the component's copy of the raw input vector (X, Y, Z doubles)
+    uint32_t inputTypeOff = 0;    // UCommonInputSubsystem::CurrentInputType (the band applies only in gamepad mode)
+    uint32_t prDisp = 0;          // the horse's PhysicsRotation slot - vtable (== the base PhysicsRotation's slot elsewhere)
+    size_t physRotMatches = 0;
+    int horseCoMatches = 0, horsePrMatches = 0, slotHits = 0, horseAivMatches = 0, inputTypeMatches = 0;
+    int vtableRefs = 0;           // code references (lea) to the table's start (the independent check of vtable)
+    int baseTables = 0;           // other tables with the base PhysicsRotation at prDisp whose start code references
+    double leaScanMs = 0;         // the time of that check's pass over .text
+};
+struct HorseTurnTrack {           // the player's horse (game thread)
+    double trustUntil = 0;        // the raw input agreed with the game's own target; it counts until this time (seconds; 0 = no)
+    double agreedAt = 0;          // when it last agreed exactly (seconds)
+};
+struct HorseTurnStep {
+    bool changed = false;         // false = the game's value, untouched
+    double turn = 0;              // changed: the turn to hand back, degrees from the horse's yaw (0 = no turn)
+    int state = 0;                // 0 the game's turn, 1 held within the play, 2 stops the band short, 3 not known (the game's)
+};
+// the decision (self-test): e = the game's asked turn, rawErr = the raw input's angle from the horse's nose
+HorseTurnStep HorseTurnDecide(HorseTurnTrack* t, double e, double rawErr, bool rawValid, double nowSec, int bandDeg);
+bool HorseTurnDiscover(const GameModule& game, HorseTurnInfo* out);  // self-test (no writes)
+bool InstallHorseTurnDeadBand();                     // one vtable slot (any time; start-up in practice)
+void SetHorseTurnDeadBand(int degrees);              // live: 0 = the game's value, bit for bit
+void HorseTurnDeadBandTick();                        // monitor thread, every second: the name pool (until found)
+void LogHorseTurnDeadBandStats();                    // a line when the counts changed
+bool HorseTurnInstalledInfo(void*** slot, void** hook);
+void NoteHorseTurnDeadBandIni(int read);             // a log line once per out-of-range value read from the ini (any thread)
+// self-test only: the real hook on fake objects (HorseTurnTestBegin saves the state and sets the fakes; End restores it)
+struct HorseTurnTestRig {
+    HorseTurnInfo d;              // offsets the fakes use (ownerOff, controllerOff, gdrDisp, accelOff, rawInputOff, inputTypeOff)
+    void* orig = nullptr;         // stands in for the game's ComputeOrientToMovementRotation
+    const uint8_t* pool = nullptr;   // a fake name pool (nullptr: not found yet)
+    const uint8_t* input = nullptr;  // a fake CommonInputSubsystem (nullptr: not found yet)
+    int band = 0;
+};
+void* HorseTurnTestBegin(const HorseTurnTestRig& rig);  // returns the hook
+void HorseTurnTestSet(const uint8_t* input, int band);  // between calls
+void HorseTurnTestEnd();
+double HorseTurnTestWrap(double x);                     // the file's Wrap180
 // guards/furniture_standup.cpp (FurnitureStandUpFix, S-074): a character left seated with a pending stand-up (sit state 5,
 // its state machine in the main state) is led through the game's own seated state to its stand-up.
 struct GameModule;
@@ -2640,6 +3215,7 @@ void SetNpcPacingLeanFlowDrain(bool on);  // PacingLeanFlowDrain (live)
 void SetNpcPacingFlowProgress(bool on);   // PacingFlowProgress (live; drainfix 2026-11-12)
 float NpcPacingTestFadeHold(const void* actor, float* value, float floor, float rate, float dt);  // self-test (gate2 fade hold)
 void SetNpcPacingGateBounds(int boundFrames, int calmMs, int nearM, int fadeHoldMs);  // PacingGateBoundFrames / CalmMs / NearM, lab FadeHoldMs (live; gate2)
+void SetNpcPacingGateDueHold(int on);  // PacingGateDueHold (live; bhhold 2026-11-30)
 void SetNpcPacingBaseGate(int value);     // PacingBaseGate (live; basegate 2026-11-12): 0 off, 1 = 25 ms, 18-50 = the target in ms
 // PacingGateShownHoldMs (hold2 2026-11-13, npcs/shown_hold.cpp; public 1.5.0): the fade applier's entry hook
 bool NpcGateHoldsActor(uintptr_t actor);  // game thread: the actor has held appearance / equipment units (gate's list, still queued)
@@ -3042,6 +3618,7 @@ struct EquipOneSpawnSites {
     uint8_t* vcall;     // EquipRefreshKeepActor: the refresh's `call [rax+vslot]` (CreateChildActor) after SetChildActorClass
     uint8_t* switchPov; // EquipRefreshKeepActor: SwitchPOV (the player's view switch), nullptr if not found once
     uint32_t switchCur, switchSkip;  // SwitchPOV: the controller's view byte and skip flag (from its code)
+    uint32_t meshOff;   // EquipRefreshKeepActor (fix102): the body part's mesh the refresh passes to SetCastShadow; 0 if not found
 };
 // ---- menus/unfreeze_cloth_walk.cpp (UnfreezeClothSkip, dlgedge 2026-11-26; S-050) ----
 struct UnfreezeClothSites {
@@ -3056,16 +3633,31 @@ struct UnfreezeClothSites {
     uint8_t* getComps;   // the walk's GetComponents (read for the OwnedComponents offset)
     uint32_t bitOff, simOff, numOff, actorsOff, actorNumOff, ownedOff;
     uint8_t bitMask;
+    // UnfreezeClothCarry (dlgclose3): RecreateClothingActors' own reads (0 = not found: no carry)
+    uint32_t worldOff, sceneOff, allowOff, regFlagOff, ownerOff;  // WorldPrivate, PhysicsScene, bAllowClothActors (2),
+                                                                   // bRegistered (1), OwnerPrivate
+    uint32_t xfOff;  // USceneComponent::ComponentToWorld (dlgclose4: a piece moved or turned since its last set-up is rebuilt)
 };
 struct UnfreezeClothTestFns {  // self-test fakes
     void *recreate, *getMesh, *makeWeak, *getWeak, *getLevels;
     uint32_t simOff, numOff, bitOff, actorsOff, ownedOff;
     uint8_t mask;
     void* weakExists = nullptr;  // bool(const uint64_t* weak): the object behind a weak pointer still exists (garbage or not)
+    uint32_t worldOff = 0, sceneOff = 0, allowOff = 0, regFlagOff = 0;  // UnfreezeClothCarry's reads (0: no carry)
+    const uint32_t* fades = nullptr;  // the fade-to-game count (a loading screen's end)
+    uint32_t xfOff = 0, ownerOff = 0;  // ComponentToWorld; OwnerPrivate (0: the kept-owner leave-out is not tested)
+    void* hasKept = nullptr;           // bool(): fake CreateAheadHasKept (null = the real one)
+    void* isKept = nullptr;            // bool(const void* actor): fake CreateAheadIsKept
 };
 bool UnfreezeClothLocate(const GameModule& game, UnfreezeClothSites* out, const char** why);  // also on the mapped exe
-bool InstallUnfreezeClothSkip(bool beforeGameCode, int mode, bool probe);  // start-up when mode != 0 (or the lab probe)
+bool InstallUnfreezeClothSkip(bool beforeGameCode, int mode, bool probe, int carry);  // start-up when mode != 0 or carry (or the lab probe)
 void SetUnfreezeClothSkip(int mode, bool probe);  // live once installed
+void SetUnfreezeClothCarry(int carry);            // UnfreezeClothCarry (dlgclose3): live once installed
+void UnfreezeClothTestCarry(int carry);
+uint64_t UnfreezeClothTestMoved();     // pieces rebuilt because they moved or turned since their last set-up
+uint64_t UnfreezeClothTestKeptLeft();  // pieces of CreateAhead's kept actors left out
+void UnfreezeClothTestWalkCall(uint8_t* comp);
+uint64_t UnfreezeClothTestCarried();
 void LogUnfreezeClothStats();
 void UnfreezeClothTestSetup(const UnfreezeClothTestFns& f);
 void UnfreezeClothTestReset();
@@ -3080,6 +3672,10 @@ bool InstallEquipRefreshOneSpawn(bool beforeGameCode, int mode, int keep = 0, bo
                                                                   // (labPov: lab PovSwitchProbe / verify), then live
 void SetEquipRefreshKeepActor(int keep);                          // EquipRefreshKeepActor (clothkeep): live 0/1 once installed
 bool EquipRefreshKeepIsOn();                                      // installed and on
+bool EquipRefreshKeepMeshOk(const uint8_t* cac);                  // fix102: the component's child still has its body-part mesh
+uint64_t EquipRefreshKeepTestNoMesh();                            // self-test: pieces not kept for a lost mesh (since start)
+uint32_t EquipRefreshKeepTestMeshOff();                           // self-test: the body-part mesh offset read from the refresh
+bool EquipRefreshKeepTestInstall(const EquipOneSpawnSites& s, const char** why);  // self-test: the keep install's refusals
 bool EquipRefreshKeepLastScope();                                 // the last SwitchPOV entry was a real view change (lab)
 void* EquipRefreshPovCaller();                                    // the game's caller of the last SwitchPOV call (lab)
 void* EquipRefreshKeepTestSwitchHook();                           // self-test
@@ -3160,6 +3756,12 @@ int32_t* volatile* GpuSceneParallelUploadSlotForTest();         // self-test onl
 bool FindVtStreamingUploads();                     // the console variable's registration and value pointer (no patching)
 void SetVtStreamingUploads(int uploads);           // once per second from the monitor; 0 = the game's value; live
 void LogVtStreamingUploadsStats();
+// FoliageDetailTrim (optional tweak): r.Nanite.ViewMeshLODBias.Min 0.5 (2+ act as 1) (render/foliage_detail_trim.cpp).
+void SetFoliageDetailTrim(int level);              // monitor thread, every second: the key (0 = the game values); live once the AddToWorld hook is in
+void FoliageDetailTrimTestSetup(void* minCvar);  // self-test only: fake console variables
+void FoliageDetailTrimOnGameThread();              // game thread, every AddToWorld call (StreamGranBeforeAdd)
+long FoliageDetailTrimSets();                      // self-test only
+bool FoliageDetailTrimNamesInGame();               // self-test: both names in the exe's .rdata
 void VtStreamingUploadsTestSetup(int32_t* volatile* slot);  // self-test only: a fake value pointer slot
 int32_t* volatile* VtStreamingUploadsSlotForTest();         // self-test only
 // DirtyTreeQuickInsert: greedy sibling choice for dirty-element-tree inserts ("equivalent" class).
@@ -3356,6 +3958,29 @@ bool TopicSortTestDiscover(const GameModule& game, uint32_t rva[5], int32_t* lis
 bool TopicSortTestInstall(const GameModule& game, int mode);  // self-test: patches the mapped exe's entry
 void TopicSortTestMode(int mode);
 bool TopicSortTestSort(void* list, int (*cmp)(const char*, const char*));  // our sort alone on a fake list
+// loading/form_cast_cache.cpp (FormCastCache, s058cut; S-058): the per-form component table exe+0x692E4D0 from a per-class cache
+bool InstallFormCastCache(bool beforeGameCode, int key);  // start-up only (key != 0)
+void SetFormCastCache(int key);                           // monitor thread (live once installed)
+void LogFormCastCacheStats();                             // stats interval
+uint64_t FormCastCacheFill(void** table, uint8_t* form);  // the entry's target
+bool FormCastCacheTestInstall(const GameModule& game, int mode, uint32_t* fnRva, uint32_t* slotRva);  // self-test: patches the mapped exe
+void FormCastCacheTestMode(int mode);
+void FormCastCacheTestCompare(uint64_t* compared, uint64_t* mismatch);
+bool FormCastCacheTestCacheable(const void* vptr);
+void FormCastCacheTestCounts(uint64_t* hits, uint64_t* firsts, uint64_t* uncacheable);
+// loading/owner_scan_hint.cpp (OwnerScanHint, s058cut; S-058): the info reset's topic-of-info walk exe+0x684DB60 with a last-topic hint
+bool InstallOwnerScanHint(bool beforeGameCode, int key);  // start-up only (key != 0)
+bool OwnerScanHintInstalled();
+void SetOwnerScanHint(int key);                           // monitor thread (live once installed)
+void LogOwnerScanHintStats();                             // stats interval
+uint8_t* OwnerScanHintCall(uint8_t* info, void* returnAddress);  // the hook's body (self-test passes the return address)
+bool OwnerScanHintTestDiscover(const GameModule& game, uint32_t rva[3]);
+bool OwnerScanHintTestInstall(const GameModule& game, int mode, void** site);
+uint8_t* OwnerScanHintTestOrig(uint8_t* info);
+void OwnerScanHintTestReset(int mode);
+void OwnerScanHintTestCounts(uint64_t* hits, uint64_t* misses, uint64_t* compared, uint64_t* mismatch);
+bool OwnerScanHintTestOpen();
+void OwnerScanHintTestAge(int64_t ticks);
 // loading/plugin_prefetch.cpp (PluginPrefetch, gapfix; S-058): the active plugin files read once at start-up
 void StartPluginPrefetch(int key);  // start-up (both routes); starts a thread that exits when done
 void PluginPrefetchParse(const char* text, size_t len, std::vector<std::wstring>* out);  // Plugins.txt -> plain names
@@ -3666,6 +4291,20 @@ bool UploadPageScreenReleaseDecide(bool on, int loading, uint64_t sinceCreateMs,
 // ---- memory/upload_page_ahead.cpp (UploadPagePreGrow; S-083) ----
 bool FindUploadPageAhead(const GameModule& game, uint32_t* callRva, uint32_t* requestRva, uint32_t* returnRva, uint32_t* csOff);
 bool InstallUploadPageAhead(bool beforeGameCode, bool preGrow);  // start-up only: the probe; with preGrow the OPF-PoolAhead work too
+// LoadStagingRam (loadpeak; S-106): memory/load_staging_ram.cpp (device hook) + the page probe in memory/upload_page_ahead.cpp
+void LoadStagingRamTick(bool on);    // monitor thread: installs once the game renders, live on/off, one line per loading screen
+bool LoadStagingRamActive();
+void LoadStagingRamArm(bool arm);    // the probe (allocator lock held): this thread's next 4 MiB UPLOAD creation goes to system memory
+bool LoadStagingRamTakeMoved();      // ... and did it? (disarms)
+void LoadStagingRamSetPages(int n);  // our pages in the pool's list now
+int LoadStagingRamPages();           // 0 while off
+bool LoadStagingRamWants(bool armed, int heapType, int dimension, uint64_t width);  // self-test: the creation rule
+void LoadStagingRamTestOrig(void* orig);  // self-test
+void* LoadStagingRamTestHook();           // self-test
+struct RamSet;
+int StagingFront(void** list, int len, const RamSet& set);  // self-test
+bool StagingTestPartition();  // self-test: the set + partition on a fake list
+bool StagingTestProbe();      // self-test: the probe on a fake pool (hide above the floor with a free video-memory page, fences restored)
 bool UploadPageAheadInstalled();
 bool UploadPagePreGrowReady();  // probe + OPF-PoolAhead work item installed
 uint32_t UploadPageAheadTestFenceOff();  // self-test

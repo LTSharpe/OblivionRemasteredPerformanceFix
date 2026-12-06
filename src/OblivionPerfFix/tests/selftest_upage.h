@@ -167,6 +167,56 @@ inline void UploadPageSelfTest(const opf::GameModule& game)
     g_touchList = false;
     UploadPageAheadTestCounts(&served, &created, &made, &bursts, &broken);
     Check(broken && made == 1, "upage ahead: the private list touched: off until the game restarts, nothing returned");
+    // LoadStagingRam (loadpeak, S-106): the creation rule, the device hook on a fake call, the list partition
+    Check(LoadStagingRamWants(true, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_DIMENSION_BUFFER, 4ull << 20), "loadstaging: armed 4 MiB UPLOAD buffer: ours");
+    Check(!LoadStagingRamWants(false, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_DIMENSION_BUFFER, 4ull << 20), "loadstaging: not armed: the game's");
+    Check(!LoadStagingRamWants(true, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_DIMENSION_BUFFER, 8ull << 20), "loadstaging: other size: the game's");
+    Check(!LoadStagingRamWants(true, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DIMENSION_BUFFER, 4ull << 20), "loadstaging: DEFAULT heap: the game's");
+    Check(!LoadStagingRamWants(true, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 4ull << 20), "loadstaging: texture: the game's");
+    {
+        static D3D12_HEAP_PROPERTIES seen{};
+        static int calls = 0, refuse = 0;
+        struct F {
+            static HRESULT STDMETHODCALLTYPE Orig(ID3D12Device*, const D3D12_HEAP_PROPERTIES* p, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+                                                  D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**)
+            {
+                ++calls;
+                seen = *p;
+                if (refuse && p->Type == D3D12_HEAP_TYPE_CUSTOM) return E_INVALIDARG;
+                return S_OK;
+            }
+        };
+        using Fn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+                                               D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+        LoadStagingRamTestOrig(reinterpret_cast<void*>(&F::Orig));
+        const Fn hook = reinterpret_cast<Fn>(LoadStagingRamTestHook());
+        D3D12_HEAP_PROPERTIES up{};
+        up.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC d{};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        d.Width = 4ull << 20;
+        void* out = nullptr;
+        LoadStagingRamArm(true);
+        hook(nullptr, &up, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, __uuidof(ID3D12Resource), &out);
+        Check(seen.Type == D3D12_HEAP_TYPE_CUSTOM && seen.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK &&
+                  seen.MemoryPoolPreference == D3D12_MEMORY_POOL_L0 && LoadStagingRamTakeMoved(),
+              "loadstaging: an armed page is made write-back in system memory");
+        hook(nullptr, &up, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, __uuidof(ID3D12Resource), &out);
+        Check(seen.Type == D3D12_HEAP_TYPE_UPLOAD && !LoadStagingRamTakeMoved(), "loadstaging: not armed: made as the game asks");
+        LoadStagingRamArm(true);
+        hook(nullptr, &up, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, __uuidof(ID3D12Resource), &out);
+        hook(nullptr, &up, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, __uuidof(ID3D12Resource), &out);
+        Check(seen.Type == D3D12_HEAP_TYPE_UPLOAD && LoadStagingRamTakeMoved(), "loadstaging: one page per armed request");
+        refuse = 1;
+        calls = 0;
+        LoadStagingRamArm(true);
+        const HRESULT hr = hook(nullptr, &up, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, __uuidof(ID3D12Resource), &out);
+        Check(SUCCEEDED(hr) && calls == 2 && seen.Type == D3D12_HEAP_TYPE_UPLOAD && !LoadStagingRamTakeMoved(),
+              "loadstaging: a refused system-memory page is made as the game asked");
+        LoadStagingRamTestOrig(nullptr);
+    }
+    Check(StagingTestPartition(), "loadstaging: our pages to the list's front in order, the rest in order, a deleted page forgotten");
+    Check(StagingTestProbe(), "loadstaging: probe on a fake pool: hidden above the floor with a free video-memory page (fences restored, ours at the front); served when none is free; nothing at the floor");
     SetUploadPagePreGrow(false, 40, 300, false, false);
     UploadPageAheadTestFloor(0, 0);
     UploadPageAheadTestSetup(nullptr, nullptr, 0);

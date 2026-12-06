@@ -8,7 +8,7 @@ You don't need any of this to use the fix.
 
 **Just want to check the fix on your PC?** Use the benchmark kit: download `OblivionPerfFix-<version>-Benchmark.zip`
 from [Releases](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/releases), extract it and double-click
-`Benchmark.cmd` (the [README](../README.md#check-it-on-your-pc-before--after) explains it; the game comes up on
+`Benchmark.cmd` (the [guide](guide.md#check-it-on-your-pc-before--after) explains it; the game comes up on
 screen with your sound, `Benchmark-Hidden.cmd` runs it hidden and muted). No Build Tools, git or Python
 needed. This page is about the full suite in the repository and what is behind the kit.
 
@@ -38,7 +38,7 @@ working files go to `run\`, results to `captures\bench\`, downloads to `third_pa
 ## Quick start
 From the repository (to run other scenes, change scenes or develop): you need Windows 10 or 11, Oblivion Remastered on
 Steam (started once by hand, so the licence screen and first-start settings are done), the fix installed
-([README](../README.md#install-two-minutes)), the free
+([guide](guide.md#install-two-minutes)), the free
 [Build Tools for Visual Studio 2022](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (*Desktop development
 with C++*, to build the small window-hook DLL; or copy `tools\benchhook\build\` from the benchmark kit of the same
 release) and about 1 GB of disk space. Download this repository (*Code* > *Download ZIP*, extract it, or `git clone`) and
@@ -49,7 +49,7 @@ open PowerShell in its folder:
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 Get-ChildItem -Recurse | Unblock-File
 
-# 1. Once: get the tools (PresentMon pinned; UE4SS the newest official build, 1181 or newer) and build the hook.
+# 1. Once: get the tools (PresentMon pinned; UE4SS the newest official release, 4.0.0 or newer) and build the hook.
 tools\Setup-Bench.ps1 -Check      # what's there and what's missing; changes nothing
 tools\Setup-Bench.ps1
 
@@ -72,7 +72,7 @@ Useful options: `-Rounds 3` (more stock/fix pairs, less noise), `-Profile cpu` (
 `-Watch` (on screen with sound, at your own settings), `-Base <runs> -Test <runs>` (a report from runs you already made).
 
 ## Reproduce the numbers in the README
-Each row of the README's results table, as one command (stock vs fix, alternating, a report at the end). Profiles that
+Each row of the results table (the [guide](guide.md#results); the README shows the first one), as one command (stock vs fix, alternating, a report at the end). Profiles that
 use your monitor's resolution (`promo`, `native*`) give the README's numbers only on a 4K monitor; on another
 one they measure the same scene at your resolution. `user` (like `own`) runs with your own settings as they are, so its
 numbers are yours, not the README's.
@@ -200,7 +200,7 @@ settings in effect and `OblivionPerfFix.log`), frame logs, screenshots and frame
   walks this is the stutter while travelling.
 - **Noise:** two identical runs differ by up to about 10% (NPCs move; with `-NoPin` the weather differs too). Compare
   alternating runs (`Bench-Report.ps1` does), treat differences under 5% as noise, and check a scene's spread with
-  `tools\Repro-Check.ps1` ([mini-scenarios](#identical-runs--pin-and-toolsrepro-checkps1)).
+  `tools\Repro-Check.ps1` ([mini-scenarios](#identical-runs-pinned-conditions--fixedseed-and-toolsrepro-checkps1)).
 - **The first 2-3 minutes after a game start are slower** (the game compiles graphics pipelines in the background);
   the runner waits for that before measuring.
 - **Frame generation:** frame times are presented frames, generated ones included.
@@ -246,20 +246,25 @@ its mod into the game folder just before it starts its own game, and takes them 
 you start the game from Steam to play, UE4SS is not loaded. A UE4SS or another `dwmapi.dll` mod you installed yourself is
 set aside during the run and put back afterwards.
 
-**Which UE4SS:** the official experimental build from the UE4SS project, build 1181 or newer: the first with the fix
-for a memory leak the benchmark would otherwise hit (every Lua call of a game function with an 'Out' parameter kept its
-table in memory for good, about 1 GB per hour for a mod that does it every frame; upstream issue
+**Which UE4SS:** the official release from the UE4SS project, version 4.0.0 or newer (released 2026-11-12). Builds
+before the experimental build 1181 had a memory leak the benchmark would hit (every Lua call of a game function with an
+'Out' parameter kept its table in memory for good, about 1 GB per hour for a mod that does it every frame; upstream issue
 [#1446](https://github.com/UE4SS-RE/RE-UE4SS/issues/1446), fixed by
-[pull request #1452](https://github.com/UE4SS-RE/RE-UE4SS/pull/1452)). Upstream keeps only the newest build on its
-[`experimental-latest` release](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/experimental-latest) and replaces the
-file with each new one, so setup takes the newest `UE4SS_v3.0.1-<build>-g<commit>.zip` there (never the `zDEV-` one),
-checks it against the SHA-256 GitHub lists for it, and records build and SHA-256 in `third_party\ue4ss\oblvbench-build.txt`;
-the report shows them. The benchmark was tested with `UE4SS_v3.0.1-1181-g83330635.zip` (SHA-256
-`B9A166A756605B21058A64CDE93BCAAB1A855DBA3553E5C7E6CE0FA8FDFAD7B9`): the report says "tested build" for that file and
+[pull request #1452](https://github.com/UE4SS-RE/RE-UE4SS/pull/1452)); the fix is in 4.0.0. Setup takes the zip of the
+newest stable [release](https://github.com/UE4SS-RE/RE-UE4SS/releases/latest) (`UE4SS_v<version>.zip`, never the `zDEV-`
+one), checks it against the SHA-256 GitHub lists for it, checks that it has the folder layout the benchmark installs
+(`dwmapi.dll` next to a `ue4ss\` folder with `UE4SS.dll` and `Mods\`), and records name and SHA-256 in
+`third_party\ue4ss\oblvbench-build.txt`; the report shows them. `tools\Setup-Bench.ps1 -UE4SSExperimental` takes the newest
+build of the [`experimental-latest` release](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/experimental-latest)
+instead (`UE4SS_v<version>-<n>-g<commit>.zip`; before 4.0 these were named `UE4SS_v3.0.1-<build>-g<commit>.zip`). The
+benchmark was tested with `UE4SS_v4.0.0.zip` (SHA-256 `251AD0D1381A241750E036F5918CBF2B5D7EC58EBC608CB2DD09D459D0C81E45`)
+and, earlier, with the experimental `UE4SS_v3.0.1-1181-g83330635.zip`: the report says "tested build" for those files and
 "newer than tested" for a later one. Once unpacked, a build is kept; `tools\Setup-Bench.ps1 -UpdateUE4SS` looks for a
-newer one. If setup can't download it, download the zip yourself and leave it in your Downloads folder or pass it with
-`-UE4SSZip <path>`. Any other build (older, or your own) needs `-AllowOtherUE4SS` and is untested: say so when you share
-results.
+newer one. If setup can't download it, download the zip yourself (the file named `UE4SS_v4.0.0.zip` on the
+[4.0.0 release page](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v4.0.0)) and leave it in your Downloads folder or
+pass it with `-UE4SSZip <path>`. If upstream changes the release layout again, setup says what is missing from the zip
+instead of unpacking it. Any other build (older, or your own) needs `-AllowOtherUE4SS` and is untested: say so when you
+share results.
 
 ## Mini-scenarios: iterate on one problem spot
 Full scenarios are for confirming; while working on one problem, run a scene that reproduces just that spot in 30-60 s

@@ -9,6 +9,268 @@ Downloads, checksums and build attestations: https://github.com/LTSharpe/Oblivio
 Bug fixes say whose bug it was: **game bug** = also happens without OblivionPerfFix (in the game, its engine or a
 driver library); **our bug** = caused by an earlier version of OblivionPerfFix.
 
+## 2.0.0
+2026-12-06. For Oblivion Remastered, Steam build 19115871 (Game Pass experimental).
+
+**In short:** OblivionPerfFix leaves beta. It started as 1.0.0-beta on 2026-10-17; the last beta was 1.7.0-beta. 2.0.0
+is the same fix with more of it switched on and the beta label dropped. What it brings over 1.7.0-beta: fixes for
+several crashes and freezes (a black screen with frame generation at the main menu, doors and fast travels; a crash
+after a ride, after a script moved you to another world in the saddle, one after an arrest's jail transfer, and a rare one on the old engine's loading
+thread), fixes for game bugs (the Light spell going dark after a door or a save load, the persuasion line shown twice,
+the Dialogue Subtitles option, arms after a swim, the compass and the horse's line with a gamepad, a DualShock 4 over
+Bluetooth, a spell flash stuck on you after a load, Oblivion gates showing up before the main quest opens them),
+shorter frames when a conversation or menu closes, a shorter black screen at start-up, and a lower video memory peak
+at the end of a loading screen. Everything above is on by default, each entry below names the key that switches it off
+(an `.ini` from an earlier version without these keys gets the same defaults). Some tweaks stay off by
+default: `WaterLineGate` (it gains little), `FoliageDetailTrim` (it may change the look) and the two optional
+`EquipRefreshKeep` keys from 1.7.0. The benchmark kit has two fixes of its own (last section).
+
+### Performance
+- **Shorter black screen at start-up: two new keys, on by default, `FormCastCache` and
+  `OwnerScanHint` (game behaviour).** While the game's old engine loads its plugins before the first logo, it fills a
+  table of 25 C++ type casts for every form it reads, and for each of about 20,000 repeated dialogue lines it walks its
+  whole topic list from the start to find the line's topic. `FormCastCache=1` keeps the casts' results per form class
+  (only for classes whose casts cannot depend on anything but the class) and `OwnerScanHint=1` checks the topic of the
+  previous line first, with the game's own test, and walks the list only when that topic does not hold the line. Both
+  give exactly the game's results (a check mode in our lab build compared them on 123,320 tables and 17,009 topic
+  answers of a real start-up: no difference). In our 4K start-ups (two each way) the stop that holds the old engine's
+  data load went from about 0.75 s to 0.3 s (`FormCastCache` alone: about 0.17 s of that, `OwnerScanHint` the rest),
+  and the frame rate counter's drop before the logos (the pauses between the
+  first frames) from about 2.5 s of pauses to 2.1 s. `FormCastCache=0` and `OwnerScanHint=0` switch them off (a restart
+  switches either way).
+
+- **New, on by default: `LoadStagingRam` (lower video memory peak at the end of a loading
+  screen).** The game already frees the old place first; the peak at the end of a load (often within a few percent of
+  the card's budget) is the new place plus 0.6-0.9 GB of the engine's upload copies of its textures, which sit in video
+  memory on AMD cards with Smart Access Memory (the engine's frame-by-frame reuse of those pages, also without the mod).
+  With the key on, upload pages made while a loading screen is up live in system memory and are given back first after
+  it. Kvatch fast travels in our test: peak 0.24-1.66 GB lower, loads not longer, no new drops after it. Where upload
+  memory already is system memory (no Smart Access Memory / Resizable BAR) nothing changes. Same data copied, same
+  picture. `LoadStagingRam=0` switches it off (live).
+- **New optional tweak, off by default: `FoliageDetailTrim` (may change the look).** For foliage-heavy places such as
+  Aleswell where the graphics card sets the frame time, 1 makes the game's Nanite geometry in the main view about 2.1
+  times coarser (`r.Nanite.ViewMeshLODBias.Min 0.5`: the simplification error may reach about 2.8 screen pixels instead
+  of about 1.35 at FSR Performance; the shadows' own limit is not touched). Measured at 4K, FSR Performance, hardware
+  ray tracing mode 3 on an RX 9070 XT: about 1.4 to 1.7 ms less graphics-card time in dense foliage (preliminary: two
+  measurements in one session). Distant and fine geometry (leaves, branches, rock edges) is slightly simpler; settled
+  stills stayed within the difference between two identical frames and no popping was seen in motion. A setting of 2
+  or higher acts as 1 (logged): a level 2 of our test builds also set `r.Nanite.MinPixelsPerEdgeHW 128`, which left
+  black holes on some large stone walls (our bug, never in a release), so it was dropped. Takes a restart to switch on,
+  then live.
+
+- **New, off by default: `WaterLineGate`.** Every character, creature and horse looks below its
+  feet for water with a collision test every frame, also far from any water. With 1 the test is skipped when none of
+  the world's water volumes is anywhere near that spot: the answer is the same "no water" the test would give. Near
+  water the game's own test runs. Same results as the game; saves a little main-thread time in crowds (measured: about 0.07-0.08 ms of a frame at a
+  crowd and 0.01-0.05 ms in Cheydinhal, which is why it stays off). 2 = check only (every test runs and is compared). Needs `NpcCreationPacing`. Takes a restart
+  to switch on, then live.
+
+- **New, on by default: `CreateAheadMenuKeep` (shorter frame when a conversation or menu
+  closes).** This was a cost of our own key CreateAhead, not of the game: it threw away the characters it had built
+  ahead the moment a conversation or an in-game menu opened (10 to 24 of them in our play logs, 1-4 ms in that frame).
+  Their physics bodies could not be removed while the world is paused, so all the removals landed in the first physics
+  step after the close: 3.4-4.6 ms more on that frame in our tests with 12-17 such characters (the Steam overlay's
+  interval at a conversation close reached 28 ms in the bench). With the key on they are kept through the conversation
+  or menu and thrown away after it, one per frame and not in the first frames after the close (if no frame has room
+  for 20 seconds after the close, they may also go in frames that keep within 25 ms; this needs a frame cap, without
+  one they stay until the next loading screen, fast travel or save); in our first tests (two closes) that step's extra
+  work fell from 3.4-4.6 ms to 0.3-0.8 ms. They are never handed to the game after a menu, so
+  what the game makes is the same as before. A loading screen, a fast travel or a save still throws them away at once.
+  `CreateAheadMenuKeep=0` switches it off (live).
+- **New, on by default: `UnfreezeClothCarry` (shorter frame when a conversation or menu closes; cloth
+  carries on).** After every conversation and in-game menu the game sets up the older kind of cloth again on every
+  piece that has it (in Cheydinhal the guild and town banners), even pieces whose cloth was fine, which makes that cloth
+  start again from a still pose (a game inefficiency, also without the mod: 13 banners and 3.4-4.1 ms at Cheydinhal's
+  canal). With 1 a piece whose cloth
+  was made while the world ran and has not changed or moved since carries on instead; pieces that appeared, changed,
+  moved or turned, and everything after a loading screen, are set up as in the game. In our test at the canal (six
+  closes each way) the set-up at the close took 0.6 ms instead of 4.0-5.2 ms. The cloth may move slightly differently
+  for a moment after the close (it carries on instead of starting again from a still pose). `UnfreezeClothCarry=0`
+  switches it off: the game's set-up runs as before. Live when `UnfreezeClothSkip` (on by default) or this key was on
+  when the game started; otherwise a restart switches it.
+
+- **Changed default: `PacingBaseGate` 28 (was 25).** The target in milliseconds a far character's build step may take a
+  frame to (part of `NpcCreationPacing`). 28 is the value we have played with since 2026-11-30; in a comparison at two
+  spots, 28 and 26 made no measurable difference. An `.ini` that still says `PacingBaseGate=25` keeps 25.
+
+### Game bug fixes
+- **PlayStation 4 controller over Bluetooth, on by default** (`PadBluetoothFix`; **game bug**,
+  also without this mod). A DualShock 4 connected over Bluetooth did nothing in the game, while the same controller
+  worked on a cable with PlayStation button prompts. The game reads PlayStation controllers through Sony's controller
+  library inside the game, and that library turns a DualShock 4 away when it is connected over Bluetooth. With 1 the
+  library is shown a Bluetooth DualShock 4 as a wired one, so it reads it through its usual wired path, with PlayStation
+  prompts and without Steam Input; rumble and light-bar commands are sent in the Bluetooth form. Xbox and other
+  controllers, wired controllers and the PlayStation 5 DualSense (which the library handles over Bluetooth itself) are
+  left alone. Checked so far against the library's own code, a wired DualShock 4 v2 and a first play session with a DualShock 4 v2 on
+  Bluetooth (menus and play work; rumble is not confirmed yet), so please report how it works for you. The wired-only
+  set-up command the library sends at start is not passed on to a Bluetooth controller (it made the controller drop its
+  connection). `PadBluetoothFix=0`: as before. Start-up only.
+- **First-person arms keep up with the view after a swim, on by default**
+  (`ArmsAfterSwimFix`; **game bug**: also happens without OblivionPerfFix; issue #37, reported with videos by
+  KUPOinyourWINDOW, thank you). Once you had looked up while swimming, your arms and weapon in first person trailed behind
+  every later upward look or sprint and jumped back into place when the view came down past level, for the rest of the
+  session. The game slowly brings the arms back after a swim but never finishes doing so. With 1 the arms come back at the
+  game's own speed to where they normally are for your view and stop there (if you look down first, they are already
+  there and the return ends at once); after that they follow the view as they did before the swim. The arms in the
+  water and play without a swim are unchanged. `[armswim]` in the log. `ArmsAfterSwimFix=0`: as before.
+- **The likely cause of the compass shaking while you ride in third person removed, on by default**
+  (`CompassMountedHeadingFix`; **game bug**: reported with a gamepad; the shake has not been reproduced on our
+  side yet). The game builds the compass from two readings of the horse's direction taken at different moments of the
+  frame, so the compass can move while the camera does not.
+  With 1 the compass shows where the camera faces from one reading while you ride in third person; standing still it
+  shows the same value as before, and on foot, in first person and indoors nothing changes. `[compass]` in the log.
+  `CompassMountedHeadingFix=0`: as before.
+- **The horse you ride holds its line with a gamepad, on by default** (`HorseTurnDeadBand`;
+  **game bug**: the game turns the horse for every tiny change of the stick's direction, so it wobbles left and right while
+  you ride straight, and the compass shakes with it). With a number of degrees (2 by default), the horse's turning gets that
+  much play: while the stick points within it of the horse's heading the horse is not turned; further out it turns as
+  before, in the same frame, and stops a little short of the stick's direction. Slow turns are followed that little bit
+  behind. The horse may rest up to that many degrees from the stick's exact direction, and after a turn one way a small
+  correction back is ignored until the stick has moved back by up to twice that many degrees. Only in gamepad mode:
+  keyboard and mouse riding is unchanged. `[horseturn]` in the log. `HorseTurnDeadBand=0`: as before.
+- **Crash fixed, on by default: the game could close after a script or the console moved you
+  to another world while you were in the saddle** (`RiddenHorseRemovalFix`; **game bug**: also happens without
+  OblivionPerfFix). The game's Unreal side still had you steering the horse, the move left the horse behind, and the horse
+  took your controls with it: a few seconds later the game crashed. With 1 the game's own dismount is started just before
+  the horse is left behind, so you arrive on foot with your controls, as after a normal dismount. The same is done when the
+  game removes the horse under you while you ride (seen in our benchmark runs only, with our other settings on). Behind the
+  first crash the game had a second one of its own, reached only once the first is gone: a later "no longer in combat"
+  note for the horse left behind looked for your controls through a world that no longer existed; such a note now uses
+  the world you are in. Nothing else changes (`[riddenhorse]` in the log). `RiddenHorseRemovalFix=0`: as before.
+- **Crash fixed, on by default: the game could close after a ride** (`HorseFadeCrashGuard`;
+  **game bug**: also happens without OblivionPerfFix; issue #38; pull request #62 by luisAzcuaga, thank you). When the
+  camera came close enough to fade you and your horse, and you got off and were in first person before the horse had
+  faded back in, the camera kept the horse's address to fade it in later. Once that horse was gone (a save loaded, a new
+  game started), the next switch to third person on foot made the camera fade in memory the game had already freed, and
+  the game crashed (`exe+0x65CEC86`). With 1 the camera forgets the horse when the horse is removed, as after a finished
+  fade-in. A horse that still exists fades back in as in the game; nothing you see changes. `[horsefade]` in the log.
+  `HorseFadeCrashGuard=0`: as before.
+- **The Light spell shines again after a door, on by default** (`StarlightWorldChangeFix`;
+  **game bug**: the game's own code; issue #58, reported by Hexaae, thank you). Starlight and other Light spells on
+  you went dark after a door, a city gate or a fast travel to another world although the spell was still running, and
+  casting it again did not bring the light back until the first cast had run out. The game makes the glow once, when the
+  spell starts; the glow travels with you, but its light no longer shines in the new world. With 1 the glow is made
+  again, the same as at the cast, when you arrive. Other characters lit by a Light effect (a summoned creature or a
+  companion you cast a Light spell on, also a game bug) lost their glow in the same way when they followed you through a
+  door; with 1 theirs is made again too, as soon as the game has them fully loaded in the new place. `[starlight]` in
+  the log. `StarlightWorldChangeFix=0`: as before.
+- **The Light spell stays lit after loading a save, on by default** (`StarlightLoadFix`;
+  **game bug**: the game's own code; issue #58, reported by Hexaae, thank you). Starlight and other Light spells on you
+  went dark a few seconds after you loaded a save made while the spell was running. At a load the game clears the glow
+  and then still sends a "stop the glow" for the old spell; with nothing left to stop, that stop waited and switched off
+  the next glow made, the loaded spell's own. With 1 such a stop is dropped when no glow is on its way, so the loaded
+  spell keeps shining, and casting it again after the load lights you up as it should. The same left-over stop could
+  also switch off another spell's look (Night-Eye cast after such a load stayed dark), and a spell's flash on a
+  character (a fire shield's flames, for example) left one behind when it ended; those are dropped too.
+  `[starlight-load]` in the log. `StarlightLoadFix=0`: as before.
+- **Persuasion: the reaction line shown once, on by default** (`PersuasionSubtitleFix`;
+  **game bug**: also happens without OblivionPerfFix; issue #57, reported by Hexaae, thank you). While the persuasion wheel
+  was open, the person's reaction line was drawn twice, two copies on top of each other: the persuasion screen shows it
+  under the person's name, and the subtitle used outside conversations showed it again, partly behind the name. The
+  reaction also ignored the "Dialogue Subtitles" option. With 1 only the persuasion screen's line is shown, and none with
+  Dialogue Subtitles off (the voice is unchanged; while the wheel is open other people's remarks are then not written
+  either, as during the rest of a conversation); barter, training, repair and spell menus are unchanged. `[persub]` in
+  the log. `PersuasionSubtitleFix=0`: as before.
+- **Dialogue: the "Dialogue Subtitles" option works in the dialogue window, on by default**
+  (`DialogueSubtitlesSettingFix`; **game bug**: also happens without OblivionPerfFix; found while fixing issue #57). The
+  dialogue window wrote every line even with Dialogue Subtitles off. With 1 it follows the option as the original game
+  did: off = the lines are spoken but not written (name, topics and answers stay); on = unchanged. `[dlgsub]` in the log.
+  `DialogueSubtitlesSettingFix=0`: as before.
+- **A very rare crash in the game's old engine, on by default** (`TaskMapReadGuard`; **game
+  bug**: the race is in the game's own code and can also happen without OblivionPerfFix; we saw it once, in one of our own
+  test runs, shortly after places were unloaded). The old engine keeps queued work, such as the files it still has to
+  load, in lists that several threads change at once. When one thread took an entry off such a list at the very moment
+  another thread was reading the same entry, the reader could pick up a leftover pointer from the entry and the game
+  closed (seen on the loading thread, "BSTaskManagerThread"). With 1 every reader checks, right after reading an entry,
+  whether it is being taken off the list, and if so does what the game already did a moment later in that case (it reads
+  the list again, or treats the entry as gone); a thread that replaces an entry's work leaves such an entry alone.
+  Nothing else changes; `[taskguard]` in the log counts how often it happened. `TaskMapReadGuard=0`: as before.
+- **A spell flash's lightning or fire no longer sticks on you after loading a save, on by default**
+  (`EffectShaderAfterLoadFix`; **game bug**: also happens without OblivionPerfFix). The blue lightning of the Mages
+  Guild portals or the Frostcrag Spire travel pad, or the fire flash of an Oblivion gate's sigil stone, is kept by the
+  game in every later save; loading such a save started the look again and nothing ended it. A flash that had already
+  played out is no longer started again at a load, which also cures saves that already have it: they load without the
+  look (the game's own unseen record of the flash stays in the save, as in play). New flashes still play and end as
+  before. `[fxload]` in the log. `EffectShaderAfterLoadFix=0`: as before.
+- **Oblivion gates and their map markers no longer show up before the main quest opens them, on by default**
+  (`GateParentStateFix`; **game bug**: also happens without OblivionPerfFix). A gate is switched on by the quest through
+  the top of a short chain (a hidden marker, the gate, its map marker); in play a gate or its marker could end up
+  switched on while the top of its chain was still off, so the gate stood in the world and its marker was shown and
+  discovered long before the quest allowed it (seen at three gates near Leyawiin and at the Anvil gate's marker), until
+  the area was loaded again. Such a gate or marker is now switched off again at once, with the game's own switch-off,
+  and its marker is not discovered meanwhile; the log names the code that switched it on (`[gateparent]`). Gates the
+  quest has opened are not touched. A mod that opens gates on its own (not through the top of the chain) needs
+  `GateParentStateFix=0`: as before.
+
+### Fixes of our own bugs
+- **Freeze fixed, on by default: black screen with music playing at the main menu, a door or a
+  fast travel, with FSR frame generation on** (`FrameGenOffRaceFix`; **our bug**: our `FrameGenAsyncCompute`, on by
+  default since 0.19.0, makes it happen; the same setting in your own `Engine.ini`, `r.FidelityFX.FI.AllowAsyncWorkloads=1`,
+  does too; thanks to the players who reported it and sent their logs). The game switches frame generation off from one of
+  its threads and on, every frame, from another; when an "on" came in while AMD's library was still switching it off, AMD
+  switched it back on afterwards and the game's next "off" waited for ever inside AMD's library. With 1 these switches
+  reach AMD one at a time and such an "on" is dropped: the "off" stays (at most the last generated frame before it is not
+  made), and the game's next frame switches generation on again if it still wants it. In our tests with the game's own FSR
+  3.1.0 DLL: 5 of 5 returns to the main menu froze without it, none with it; the players' freezes at doors and fast
+  travels stopped at the same place in AMD's code. The crash and hang record now also names the render thread when the game waits for it (here:
+  inside AMD's frame generation call). `[fgrace]` in the log. `FrameGenOffRaceFix=0`: as before.
+- **Fix of our bug, on by default: several far characters' build steps could run in one slow
+  frame** (`PacingGateDueHold`, part of `NpcCreationPacing`; **our bug**: an earlier version of OblivionPerfFix, since
+  1.5.0's `PacingGateShownHoldMs`). The steps of far characters held faded out are meant to run one a frame before their
+  fade-ins end; when frames got slower, for example at a cell crossing, the steps without a turn in that frame ran at
+  once, several in one frame. With 1 they keep waiting for their turn or a frame with room while the character is still
+  far and faded out, and still run before it shows and, as before, before its AI starts. Timing only. On our 4K flights
+  over a crossing near Battlehorn Castle the frames of 28 ms or more went from 8.5 to 5.0 a ride
+  (two rides each, preliminary).
+  `PacingGateDueHold=0`: as before.
+- **Crash fixed, on by default: the game could close right after an arrest's jail transfer**
+  (`PairedRefLoadedGuard`; **our bug** since 1.3.0-beta: our `CreatePreload` made it happen, at a check the game's own
+  code lacks; issue #65, reported by pablo-frk, who also narrowed it down to `CreatePreload`, thank you). When a place's
+  object is unloaded, the game tells its old engine so; if the old engine had already let go of that object, the game's
+  code wrote through an empty pointer. With 1 such a note is ignored and counted (`[pairedref]` in the log): the object
+  keeps its mark, as after the game's own releases of a loaded object. Two more notes that can arrive at the same moment
+  without the same check (a placed object "finished loading" and a door teleport) and a few more of the old engine's
+  pairing actions (docking, knock-down states, special idles) are covered too (no crash reported there): for an object the
+  old engine has let go of they do nothing, as the game's other notes and actions do. `PairedRefLoadedGuard=0`: as before.
+- **Crash fixed: switching the view after putting on a ring could close the game with the optional
+  `EquipRefreshKeepActor` on** (**our bug** in 1.7.0-beta; only with `EquipRefreshKeepActor=1`, which is off by default;
+  found in the maintainers' tests, first with the Grand Ring of Light). When you put on a ring, the game itself removes
+  one part of the ring's pieces (the mesh its re-dressing step sets the shadow on; 32 of the 33 ring models we tried,
+  no amulet). The game never trips over this because it makes every piece anew at a view switch, but
+  `EquipRefreshKeepActor` kept such a ring piece, and the next step then used the missing part (`exe+0x3043CA0`). A
+  piece is now kept only while that part is there; otherwise it is made anew as in the game (counted in the `[onespawn]`
+  line). Nothing else changes for pieces that are kept.
+- **Crash records no longer list up to nine harmless "handled" access violations from every start** (**our bug** in
+  1.7.0-beta; nothing the player could see, and nothing changes in play). Two of our own look-ups tried memory that
+  was not there and caught the error themselves: the search for the game's name table at start-up (`MenuLoadKeep`,
+  about eight times) and, at most once a session, the first check whether an object is a character
+  (`NpcCreationPacing`). Both now check the memory first and give the same answers. A crash record's "first-chance
+  fatal-type exceptions" count and a debugger attached to the game are quiet again.
+
+### Benchmark kit
+- **Benchmark setup works with UE4SS 4.0 (a fix to the benchmark kit, not to the fix itself).** UE4SS 4.0.0
+  (2026-11-12) renamed its download files and moved the old numbered builds to another release, so
+  `tools\Setup-Bench.ps1` could no longer find a UE4SS to download. It now takes the newest stable UE4SS release (4.0.0
+  or newer; `-UE4SSExperimental` for the newest experimental build), checks it against the SHA-256 GitHub lists, checks
+  the zip's folder layout and says what is missing if upstream changes it again. UE4SS 4.0.0 has the Lua memory fix the
+  benchmark needs (UE4SS issue #1446). `-UE4SSZip <path>` did not work in earlier versions either (the script discarded
+  the path it was given; **our bug**); it works now. Thanks to the player who reported the setup problem.
+- **Benchmark: the spectator mode could crash the game in some fights** (**our bug** in the benchmark kit, a fix to
+  the benchmark tool, not to the fix itself; normal play with OblivionPerfFix was never affected). So that no character
+  walks up to the invisible camera, the benchmark tells the game's AI that nobody is its target where the player would
+  be. A far character fighting the player in the game's simplified distant combat looks for its target and then starts
+  the fight without checking that it found one, so in rare runs the game closed (`exe+0x65C83C0`; twice in our own
+  runs, at Kvatch and Aleswell). The benchmark now ends such a distant fight the way the game itself does when it has
+  no target (the character stops fighting), as it already did for characters a little closer. Nothing else changes:
+  characters among themselves behave and cost as before. The run log counts these as "far low-detail fights against
+  the player ended".
+
+### Documentation
+- **A short README.** The README is now a one-page overview (results, what you get, install, safety, links) with
+  the promo video; everything it had before, unchanged, is in [docs/guide.md](docs/guide.md): all results, every
+  install route (Game Pass, OBSE64, mod managers, Linux, Mac), AMD ML frame generation, crashes, compatibility and
+  the FAQ.
+
 ## 1.7.0-beta
 2026-11-28. For Oblivion Remastered, Steam build 19115871 (Game Pass experimental).
 
