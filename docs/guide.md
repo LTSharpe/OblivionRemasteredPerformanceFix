@@ -172,7 +172,37 @@ The game ships AMD's FSR 3.1.0, whose frame generation is the older, analytical 
 card, AMD's driver can run **AMD's ML (machine-learning) frame generation** instead, and since Adrenalin 26.10.1 also
 its own, newer frame pacing ("in supported titles with AMD FSR Frame Generation 3.1.6/4.0.0 or newer", AMD,
 [21 Oct 2026](https://www.amdgaming.com/blog-news/89d77bfe-fda6-40b1-93c6-918dc14ee93b)). Both need a newer FSR than the
-game's. You can give the game AMD's current signed files, from the **FSR SDK v2.3.0** (the newest release, June 2026):
+game's. You can give the game AMD's current signed files, from the **FSR SDK v2.3.0** (the newest release, June 2026).
+
+**Quick install: one paste in PowerShell**
+
+1. **Update AMD Software: Adrenalin Edition** to 26.10.1 or newer, and **close the game**.
+2. **Open PowerShell in the game's program folder:** in Steam, right-click *Oblivion Remastered* > *Manage* > *Browse
+   local files*, open `OblivionRemastered\Binaries\Win64`, click the Explorer address bar, type `powershell` and press
+   Enter. (If it later says *Access denied*, start PowerShell as administrator and `cd` to that folder.)
+3. **Paste this and press Enter.** It downloads AMD's three signed files from AMD's own GitHub (about 66 MB), checks each
+   file's SHA-256 and stops without changing anything if one does not match, keeps the game's own file as
+   `amd_fidelityfx_dx12.dll.original`, and puts AMD's files in. It prints `Done`.
+
+   ```powershell
+   & { $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol = 'Tls12'
+     $url = 'https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/raw/v2.3.0/Kits/FidelityFX/signedbin/'; $t = md "$env:TEMP\amd-fsr" -Force
+     $sha = @{ loader = 'E2D85AA05A9BD9ED8B38935FDF5199372CCA6F74C12015143BB6F945EE1608AA'; framegeneration = '02297BEEDD285E822D3A64F314CF00FAF378DCEC0EDC47FF0C4DD71B3A8C2F18'; upscaler = 'D0DCCCC74A43C44BA435B7A369B456E0970D8A4464E4BD683119B374F2C9FB46' }
+     foreach ($k in $sha.Keys) { $f = "$t\amd_fidelityfx_${k}_dx12.dll"; Invoke-WebRequest "${url}amd_fidelityfx_${k}_dx12.dll" -OutFile $f -UseBasicParsing
+       if ((Get-FileHash $f).Hash -ne $sha[$k]) { throw "SHA-256 of $f does not match: nothing was changed" } }
+     if (-not (Test-Path amd_fidelityfx_dx12.dll.original)) { Rename-Item amd_fidelityfx_dx12.dll amd_fidelityfx_dx12.dll.original }
+     Copy-Item "$t\amd_fidelityfx_loader_dx12.dll" amd_fidelityfx_dx12.dll -Force; Copy-Item "$t\amd_fidelityfx_framegeneration_dx12.dll", "$t\amd_fidelityfx_upscaler_dx12.dll" . -Force; 'Done' }
+   ```
+4. **In AMD Software (Adrenalin)**, *Gaming > Graphics*: turn on *AMD FSR Upscaling* and *AMD FSR Frame Generation*.
+   **In the game**, choose FSR as the upscaler and switch frame generation on. Done; see *To check it* below.
+
+**Undo** (PowerShell in the same folder): puts the game's own file back and removes AMD's two extra files.
+
+```powershell
+& { $ErrorActionPreference = 'Stop'; Move-Item amd_fidelityfx_dx12.dll.original amd_fidelityfx_dx12.dll -Force; Remove-Item amd_fidelityfx_framegeneration_dx12.dll, amd_fidelityfx_upscaler_dx12.dll; 'Done' }
+```
+
+**By hand** instead, the same steps one at a time:
 
 1. **Update AMD Software: Adrenalin Edition** to 26.10.1 or newer (ML frame generation arrived with 25.12.1; on our PC
    the driver started running frame generation's pacing itself with 26.10.1).
@@ -223,7 +253,7 @@ because the ML frame generation was already in AMD's file.
   26.10.1 does with 3.1.4. If you used it, replace it with the three files above.
 - **Undo:** delete the two extra files and rename `amd_fidelityfx_dx12.dll.original` back. Steam's *Verify integrity of
   game files* also restores the game's file (the two extra files are then unused; delete them), and so does a game
-  update: do step 4 again afterwards.
+  update: run the paste (or step 4) again afterwards.
 - **Other graphics cards:** ML frame generation is for the RX 9000 only (AMD). With an NVIDIA, Intel or older AMD card
   these files fall back to FSR 3.1.6 frame generation and 3.1.5 upscaling (FSR 4.1 upscaling on an RX 7000), which may
   look a little different from the game's 3.1.0 and which we have not checked: there is no reason to swap them there.

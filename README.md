@@ -2,6 +2,7 @@
 
 [![Build](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/actions/workflows/build.yml/badge.svg)](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/actions/workflows/build.yml)
 [![Latest release](https://img.shields.io/github/v/release/LTSharpe/OblivionRemasteredPerformanceFix)](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/releases)
+[![Sponsor](https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/LTSharpe)
 
 [![Oblivion Remastered Performance Fix: +151% 1% low FPS, -100% stutters. Watch the video](docs/images/hero.jpg)](https://www.youtube.com/watch?v=ThPKByhX48o)
 
@@ -13,6 +14,9 @@ for the game's own crashes, freezes and glitches. No lowered settings, no .ini p
 
 **[Download on Nexus Mods](https://www.nexusmods.com/oblivionremastered/mods/5709)** ·
 **[Download from GitHub Releases](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/releases/latest)**
+
+💖 **Enjoying a smoother game? [Sponsor the work on GitHub Sponsors](https://github.com/sponsors/LTSharpe).** Entirely
+optional; the fix stays free.
 
 ## Results
 
@@ -35,7 +39,7 @@ holds the game back (towns, crowds, travel, frame generation). [Measure it on yo
 - **Game bugs fixed:** 40+ fixes for crashes, freezes, sound and visual glitches, each one switchable.
 - **Works everywhere:** AMD, NVIDIA and Intel; Windows, Linux (Proton) and Mac (CrossOver); Steam and Game Pass.
 - **Works with other mods:** as `version.dll`, or as an OBSE64 plugin with the full feature set.
-- **AMD FSR 4 frame generation** on Radeon RX 9000 and better frame pacing ([guide](docs/guide.md#optional-amd-ml-frame-generation-radeon-rx-9000)).
+- **AMD FSR 4 frame generation** on Radeon RX 9000 and better frame pacing ([guide with a one-paste install](docs/guide.md#optional-amd-ml-frame-generation-radeon-rx-9000)).
 - **Controllers:** PS4 controller over Bluetooth, steadier horse riding on every controller.
 - **Free and open source** (MIT), with weekly releases.
 
@@ -78,7 +82,7 @@ See [if the game crashes or hangs](docs/guide.md#if-the-game-crashes-or-hangs) a
 The profiling, reverse engineering, fixes, benchmark and docs were done by Claude, Anthropic's AI model, working in
 Claude Code. [LTSharpe](https://github.com/LTSharpe) set the goal and the rules (never change the look), made every
 decision and played every build. If it makes your game better, you can
-[support the work on GitHub Sponsors](https://github.com/sponsors/LTSharpe). Entirely optional.
+[sponsor the work on GitHub Sponsors](https://github.com/sponsors/LTSharpe). Entirely optional.
 
 **Please share it**, and help get these fixes into an official patch.
 

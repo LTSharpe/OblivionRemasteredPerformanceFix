@@ -79,7 +79,7 @@ jobs:
           mod_id: ${{ steps.ids.outputs.mod }}
           file_id: ${{ steps.ids.outputs.steam }}
           filename: OblivionPerfFix-${{ steps.files.outputs.version }}.zip
-          display_name: OblivionPerfFix ${{ steps.files.outputs.version }}
+          display_name: OblivionPerfFix ${{ steps.files.outputs.version }} Steam
           version: ${{ steps.files.outputs.version }}
           archive_existing_version: 'true'
           update_mod_version: 'true'
