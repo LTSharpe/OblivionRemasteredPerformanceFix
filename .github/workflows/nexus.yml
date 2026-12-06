@@ -49,10 +49,36 @@ jobs:
           for f in "OblivionPerfFix-$ver.zip" "OblivionPerfFix-$ver-GamePass.zip"; do test -f "$f" || { echo "::error::$f missing"; exit 1; }; done
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "obse=$(test -f "OblivionPerfFix-$ver-OBSE.zip" && echo 1)" >> "$GITHUB_OUTPUT"
-          # This version's CHANGELOG section (the same text as the release notes' first part).
+          # A short plain-text changelog for Nexus, which shows markdown as raw text: this version's "**In short:**"
+          # paragraph of CHANGELOG.md, markdown removed, plus a link to the full notes on GitHub (only the link for a
+          # version without that paragraph). Until 2.0.0 the whole section went up, raw: tens of kB per version.
+          python3 - "$ver" "$TAG" "$GITHUB_REPOSITORY" > nexus-changelog.txt <<'PY'
+          import re, sys
+          ver, tag, repo = sys.argv[1:4]
+          sec, on = [], False
+          for line in open("CHANGELOG.md", encoding="utf-8").read().splitlines():
+              if line.startswith("## "):
+                  if on:
+                      break
+                  on = line[3:].split()[0] == ver
+              elif on:
+                  sec.append(line)
+          if not sec:
+              sys.exit(f"CHANGELOG.md has no section for {ver}")
+          def plain(s):
+              s = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", s)   # [text](url) -> text
+              s = s.replace("**", "").replace("`", "")
+              return re.sub(r"\s+", " ", s).strip()
+          text = "\n".join(sec)
+          m = re.search(r"^\*\*In short:\*\*(.*?)(?:\n\s*\n|\Z)", text, re.S | re.M)
+          out = [plain(m.group(1)), ""] if m else []
+          out.append(f"Full changelog: https://github.com/{repo}/releases/tag/{tag}")
+          print("\n".join(out))
+          PY
+          cat nexus-changelog.txt
           {
             echo 'changelog<<EOF_CHANGELOG'
-            awk -v h="## $ver" '$0 == h || index($0, h " ") == 1 { on = 1; next } on && /^## / { exit } on' CHANGELOG.md
+            cat nexus-changelog.txt
             echo 'EOF_CHANGELOG'
           } >> "$GITHUB_OUTPUT"
 
