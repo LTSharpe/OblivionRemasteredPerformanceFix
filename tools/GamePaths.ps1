@@ -6,8 +6,9 @@
   Get-OblivionGame      Steam root, library, game folder, Binaries\Win64, exe, Steam build id
   Get-OblivionSavedDir  ...\My Games\Oblivion Remastered\Saved (Config\Windows, SaveGames), resolved the way the game does
 
-  Overrides (for unusual setups): $env:OBLIVION_GAME_DIR (the folder that contains OblivionRemastered\Binaries) and
-  $env:OBLIVION_SAVED_DIR (the Saved folder).
+  Overrides (for unusual setups): $env:OBLIVION_GAME_DIR (the folder that contains OblivionRemastered\Binaries),
+  $env:OBLIVION_SAVED_DIR (the Saved folder) and, with OBLIVION_GAME_DIR, $env:OBLIVION_LAUNCH_METHOD (Steam or
+  Direct; default: Steam when the folder has steam_api64.dll, else Direct).
 
 .NOTES
   Where the game writes (checked on build 19115871, 2026-10-07): the exe holds the relative path
@@ -58,7 +59,13 @@ function Get-OblivionGame {
             $steamDll = Get-ChildItem -Path (Join-Path $env:OBLIVION_GAME_DIR 'Engine\Binaries\ThirdParty\Steamworks\*\Win64\steam_api64.dll') `
                 -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
         }
-        return [pscustomobject]@{ Source = 'OBLIVION_GAME_DIR'; LaunchMethod = $(if ($steamDll) { 'Steam' } else { 'Direct' }); SteamDll = $steamDll
+        # OBLIVION_LAUNCH_METHOD picks the launch for this folder: a copy that has steam_api64.dll but is not the one Steam
+        # starts (a second, separately modded copy, for example) needs Direct, or steam://rungameid starts the other copy.
+        $launch = if ($env:OBLIVION_LAUNCH_METHOD) {
+            if ($env:OBLIVION_LAUNCH_METHOD -notin 'Steam', 'Direct') { throw "OBLIVION_LAUNCH_METHOD must be Steam or Direct, not '$env:OBLIVION_LAUNCH_METHOD'" }
+            $env:OBLIVION_LAUNCH_METHOD
+        } elseif ($steamDll) { 'Steam' } else { 'Direct' }
+        return [pscustomobject]@{ Source = 'OBLIVION_GAME_DIR'; LaunchMethod = $launch; SteamDll = $steamDll
             SteamRoot = Get-SteamRoot; Library = $null; GameDir = $env:OBLIVION_GAME_DIR
             Win64 = Split-Path $exe; Exe = $exe; BuildId = $null }
     }

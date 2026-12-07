@@ -9,6 +9,15 @@ Downloads, checksums and build attestations: https://github.com/LTSharpe/Oblivio
 Bug fixes say whose bug it was: **game bug** = also happens without OblivionPerfFix (in the game, its engine or a
 driver library); **our bug** = caused by an earlier version of OblivionPerfFix.
 
+## Unreleased
+
+### Benchmark kit
+- **A game copy that Steam does not start can be measured: `$env:OBLIVION_LAUNCH_METHOD`.** With `$env:OBLIVION_GAME_DIR`
+  pointing at a copy that has `steam_api64.dll` (a second, separately modded copy next to the Steam one, for example),
+  the benchmark asked Steam to start the game, and Steam started its own copy instead. `OBLIVION_LAUNCH_METHOD=Direct`
+  starts the exe of that folder (`Steam` keeps the Steam launch); without the variable nothing changes.
+  `tools\GamePaths.ps1` shows the choice on its `launch:` line and refuses any other value.
+
 ## 2.0.0
 2026-12-06. For Oblivion Remastered, Steam build 19115871 (Game Pass experimental).
 
