@@ -9,6 +9,17 @@ Downloads, checksums and build attestations: https://github.com/LTSharpe/Oblivio
 Bug fixes say whose bug it was: **game bug** = also happens without OblivionPerfFix (in the game, its engine or a
 driver library); **our bug** = caused by an earlier version of OblivionPerfFix.
 
+## Unreleased
+
+### Bug fixes
+- **Game bug fixed: Chameleon or Invisibility staying on your body for good** (`MaterialSwitchOriginalsFix`;
+  **game bug**, issue #48): when a second effect of this kind started while the first still showed (Invisibility cast
+  during Chameleon or the other way round, or cast while wearing an item with a constant Chameleon), the game took the
+  first effect's glassy materials for your real ones and put them back at every later end, so the character stayed
+  glassy until a restart, also after the item was taken off. With 1 the game is given the real materials it had kept
+  when it looks at your body for the second effect, and its own clean-up puts them back. Nothing changes while an
+  effect is on. `MaterialSwitchOriginalsFix=0`: as before.
+
 ## 2.0.0
 2026-12-06. For Oblivion Remastered, Steam build 19115871 (Game Pass experimental).
 

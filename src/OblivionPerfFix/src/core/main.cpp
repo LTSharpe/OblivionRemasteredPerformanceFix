@@ -209,6 +209,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetDialogueSubtitlesSettingFixEnabled(cfg.dialogueSubtitlesSettingFix);  // DialogueSubtitlesSettingFix: same
         SetBowSneakAttackFixEnabled(cfg.bowSneakAttackFix);  // BowSneakAttackFix: no-op unless installed at start-up
         SetStuckEffectLookFix(cfg.stuckEffectLookFix);  // StuckEffectLookFix: no-op unless installed at start-up
+        SetMaterialSwitchOriginalsFix(cfg.materialSwitchOriginalsFix);  // MaterialSwitchOriginalsFix: no-op unless installed at start-up
         SetGateParentStateFix(cfg.gateParentStateFix);  // GateParentStateFix: no-op unless installed at start-up
         SetWeaponCameraStateFix(cfg.weaponCameraStateFix);  // WeaponCameraStateFix: no-op unless installed at start-up
         SetArmsAfterSwimFix(cfg.armsAfterSwimFix);  // ArmsAfterSwimFix: no-op unless installed at start-up
@@ -473,6 +474,7 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogBowSneakAttackFixStats();
             LogGateParentStateStats();  // GateParentStateFix (a line when a gate chain was corrected)
             LogStuckEffectLookStats();
+            LogMaterialSwitchOriginalsStats();
             LogWorldSoundPositionStats();
             LogArrowHitSoundFixStats();
             LogAutosaveFollowsMenuStats();
@@ -1175,6 +1177,14 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         if (!g_pacingHooked) Log("[stuckfx] NpcCreationPacing's frame hook is not installed: StuckEffectLookFix not installed");
         else if (OPF_INSTALL("StuckEffectLookFix", InstallStuckEffectLook(beforeGameCode))) SetStuckEffectLookFix(true);
     } else Log("[stuckfx] StuckEffectLookFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // MaterialSwitchOriginalsFix (game bug #48, the body part: a Chameleon / Invisibility look kept for good after two such
+    // effects overlapped): entry detours of the exec functions of PrimitiveComponent.SetMaterial and MeshComponent.GetMaterials,
+    // only if on at start-up (it needs NpcCreationPacing's frame hook to know the game thread); afterwards the ini switches
+    // it live.
+    if (cfg.materialSwitchOriginalsFix) {
+        if (!g_pacingHooked) Log("[matswitch] NpcCreationPacing's frame hook is not installed (it tells the game thread): MaterialSwitchOriginalsFix not installed");
+        else if (OPF_INSTALL("MaterialSwitchOriginalsFix", InstallMaterialSwitchOriginals(beforeGameCode))) SetMaterialSwitchOriginalsFix(true);
+    } else Log("[matswitch] MaterialSwitchOriginalsFix off in OblivionPerfFix.ini (takes a restart to switch on)");
     // PersuasionSubtitleFix (a game bug fix, #57: the persuasion reaction line shown once, the persuasion screen's; none
     // with Dialogue Subtitles off): one call in the OblivionThread's per-frame HUD subtitle code, written only before game
     // code runs and only if on at start-up; the HUD layer's widget function is found from NpcCreationPacing's frame hook

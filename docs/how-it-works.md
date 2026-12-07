@@ -4400,7 +4400,32 @@ that is no longer part of the world gets only its own setting changed, for the g
 On by default since 1.6.0; in the ini's "Game
 bug fixes" as `StuckEffectLookFix` (start-up, then live). Other stuck looks reported by players (Chameleon or
 Invisibility that stays, a colour stuck on the body) come from other paths of the same code and are not changed by this
-fix yet.
+fix; the Chameleon / Invisibility one has its own fix, below.
+
+### Chameleon or Invisibility no longer stays on your body for good (`MaterialSwitchOriginalsFix`, game bug)
+
+**The problem.** A bug in the game's own effect code (issue #48). Chameleon and Invisibility do not put a colour over
+your character: they swap every material of your body, face, hair and clothes for a glassy one, and the game keeps a
+list of the real ones to put them back when the effect ends. When a second effect of this kind starts while the first
+still shows (Invisibility cast during Chameleon, or the other way round, or cast while you wear an item with a constant
+Chameleon), the game throws its list away and makes a new one from what your body shows at that moment, which is the
+first effect's glassy materials. From then on those count as "the real ones": every later end puts them back, taking
+the item off does not help, and the real skin and eye materials are gone until the character is made again (a restart,
+or loading a save).
+
+*Analogy:* someone borrows your coat, leaves a note "this is what the hook looked like before", then rewrites the note
+while their own coat hangs there. Whoever tidies up later follows the note.
+
+**What we did.** The DLL watches the two calls the game's effect code uses here: the one that asks a mesh which
+materials it has, and the one that sets a material. It remembers what a mesh had when the effect code first asked, and
+which glassy material the effect code then put on each slot. When the effect code asks again and would be told "the
+glassy one", it is told the remembered real material. The game's own list is right again, and the game's own clean-up
+puts the real materials back.
+
+**What changes.** Nothing while an effect is on: the fix writes nothing to your character, only the answer to that one
+question. After the effects have ended you look as after a single Chameleon. In the ini's "Game bug fixes" as
+`MaterialSwitchOriginalsFix` (start-up, then live). A character that is already glassy from before the fix needs the
+restart or the load once more. Not tested: a hit effect from an enemy during Chameleon, and casting in first person.
 
 ---
 

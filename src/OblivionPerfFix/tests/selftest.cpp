@@ -2877,6 +2877,27 @@ int wmain(int argc, wchar_t** argv)
         }
     }
 
+    // MaterialSwitchOriginalsFix (game bug #48, the body part): the two exec functions by name and shape, then the detours.
+    {
+        const int logic = MaterialSwitchOriginalsTestLogic();
+        if (logic) printf("  MaterialSwitchOriginalsFix: check %d failed\n", logic);
+        Check(logic == 0, "MaterialSwitchOriginalsFix: a clean read followed, the switch seen, the originals given in the next read (the "
+                          "mesh untouched), other callers' reads unchanged, the originals put back ends it, a gone original and "
+                          "another object at the instance's address left alone, a foreign change ends a slot, off / on again / "
+                          "off the game thread pass through");
+        MaterialSwitchOriginalsInfo mi{};
+        const bool found = FindMaterialSwitchOriginals(&mi);
+        Check(found, "MaterialSwitchOriginalsFix: SetMaterial / GetMaterials exec functions, FName, GUObjectArray found");
+        if (found && game.timeDateStamp == 0xF19077A4u)
+            Check(mi.setExec - game.base == 0x2D88850 && mi.getExec - game.base == 0x304FDB0,
+                  "MaterialSwitchOriginalsFix: the exec functions at exe+0x2D88850 / exe+0x304FDB0 (build 19115871)");
+        if (Installed(found && InstallMaterialSwitchOriginals(true), "MaterialSwitchOriginalsFix (overlapping material-switch effects)")) {
+            Check(mi.setExec[0] == 0xE9 && mi.getExec[0] == 0xE9, "MaterialSwitchOriginalsFix: both exec functions start with the detour's jmp");
+            Check(InstallMaterialSwitchOriginals(true), "MaterialSwitchOriginalsFix: a second install finds it in place");
+            SetMaterialSwitchOriginalsFix(false);
+        }
+    }
+
     // WeaponCameraStateFix (S-078): the name lookup and the decision on fake classes, objects and tags, then the two patterns
     // (ProcessEvent, FName's constructor) on the mapped exe. No code is patched.
     {

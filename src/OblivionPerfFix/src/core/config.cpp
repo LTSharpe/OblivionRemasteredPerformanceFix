@@ -38,6 +38,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.effectShaderAfterLoadFix = get(L"Fixes", L"EffectShaderAfterLoadFix", c.effectShaderAfterLoadFix) != 0;
     c.bowSneakAttackFix = get(L"Fixes", L"BowSneakAttackFix", c.bowSneakAttackFix) != 0;
     c.stuckEffectLookFix = get(L"Fixes", L"StuckEffectLookFix", c.stuckEffectLookFix) != 0;
+    c.materialSwitchOriginalsFix = get(L"Fixes", L"MaterialSwitchOriginalsFix", c.materialSwitchOriginalsFix) != 0;
     c.gateParentStateFix = get(L"Fixes", L"GateParentStateFix", c.gateParentStateFix) != 0;
     c.worldSoundPositionFix = get(L"Fixes", L"WorldSoundPositionFix", c.worldSoundPositionFix) != 0;
     c.arrowHitSoundFix = get(L"Fixes", L"ArrowHitSoundFix", c.arrowHitSoundFix) != 0;

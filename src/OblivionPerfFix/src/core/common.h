@@ -134,6 +134,7 @@ struct Config {
                                        // 2026-11-20): guards/stuck_effect_look.cpp, a status effect's overlay look left on weapons,
                                        // the quiver or a dismounted rider after the effect ended is taken off (or the look under it
                                        // that is still showing put back)
+    bool materialSwitchOriginalsFix = true;  // MaterialSwitchOriginalsFix (game bug fix #48, the body part: overlapping Chameleon / Invisibility)
     bool worldSoundPositionFix = true;  // WorldSoundPositionFix (game bug fix GitHub #52; default off until it has been tested in play;
                                        // gh52build 2026-11-20): guards/world_sound_position.cpp, 15 sound containers the game's data
                                        // leaves without 3D panning (NPC torch lighting also without attenuation) get it at bank load
@@ -1707,6 +1708,21 @@ void SetStuckEffectLookFix(bool on);                 // live
 void StuckEffectLookFrameEnd();                      // game thread, once per frame (NpcCreationPacing's frame hook)
 void LogStuckEffectLookStats();
 int StuckEffectLookTestLogic();                      // self-test: the record / sweep rules on fake objects (0 = pass, else the failed check)
+// guards/material_switch_originals.cpp (MaterialSwitchOriginalsFix, game bug #48, the body part): a second material-switch
+// status effect (Chameleon, Invisibility) starting while the first one's instances are on the meshes makes the stock
+// blueprint read those instances as "the originals"; the read (MeshComponent.GetMaterials by a BPC_StatusEffect_C) gets
+// the real originals in their place, so the blueprint's own end puts them back.
+struct MaterialSwitchOriginalsInfo {
+    uint8_t* setExec;      // PrimitiveComponent.SetMaterial's exec function (detoured)
+    uint8_t* getExec;      // MeshComponent.GetMaterials's exec function (detoured)
+    uint8_t* objectArray;  // GUObjectArray
+    uint8_t* fnameCtor;    // FName(const TCHAR*, EFindName)
+};
+bool FindMaterialSwitchOriginals(MaterialSwitchOriginalsInfo* out);  // locate only; false = unavailable (logged once)
+bool InstallMaterialSwitchOriginals(bool beforeGameCode);            // start-up (entry detours of the two exec functions); needs NpcCreationPacing's frame hook
+void SetMaterialSwitchOriginalsFix(bool on);                         // live
+void LogMaterialSwitchOriginalsStats();
+int MaterialSwitchOriginalsTestLogic();                             // self-test: the read / set rules on fake objects (0 = pass, else the failed check)
 // guards/weapon_camera_state.cpp (WeaponCameraStateFix, S-078): the player camera's state machine (it lives through save
 // loads) left in State.Camera.DrawingWeapon while the player's weapon is away (a load restores it put away without a
 // sheathe action) keeps the on-foot weapon view, too close on a horse; after 1 s of that state's time its component's
