@@ -110,6 +110,8 @@ struct Config {
                                         // Dialogue Subtitles off (game bug, #57; on since 2.0.0)
     bool taskMapReadGuard = true;  // TaskMapReadGuard: the old engine's task maps read or replace a node's task only while
                                    // the node is not being removed (game bug, S-109; on since 2.0.0); start-up
+    bool preloadRequestGuard = true;   // PreloadRequestGuard: a creature / NPC preload request for an entry without an actor
+                                       // takes its handler's own exit instead of crashing (#67); start-up
     bool pairedRefLoadedGuard = true;  // PairedRefLoadedGuard: a released reference's "actor loaded" reply skips its write
                                         // instead of crashing (our bug since 1.3.0-beta via CreatePreload, at a check the
                                         // game's code lacks; #65; off until the next release); start-up
@@ -1482,6 +1484,21 @@ const char* PairedRefSiteName(int which);
 bool PairedRefSiteIsDetour(int which);
 size_t PairedRefTestUnwind(const uint8_t* base, const uint8_t* fnAt, uint8_t* out, size_t cap);  // self-test: a detour's unwind info
 void LogPairedRefStats();  // a [pairedref] line when a skip count changed
+// guards/preload_request_guard.cpp (issue #67): PreloadRequestGuard (the Unreal-side handler of the old engine's
+// RequestPreloadCreatureOrNPCActor message asks a null actor for its world when the pairing entry has no actor)
+struct PreloadRequestGuardInfo {
+    uint8_t* handler;      // the message handler (pattern start)
+    uint8_t* site;         // its call of the world getter (E8; the one patched)
+    uint8_t* entryGetter;  // the pairing entry's actor getter (mov rax,[rcx+8]; ret)
+    uint8_t* worldGetter;  // the actor's world getter (reads its object at once)
+    uint8_t* exit;         // the handler's exit (where its own "no world" check goes)
+    uint8_t* stub;         // installed state only
+};
+bool PreloadRequestGuardDiscover(const GameModule& game, PreloadRequestGuardInfo* out);  // self-test (no writes, no log)
+bool InstallPreloadRequestGuard(bool beforeGameCode);  // start-up only (one call's target)
+void LogPreloadRequestGuardStats();                    // a [preloadreq] line when the count changed
+bool PreloadRequestGuardState(PreloadRequestGuardInfo* out, uint64_t* skips);  // installed state, dropped requests
+size_t PreloadRequestGuardTestBuildStub(uint8_t* out, volatile uint64_t* counter, const uint8_t* target);  // self-test
 // guards/task_map_guard.cpp (S-109): TaskMapReadGuard (the old engine's lock-free task maps: the iterator and GetAt
 // copy a node's task, and Insert with replace writes one, only while the node is not being removed)
 struct TaskMapGuardInfo {

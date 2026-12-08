@@ -516,6 +516,7 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogRiddenHorseRemovalStats();  // RiddenHorseRemovalFix (a line when a ridden horse was removed)
             LogEffectShaderAfterLoadStats();  // EffectShaderAfterLoadFix (a line when a played-out shader was kept off)
             LogPairedRefStats();      // PairedRefLoadedGuard (a line when its skip count changed)
+            LogPreloadRequestGuardStats();  // PreloadRequestGuard (same)
             LogTaskMapGuardStats();   // TaskMapReadGuard (a line when its skip count changed)
             LogPadBluetoothStats();   // PadBluetoothFix (a line when an error count changed)
             LogImpactPreloadStats();  // ImpactPreload (a line when its state or count changed)
@@ -1197,6 +1198,11 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     else Log("[taskguard] TaskMapReadGuard off in OblivionPerfFix.ini (takes a restart to switch on)");
     if (cfg.pairedRefLoadedGuard) OPF_INSTALL("PairedRefLoadedGuard", InstallPairedRefLoadedGuard(beforeGameCode));
     else Log("[pairedref] PairedRefLoadedGuard off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // PreloadRequestGuard (#67: a game-thread crash at a null actor's world getter): the handler of the old engine's
+    // RequestPreloadCreatureOrNPCActor message calls the world getter through a stub that answers "no world" for a null
+    // actor, so the handler takes its own exit. One call's target, written only before game code runs.
+    if (cfg.preloadRequestGuard) OPF_INSTALL("PreloadRequestGuard", InstallPreloadRequestGuard(beforeGameCode));
+    else Log("[preloadreq] PreloadRequestGuard off in OblivionPerfFix.ini (takes a restart to switch on)");
     // PadBluetoothFix (S-104: a DualShock 4 over Bluetooth gave no input): the Sony pad library's HID imports, its read
     // wrapper call and its WriteFile call; a Bluetooth DS4 is shown to it as a wired one, everything else passes through.
     if (cfg.padBluetoothFix) OPF_INSTALL("PadBluetoothFix", InstallPadBluetoothFix(beforeGameCode));

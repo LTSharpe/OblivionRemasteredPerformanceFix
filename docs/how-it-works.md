@@ -4222,6 +4222,37 @@ which is what the game's other notes and actions do when they find the record em
 
 ---
 
+<a id="preloadrequestguard"></a>
+
+### No crash when a preload request arrives for a character that is not there (`PreloadRequestGuard`)
+
+[Issue #67](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/67), from two crash reports by Gobzyara,
+thank you. On by default (`PreloadRequestGuard=0` switches it off; installed when the game starts).
+
+**The problem.** A crash, not a slowdown: the game closes while playing, the game thread reading address 8 (the same
+place in both reports, 5 and 21 minutes after start). The remaster runs two engines side by side, and each character
+exists in both, joined by a small record. The old engine sends Unreal a request to preload a creature's or character's
+files. The code that receives it takes the character's Unreal object from the record and asks it which world it is in,
+without checking that the object is there. When it is not (not created yet, or already gone), that question reads
+through an empty pointer and the game closes. Right after the question the game's code does check the answer and
+leaves when there is no world. (Four more of the game's requests are written the same way; no crash report names them,
+and they are left alone.)
+We have not reproduced the crash, and we do not know whether the game gets there without OblivionPerfFix: our pacing
+creates far characters a few frames later, which may leave the record without its object for longer than the game does
+on its own (as in #65).
+
+*Analogy:* a form that asks "which building is your office in?" and is sent to an employee who has not started yet.
+
+**What we did.** The one call that asks for the world goes through a few bytes of ours: with an object they jump to
+the game's own function, as before; without one they answer "no world" and count it (`[preloadreq]` in the log). The
+game's own check then leaves the request.
+
+**Why nothing else changes.** A request for a character that is there runs the same code as before. A request for
+one that is not there used to close the game; now it is dropped, as the game drops the request of an object that is in
+no world.
+
+---
+
 ### No rare crash when the old engine's work lists change (`TaskMapReadGuard`; game bug)
 
 On by default (`TaskMapReadGuard=0` switches it off; installed when the game starts).

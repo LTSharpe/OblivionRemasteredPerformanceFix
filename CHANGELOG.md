@@ -9,6 +9,18 @@ Downloads, checksums and build attestations: https://github.com/LTSharpe/Oblivio
 Bug fixes say whose bug it was: **game bug** = also happens without OblivionPerfFix (in the game, its engine or a
 driver library); **our bug** = caused by an earlier version of OblivionPerfFix.
 
+## Unreleased
+
+### Bug fixes
+- **Crash guard, on by default: the game could close while playing, the game thread reading address 8**
+  (`PreloadRequestGuard`; issue #67, two crash reports by Gobzyara with 2.0.0; a check the game's own code lacks,
+  whether the game gets there without OblivionPerfFix is not known): the old engine asks Unreal to preload a
+  creature's or character's files, and the code that receives the request asks the character's Unreal object for its
+  world without checking that the object is there. With 1 a request for a character that is not there (not created
+  yet, or already gone) is dropped by the game's own "no world" check instead of closing the game, and counted in the
+  log (`[preloadreq]`). A request for a character that is there runs as before. Not reproduced here: found from the
+  crash stack and the game's code. `PreloadRequestGuard=0`: as before.
+
 ## 2.0.0
 2026-12-06. For Oblivion Remastered, Steam build 19115871 (Game Pass experimental).
 

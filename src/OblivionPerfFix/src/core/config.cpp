@@ -31,6 +31,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.starlightLoadFix = get(L"Fixes", L"StarlightLoadFix", c.starlightLoadFix) != 0;
     c.persuasionSubtitleFix = get(L"Fixes", L"PersuasionSubtitleFix", c.persuasionSubtitleFix) != 0;
     c.taskMapReadGuard = get(L"Fixes", L"TaskMapReadGuard", c.taskMapReadGuard) != 0;
+    c.preloadRequestGuard = get(L"Fixes", L"PreloadRequestGuard", c.preloadRequestGuard) != 0;
     c.pairedRefLoadedGuard = get(L"Fixes", L"PairedRefLoadedGuard", c.pairedRefLoadedGuard) != 0;
     c.padBluetoothFix = get(L"Fixes", L"PadBluetoothFix", c.padBluetoothFix) != 0;
     c.riddenHorseRemovalFix = get(L"Fixes", L"RiddenHorseRemovalFix", c.riddenHorseRemovalFix) != 0;
