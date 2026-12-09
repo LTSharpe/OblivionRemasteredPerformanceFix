@@ -3384,6 +3384,18 @@ to 13-22 ms. What is left is the game reading the save file itself.
 
 **Measured.** Hidden game, frame rate capped low so that every frame is captured, camera facing the room's direction: without the fix the wrong frame came in 6 of 6 opens (854x480 and 4K, FSR and frame generation), with it in 0 of 7.
 
+### The right brightness after a menu closes (`MenuCloseExposureFix`)
+
+**The problem.** A game bug (GitHub issue #40): after you close the inventory, the map, the pause menu or another page of that menu, the game view is too dark or too bright for a few seconds, most visibly at night. As the section above says, the menu's background is a small room far outside the map, and while a menu is open the camera is in that room. The engine adjusts the picture's brightness to what the camera sees, slowly, as eyes do (eye adaptation). The room has its own light level, so with a menu open the "eyes" get used to the room; when the menu closes, the camera is back in the world but the adjustment starts from the room's value and takes about four seconds to arrive.
+
+*Analogy:* stepping out of a lit shop into the night: for a few seconds you see less than a moment before you went in, although the street has not changed.
+
+**What we did.** The engine has an answer for this: a camera cut. When a view jumps to another place, the game says so, and the engine sets the brightness for the new place at once instead of moving there. The game does not say so when the menu hands the view back. We do: when the view leaves the menu's room, the next two frames are marked as a camera cut, with the engine's own flag, the same one the engine offers to games for this. Two frames because on a cut the engine takes the brightness from the light measured on the frame before, and for the first frame back that is still the room.
+
+**Why nothing else changes.** Only the hand-back from the menu's room is marked; the open is left alone (a cut there was tried and is worse: the menu's background starts darker and drifts for three seconds), and so is every other change of view: a cutscene, mounting a horse, the death camera. A camera cut also drops the picture's history of earlier frames, which at that moment holds the room and is of no use in the world. For those few seconds the picture is not identical to the stock game's on purpose: it is the picture the game shows anyway once its adjustment has arrived. The first quarter second after a close is the menu's own fade-out either way. `MenuCloseExposureFix=0` keeps the game's way, live.
+
+**Measured.** Hidden game, 1920x1080, clear night held (hour 23, picture brightness about 17.6 of 255), the fix switched off and on in turn in one game, the whole picture's brightness read about 22 times a second. After closing the inventory (5 closes each way), the picture was off by 3.1 (17 %) without the fix and 1.3 with it at 0.3 s, 2.5 and 0.7 at 0.5 s, 1.6 and 0.3 at 1 s. At noon (about 46, 3 closes each way) the picture is too bright instead: 6.1 and 3.4 at 0.3 s, 4.1 and 2.4 at 0.5 s, 1.6 and 0.9 at 1 s. After the map at night (3 each way) there was little to correct in that place and no difference to measure (0.6 and 0.8 at 0.3 s). One of the five night closes with the fix kept more of the error than the others (2.0 at 0.3 s), still less than any close without it.
+
 ### Map markers built once (`MapPopupSpread`, equivalent)
 
 **The problem.** Opening the map, the game builds all its markers (a few hundred small widgets, about 0.3 ms each)

@@ -9,6 +9,18 @@ Downloads, checksums and build attestations: https://github.com/LTSharpe/Oblivio
 Bug fixes say whose bug it was: **game bug** = also happens without OblivionPerfFix (in the game, its engine or a
 driver library); **our bug** = caused by an earlier version of OblivionPerfFix.
 
+## Unreleased
+
+### Game bug fixes
+- **The right brightness after a menu closes** (`MenuCloseExposureFix`, on; **game bug**: also happens without
+  OblivionPerfFix; issue #40). After you closed the inventory, the map or another page of the player menu, the game view
+  was too dark or too bright for about four seconds, most visibly at night. The menu's background is a small scene of
+  its own with its own light level, and the game let the engine's eye adaptation move back from that level when the view
+  returned to the world. The return is now marked as a camera cut for two frames, with the engine's own flag, so the
+  brightness starts where it belongs. Measured at night, 0.5 s after closing
+  the inventory: the picture off by 14 % without the fix, 4 % with it; 1 s after: 9 % and 2 %. The menu itself, the
+  moment it opens and every other change of view are not touched. `MenuCloseExposureFix=0` = the game's behaviour (live).
+
 ## 2.0.0
 2026-12-06. For Oblivion Remastered, Steam build 19115871 (Game Pass experimental).
 
