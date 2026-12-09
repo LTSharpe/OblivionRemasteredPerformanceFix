@@ -9,6 +9,18 @@ Downloads, checksums and build attestations: https://github.com/LTSharpe/Oblivio
 Bug fixes say whose bug it was: **game bug** = also happens without OblivionPerfFix (in the game, its engine or a
 driver library); **our bug** = caused by an earlier version of OblivionPerfFix.
 
+## Unreleased
+
+### Game bug fixes
+- **No more swimming on grass and no water splash on a dry road** (`WaterVolumeDryGroundFix`, on; **game bug**: also
+  happens without OblivionPerfFix; issue #64, the Skingrad place found by Hexaae). The game marks water for gameplay with
+  invisible boxes and draws the water separately. In two places of Tamriel the box is wider than the drawn water and the
+  ground under it is lower than the box's top: a meadow by the lake east of the Imperial City, where the character swims
+  on the grass, and the road beside the pond north-west of Skingrad, where a jump posts the player's own water splash. A
+  survey of Tamriel's 36 water boxes above sea level found these two. With 1 a character inside one of those boxes
+  counts as in water only where the lake's own collision shape is around it too; in drawn water nothing changes. The
+  sea, the rivers, other worlds and interiors are not touched. `[drywater]` in the log. `WaterVolumeDryGroundFix=0`: as before.
+
 ## 2.0.0
 2026-12-06. For Oblivion Remastered, Steam build 19115871 (Game Pass experimental).
 

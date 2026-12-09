@@ -3919,6 +3919,36 @@ The log counts the returns that ended (`[armswim]`).
 swimming. The arms while you swim, when you look down, and in a game where you never swim are placed by the game's code as
 before. With `ArmsAfterSwimFix=0` the game's own check runs again.
 
+### No swimming on grass, no splash on a dry road (`WaterVolumeDryGroundFix`, game bug)
+
+**The problem.** The remaster keeps two separate things for water. What you see is drawn by water actors (a lake, a
+river, the sea), each with its own collision shape. What the gameplay uses is an invisible box, a "water volume": a
+character whose place is inside such a box is in water, swims when it is deep enough, and makes a splash when it falls
+in. In most places the box is fitted to the drawn water. In two places of Tamriel it is not, and the ground under the
+box is lower than the box's top:
+- By the lake east of the Imperial City the box reaches at least 750 units south of the lake, over a meadow about 100
+  units lower than the lake's surface. The character swims on the grass there.
+- North-west of Skingrad the pond's box covers its whole map cell, and the road beside the town wall and the one east
+  of the pond are up to 25 units lower than the pond's surface. Nobody swims there, but a jump ends with the player's
+  own water splash, heard right in the ears.
+
+Both happen without OblivionPerfFix. We traced the ground under all 36 water boxes of Tamriel that lie above sea level
+(issue #64): these are the only two with dry ground inside the box and no drawn water over it.
+
+**What the fix does.** When something moves, the engine asks each physics volume it touches "is this component inside
+you?" through one function that all volume classes share. The fix puts a check behind the game's answer. A "yes"
+becomes a "no" only when all of this holds: the volume is a water volume of the world Tamriel with its top above sea
+level; the component keeps a list of what it overlaps (a character's capsule does) and that list names the volume
+itself; and nothing in that list belongs to a drawn water. In a real lake the capsule overlaps the lake's collision
+shape, so the answer stays "yes". On the meadow and on the road it overlaps only the box, so the character is not in
+water: it walks, and no splash is posted.
+
+**Why nothing else changes.** The game's own function still runs first, and every case the check does not recognise
+keeps the game's answer: the sea's volume with Lake Rumare and the rivers, every other world (towns behind walls,
+interiors, the planes of Oblivion, the Shivering Isles), volumes that are not water, and components without an overlap
+list. Not identical to the stock game on purpose, in those two places. The log counts the changed answers
+(`[drywater]`). With `WaterVolumeDryGroundFix=0` the game's answer is passed on again, live.
+
 ### One reading for the compass while you ride (`CompassMountedHeadingFix`, game bug)
 
 **The problem.** In third person the compass at the top of the screen shows where the camera faces. The game does not

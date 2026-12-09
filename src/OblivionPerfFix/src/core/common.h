@@ -145,6 +145,8 @@ struct Config {
     bool autosaveFollowsMenu = false;  // AutosaveFollowsMenu (game bug fix, OFF by default, user 2026-10-31: it removes the level-up
                                        // and quest autosaves while all four menu options are off): no level-up or scripted
                                        // autosave while every autosave option in the menu is off (game bug)
+    bool waterVolumeDryGroundFix = true;  // WaterVolumeDryGroundFix: inside a water volume of Tamriel with no water body around
+                                          // it a character is not in water (game bug, #64); start-up install, then live
     bool havokPickWarningGuard = true; // HavokPickWarningGuard: the old engine's "Havok picks" warning box no longer stops the game (game bug)
     bool frameGenCrashGuard = true;    // FrameGenCrashGuard: FSR 3 frame generation waits for a free command list instead of crashing (AMD library)
     int objectReplaceGuard = 1;        // ObjectReplaceCrashGuard: an in-place object re-creation whose destroy kept its slot releases it instead of
@@ -1281,6 +1283,24 @@ struct TrapGuardInfo {
 bool ApplyTrapTargetGuard();                       // safe at any time (one vtable slot)
 void SetTrapTargetGuardEnabled(bool enabled);      // switchable live; off = the game's update unguarded
 void LogTrapTargetGuardStats();
+// guards/water_volume_dry_ground.cpp (issue #64): WaterVolumeDryGroundFix (no swimming / splash on dry ground inside a
+// water volume: the physics volumes' inside test answers "no" for a component of a Tamriel water volume that overlaps the
+// volume but no water body)
+struct WaterVolumeDryGroundInfo {
+    uint8_t* fn;       // APhysicsVolume::IsOverlapInVolume (pattern start)
+    uint8_t* loop;     // GetOverlappingComponents' loop (pins the overlap list's layout)
+    uint8_t* weakGet;  // FWeakObjectPtr::Get (the loop's call)
+    int numSlots;      // .rdata slots that hold fn (or the hook, once installed)
+    void** firstSlot;
+    void* hook;
+};
+bool WaterVolumeDryGroundDiscover(const GameModule& game, WaterVolumeDryGroundInfo* out);  // self-test (no writes, no log)
+bool InstallWaterVolumeDryGroundFix();           // start-up (vtable slots; safe at any time)
+void SetWaterVolumeDryGroundFix(bool enabled);   // switchable live; off = the game's answer
+void WaterVolumeDryGroundTick();                 // monitor thread: finds the FName pool, a [drywater] line when the count grew
+bool WaterVolumeDryGroundState(WaterVolumeDryGroundInfo* out, uint64_t* dry);
+bool WaterVolumeDryGroundTestCall(void* fakeOrig, void* fakeWeakGet, const uint8_t* fakePool, const void* volume,
+                                  const void* component);  // self-test only
 // havok_pick_warning.cpp (HavokPickWarningGuard: the old engine's "Havok picks" warning box, a modal MessageBoxA on the OblivionThread
 // that stops the game, is held back; the pick cap iMaxPicks stays)
 struct HavokPickGuardInfo {

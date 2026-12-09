@@ -223,6 +223,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetAutosaveFollowsMenuEnabled(cfg.autosaveFollowsMenu);  // AutosaveFollowsMenu: no-op unless installed at start-up
         SetSaveThumbLeftoverFix(cfg.saveThumbLeftoverFix);  // SaveThumbLeftoverFix: no-op unless installed at start-up
         SetHavokPickWarningGuardEnabled(cfg.havokPickWarningGuard);
+        SetWaterVolumeDryGroundFix(cfg.waterVolumeDryGroundFix);  // WaterVolumeDryGroundFix: no-op unless installed at start-up
         SetFrameGenCrashGuardEnabled(cfg.frameGenCrashGuard);
         SetObjectReplaceGuardMode(cfg.objectReplaceGuard);
         SetTaskWaitGuardMode(cfg.taskWaitDeadlockGuard);  // no-op unless installed at start-up
@@ -478,6 +479,7 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogAutosaveFollowsMenuStats();
             LogSaveThumbLeftoverStats();
             LogHavokPickWarningGuardStats();
+            WaterVolumeDryGroundTick();  // WaterVolumeDryGroundFix (the name pool; a line when its count grew)
             LogFrameGenCrashGuardStats();
             LogObjectReplaceGuardStats();
             LogTaskWaitGuardStats();
@@ -790,6 +792,11 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     // HavokPickWarningGuard (a freeze guard, not a speed-up): installed only if enabled at startup; afterwards the ini switches it live.
     if (cfg.havokPickWarningGuard) ApplyHavokPickWarningGuard();
     else Log("[picks] disabled in OblivionPerfFix.ini (takes a restart to switch on)");
+    // WaterVolumeDryGroundFix (#64: swimming and splashes on dry ground inside a water volume): the physics volumes' inside
+    // test in their vtable slots. Installed only if enabled at start-up; afterwards the ini switches it live.
+    if (cfg.waterVolumeDryGroundFix) {
+        if (OPF_INSTALL("WaterVolumeDryGroundFix", InstallWaterVolumeDryGroundFix())) SetWaterVolumeDryGroundFix(true);
+    } else Log("[drywater] WaterVolumeDryGroundFix off in OblivionPerfFix.ini (takes a restart to switch on)");
     // FrameGenCrashGuard (a crash guard in AMD's FidelityFX library, not a speed-up): installed when the game loads the library, if
     // enabled at startup; afterwards the ini switches it live.
     if (cfg.frameGenCrashGuard) WatchFrameGenLibrary(beforeGameCode);

@@ -44,6 +44,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.pairReleaseOnce = get(L"Fixes", L"PairReleaseOnce", c.pairReleaseOnce);
     c.autosaveFollowsMenu = get(L"Fixes", L"AutosaveFollowsMenu", c.autosaveFollowsMenu) != 0;
     c.saveThumbLeftoverFix = get(L"Fixes", L"SaveThumbLeftoverFix", c.saveThumbLeftoverFix) != 0;
+    c.waterVolumeDryGroundFix = get(L"Fixes", L"WaterVolumeDryGroundFix", c.waterVolumeDryGroundFix) != 0;
     c.havokPickWarningGuard = get(L"Fixes", L"HavokPickWarningGuard", c.havokPickWarningGuard) != 0;
     c.frameGenCrashGuard = get(L"Fixes", L"FrameGenCrashGuard", c.frameGenCrashGuard) != 0;
     c.objectReplaceGuard = get(L"Fixes", L"ObjectReplaceCrashGuard", c.objectReplaceGuard);

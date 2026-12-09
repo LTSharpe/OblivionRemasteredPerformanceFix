@@ -645,6 +645,7 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_starlight.h"     // StarlightWorldChangeFix: discovery, fail-closed copies, install, the hook with fakes
 #include "selftest_starlightload.h" // StarlightLoadFix: discovery, fail-closed copies, install, the hooks with fakes (#58)
 #include "selftest_persub.h"        // PersuasionSubtitleFix: discovery, fail closed, install, the hook with fakes
+#include "selftest_drywater.h"      // WaterVolumeDryGroundFix: discovery, fail closed, install, the hook with fakes (#64)
 #include "selftest_pairedref.h"     // PairedRefLoadedGuard: discovery, fail closed, install, the stub
 #include "selftest_taskguard.h"     // TaskMapReadGuard: discovery, fail closed, install, the game's iterator on fakes
 #include "selftest_padbt.h"         // PadBluetoothFix: discovery, translations, install, the hooks with fake devices
@@ -2747,6 +2748,8 @@ int wmain(int argc, wchar_t** argv)
     persub::Run(game);
     // PairedRefLoadedGuard (selftest_pairedref.h): issue #65.
     pairedref::Run(game);
+    // WaterVolumeDryGroundFix (selftest_drywater.h): issue #64.
+    drywater::Run(game);
     // TaskMapReadGuard (selftest_taskguard.h): S-109.
     taskguard::Run(game);
     // PadBluetoothFix (selftest_padbt.h): S-104, a DualShock 4 over Bluetooth.
