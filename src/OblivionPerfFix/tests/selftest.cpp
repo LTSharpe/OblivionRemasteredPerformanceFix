@@ -654,6 +654,7 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_gateparent.h"   // GateParentStateFix: discovery, fail closed, install, the hooks on fake gate chains (S-113)
 #include <limits>
 #include "selftest_armswim.h"      // ArmsAfterSwimFix: discovery, install, the stub on fakes
+#include "selftest_menuexp.h"      // MenuCloseExposureFix: discovery, fail closed, install, the hook with fakes (#40)
 #include "selftest_compass.h"      // CompassMountedHeadingFix: discovery, the maths, install
 #include "selftest_horseturn.h"     // HorseTurnDeadBand: discovery, the decision on stick sequences, install
 #include "selftest_animpar.h"      // AnimTeardownParallel's shapes and the helper queue with fakes
@@ -3800,6 +3801,8 @@ int wmain(int argc, wchar_t** argv)
     stup::Run(game);
     // GateParentStateFix (selftest_gateparent.h): S-113, SetDisabled, the HUD map-marker loop and its update; fakes.
     gateparent::Run(game);
+    // MenuCloseExposureFix (selftest_menuexp.h): issue #40.
+    menuexp::Run(game);
     // ArmsAfterSwimFix (selftest_armswim.h): the arm pitch's after-swim blend, then the stub on fakes.
     aswim::Run(game);
     // CompassMountedHeadingFix (selftest_compass.h): the compass setter, bridge, offset function and HUD heading; maths; install.

@@ -217,6 +217,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetHorseTurnDeadBand(cfg.horseTurnDeadBand);  // HorseTurnDeadBand: no-op unless installed at start-up
         NoteHorseTurnDeadBandIni(cfg.horseTurnDeadBandRead);  // a line once per out-of-range value
         HorseTurnDeadBandTick();  // HorseTurnDeadBand: the name pool, every second until found
+        MenuCloseExposureTick();  // MenuCloseExposureFix: the name pool; a line when its count grew
         SetInventoryScriptWalkFix(cfg.inventoryScriptWalkFix);  // InventoryScriptWalkFix: no-op unless installed at start-up
         SetWorldSoundPositionFix(cfg.worldSoundPositionFix);  // WorldSoundPositionFix: no-op unless installed at start-up
         SetArrowHitSoundFixEnabled(cfg.arrowHitSoundFix);  // ArrowHitSoundFix: no-op unless installed at start-up
@@ -248,6 +249,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetHdrMenuBackground(cfg.hdrMenuBackground);            // HdrMenuBackground: no-op unless installed
         SetHdrSaveThumbnail(cfg.hdrSaveThumbnail);              // HdrSaveThumbnail: no-op unless installed
         SetMenuOpenFlashFix(cfg.menuOpenFlashFix);  // MenuOpenFlashFix: no-op unless installed at start-up
+        SetMenuCloseExposureFix(cfg.menuCloseExposureFix);  // MenuCloseExposureFix: no-op unless installed at start-up
         if (g_physAnimHooked) SetPhysAnimNoEmptyLock(cfg.physAnimNoEmptyLock);
         SetRigTraceReuse(cfg.rigTraceReuse);  // RigTraceReuse: no-op unless installed at start-up
         SetWaterLineGate(cfg.waterLineGate);  // WaterLineGate: no-op unless installed at start-up
@@ -893,6 +895,11 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     if (cfg.menuOpenFlashFix) {
         if (OPF_INSTALL("MenuOpenFlashFix", InstallMenuOpenFlashFix(beforeGameCode))) SetMenuOpenFlashFix(true);
     } else Log("[menuflash] disabled in OblivionPerfFix.ini (takes a restart to switch on)");
+    // MenuCloseExposureFix (issue #40, game bug): the camera manager's SetViewTarget in its vtable slots. Installed only if
+    // enabled at start-up; afterwards the ini switches it live.
+    if (cfg.menuCloseExposureFix) {
+        if (OPF_INSTALL("MenuCloseExposureFix", InstallMenuCloseExposureFix())) SetMenuCloseExposureFix(true);
+    } else Log("[menuexp] MenuCloseExposureFix off in OblivionPerfFix.ini (takes a restart to switch on)");
     // LumenKeepArrayCapacity and UploadMemoryKeep (traversal stutter): installed only if enabled at startup; afterwards the ini switches them live.
     if (cfg.lumenKeepArrayCapacity) {
         g_lumenHooked = ApplyLumenKeepCapacityFix(beforeGameCode);

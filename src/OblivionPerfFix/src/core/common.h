@@ -459,6 +459,9 @@ struct Config {
     int saveThumbnailAsync = 1;        // SaveThumbnailAsync: saves/save_thumb.cpp, the save's thumbnail read back without the game
                                        // thread waiting (same picture): 1 on (lab: 2 on + compared with the game's read-back; public
                                        // reads 2 as 1); 0 = not installed (start-up), then live
+    bool menuCloseExposureFix = true;    // MenuCloseExposureFix (issue #40, game bug): a camera cut on the frame the view leaves the
+                                         // player menu's preview box, so the game view's exposure does not start from the
+                                         // box's; start-up install, then live
     bool menuOpenFlashFix = true;        // MenuOpenFlashFix (issue #5, game bug): occlusion culling off for the player menu's open
                                          // frame, so the next frame (the menu's background "box") is not culled (installed only if on
                                          // at start-up, version.dll route; then live; the OBSE64 route logs it as not installed)
@@ -2929,6 +2932,28 @@ struct MenuOpenFlashInfoOut {
     void* shotsHook;
     bool armed, broken;
 };
+// menu_close_exposure.cpp (MenuCloseExposureFix, issue #40, game bug: the game view too dark or too bright for seconds
+// after the player menu closes; the camera manager's SetViewTarget and UpdateCamera in their vtable slots: the engine's
+// camera cut flag on the two frames after the view leaves the menu's preview box)
+struct MenuCloseExposureInfo {
+    uint8_t* fn;         // APlayerCameraManager::SetViewTarget (pattern start)
+    int numSlots;        // .rdata slots that hold fn (or the hook, once installed)
+    void** firstSlot;
+    uint32_t cutOffset;  // the camera manager's bitfield with bGameCameraCutThisFrame, and its bit (from the cut setter)
+    uint32_t cutBit;
+    uint32_t slotOffset, updateOffset;  // SetViewTarget's and UpdateCamera's vtable offsets (the controller's forwarders)
+    void** firstUpdateSlot;             // UpdateCamera's slot in the first table, and the game's function there
+    void* firstUpdate;
+    void* hook;
+};
+bool MenuCloseExposureDiscover(const GameModule& game, MenuCloseExposureInfo* out);  // self-test (no writes, no log)
+bool InstallMenuCloseExposureFix();           // start-up (vtable slots; safe at any time)
+void SetMenuCloseExposureFix(bool enabled);   // switchable live; off = the game's function only
+void MenuCloseExposureTick();                 // monitor thread: finds the FName pool, a [menuexp] line when the count grew
+bool MenuCloseExposureState(MenuCloseExposureInfo* out, uint64_t* cuts);
+void MenuCloseExposureTestCall(void* fakeOrig, const uint8_t* fakePool, uint32_t cutOffset, uint32_t cutBit, void* manager,
+                               void* target);  // self-test only
+void MenuCloseExposureTestUpdate(void* fakeUpdate, void* manager);  // self-test only
 bool InstallMenuOpenFlashFix(bool beforeGameCode);
 void SetMenuOpenFlashFix(bool on);
 void LogMenuOpenFlashStats();
