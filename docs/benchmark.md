@@ -191,7 +191,9 @@ next run starts in seconds; it closes by itself after 20 idle minutes.
 ## Reading the results
 Each run writes `captures\bench\<time>-<label>\`: `report.md` (tables), `result.json` (everything, including the
 settings in effect and `OblivionPerfFix.log`), frame logs, screenshots and frame-time plots.
-- **fps and 1% low** (the frame rate of the slowest 1% of frames, what you feel as stutter).
+- **fps and lows:** the benchmark reports the 1% low as `1000 / p99_frame_ms` and the 0.1% low as `1000 / p99.9_frame_ms`.
+  These percentile reciprocals are not the same statistic as the reciprocal of the mean duration of the slowest 1% or 0.1%
+  of frames. State the definition when comparing reports from other tools; keep presented-frame, application-frame and game-thread metrics separate.
 - **Game / Render / RHI ms**: CPU time per frame of the three main engine threads; the busiest one limits the frame
   rate when the GPU doesn't. These move less with noise than fps does.
 - **Doors:** the worst frame after arriving (the hitch as the picture comes back), the longest gap without a frame, and
