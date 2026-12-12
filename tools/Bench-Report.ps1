@@ -63,17 +63,11 @@ $benchDir = Join-Path $root 'captures\bench'
 . (Join-Path $PSScriptRoot 'GamePaths.ps1')
 
 # ---------------------------------------------------------------- personal data never leaves the PC
-$scrubs = @(
-    @{ From = [regex]::Escape($env:USERPROFILE); To = '<profile>' },
-    @{ From = [regex]::Escape($env:LOCALAPPDATA); To = '<localappdata>' },
-    @{ From = '(?<![A-Za-z0-9])' + [regex]::Escape($env:USERNAME) + '(?![A-Za-z0-9])'; To = '<user>' },
-    @{ From = '(?<![A-Za-z0-9])' + [regex]::Escape($env:COMPUTERNAME) + '(?![A-Za-z0-9])'; To = '<pc>' },
-    @{ From = '(?<=\b(pid|window)=)\S+'; To = '-' }
-)
-function Protect-Text([string]$s) {
-    foreach ($r in $scrubs) { if ($r.From -and $r.From -ne '(?<![A-Za-z0-9])(?![A-Za-z0-9])') { $s = [regex]::Replace($s, $r.From, $r.To, 'IgnoreCase') } }
-    $s
-}
+# GamePaths.ps1: Get-PathScrubs / Protect-LocalText / Protect-LocalJson (game folder, Steam, Saved, profile, any other drive
+# path, user name, computer name; JSON text is scrubbed string by string, so doubled backslashes are no hiding place)
+$scrubs = Get-PathScrubs
+function Protect-Text([string]$s) { Protect-LocalText $s $scrubs }
+function Protect-Json([string]$s) { Protect-LocalJson $s $scrubs }
 
 function Resolve-Run([string]$name) {
     if (Test-Path -LiteralPath (Join-Path $name 'result.json')) { return (Resolve-Path -LiteralPath $name).Path }
@@ -503,7 +497,7 @@ $i = 0
 foreach ($run in $baseRuns + $testRuns) {
     $i++
     $side = if ($i -le $baseRuns.Count) { 'stock' } else { 'fix' }
-    [IO.File]::WriteAllText((Join-Path $outDir ("result-$side-$i.json")), (Protect-Text $run.Json), (New-Object Text.UTF8Encoding $false))
+    [IO.File]::WriteAllText((Join-Path $outDir ("result-$side-$i.json")), (Protect-Json $run.Json), (New-Object Text.UTF8Encoding $false))
 }
 # Last check: nothing personal may be left in what is about to be shared.
 $leaks = Get-ChildItem $outDir -File | Select-String -Pattern @([regex]::Escape($env:USERNAME), [regex]::Escape($env:COMPUTERNAME)) -SimpleMatch:$false

@@ -217,6 +217,30 @@ inline void UploadPageSelfTest(const opf::GameModule& game)
     }
     Check(StagingTestPartition(), "loadstaging: our pages to the list's front in order, the rest in order, a deleted page forgotten");
     Check(StagingTestProbe(), "loadstaging: probe on a fake pool: hidden above the floor with a free video-memory page (fences restored, ours at the front); served when none is free; nothing at the floor");
+    // LoadStagingRamGiveBack (s126build, S-126): pre-grow's tight rule and the simulated pool
+    {
+        uint32_t gbRetry = 0;
+        int gbWhy = 0;
+        Check(!UploadPagePreGrowDecide(true, 24, 24, 40, 2, 0, true, 5000, 5000, 300, &gbRetry, &gbWhy, 0) && gbWhy == 2,
+              "giveback: tight, none of ours (or key off): nothing made, as before");
+        Check(UploadPagePreGrowDecide(true, 24, 24, 40, 2, 0, true, 5000, 5000, 300, &gbRetry, &gbWhy, 24),
+              "giveback: tight with ours in the list: a video-memory page made (2 of 24)");
+        Check(!UploadPagePreGrowDecide(true, 24, 24, 40, 24, 0, true, 5000, 5000, 300, &gbRetry, &gbWhy, 24) && gbWhy == 0,
+              "giveback: tight: never above UploadPagesToKeep's 24 video-memory pages");
+        Check(!UploadPagePreGrowDecide(true, 40, 40, 40, 24, 0, true, 5000, 5000, 300, &gbRetry, &gbWhy, 24),
+              "giveback: tight but the floor in force still 40 (same monitor tick): bounded by UploadPagesToKeep");
+        Check(!UploadPagePreGrowDecide(true, 24, 24, 40, 2, 1, true, 5000, 5000, 300, &gbRetry, &gbWhy, 24) && gbWhy == 1,
+              "giveback: behind a loading screen: nothing made (as before)");
+        Check(!UploadPagePreGrowDecide(true, 24, 24, 40, 2, 0, true, 120, 5000, 300, &gbRetry, &gbWhy, 24) && gbWhy == 3,
+              "giveback: right after a page the game made: waits for the quiet time");
+        Check(UploadPagePreGrowDecide(true, 40, 40, 40, 30, 0, false, 5000, 5000, 300, &gbRetry, &gbWhy, 24),
+              "giveback: not tight: the floor in force (40), replaceUpTo ignored");
+        char why2[1200] = {};
+        Check(StagingTestGiveBack(why2, sizeof why2), "loadstaging giveback: 22 staging pages on a simulated pool: tight in play they go "
+                                                      "last, video-memory pages replace them and the clean-up gives all 22 back; key "
+                                                      "off stuck; above the floor, behind a screen and not tight: the same as without");
+        if (why2[0]) Log("[selftest] giveback: %s", why2);
+    }
     SetUploadPagePreGrow(false, 40, 300, false, false);
     UploadPageAheadTestFloor(0, 0);
     UploadPageAheadTestSetup(nullptr, nullptr, 0);

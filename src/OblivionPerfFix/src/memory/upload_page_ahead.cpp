@@ -128,6 +128,10 @@ int g_testKept = 0, g_testMin = 0;  // self-test: UploadMemoryKeep's floor as if
 uint8_t* g_stub = nullptr;
 
 std::atomic<bool> g_on{false}, g_stats{false}, g_tight{false}, g_broken{false};
+// LoadStagingRamGiveBack (s126build, S-126): in play while video memory is tight and our system-memory pages are in the list
+std::atomic<bool> g_giveBack{false};
+std::atomic<int> g_giveBackFloor{24};  // UploadPagesToKeep: the floor the game keeps when tight (key off: all video memory)
+int g_testLoading = -2;                // self-test: the loading state as if read (-2 = the real one)
 std::atomic<int> g_target{40};
 std::atomic<uint32_t> g_quietMs{300};
 std::atomic<void*> g_pool{nullptr};       // the device's page pool (the first one seen; one device)
@@ -138,6 +142,7 @@ alignas(16) uint8_t g_private[0x100];     // OPF-PoolAhead only: the header copy
 
 std::atomic<uint64_t> s_served{0}, s_created{0}, s_createdUs{0}, s_createdMaxUs{0}, s_other{0};
 std::atomic<uint64_t> s_made{0}, s_madeUs{0}, s_madeMaxUs{0}, s_lockMaxUs{0}, s_skipLoading{0}, s_skipTight{0}, s_skipQuiet{0};
+std::atomic<uint64_t> s_madeTight{0}, s_stagingBehind{0};  // LoadStagingRamGiveBack: pages made while tight; scans with ours at the back
 std::atomic<int> s_freeMin{-1}, s_freeMax{-1};
 
 // bursts (written under the fast allocator's lock; handed to the logger under a leaf lock)
@@ -279,6 +284,20 @@ int StagingFront(void** list, int len, const RamSet& set)
     memcpy(list, tmp, k * sizeof(void*));
     return k;
 }
+// LoadStagingRamGiveBack: the other way round, the set's pages last (order kept within each part). Returns how many are in the set.
+int StagingBack(void** list, int len, const RamSet& set)
+{
+    static void* tmp[kRamMax];  // under the allocator's lock only
+    int k = 0;
+    for (int i = 0; i < len && k < kRamMax; ++i)
+        if (set.Has(list[i])) tmp[k++] = list[i];
+    if (!k) return 0;
+    int w = 0;
+    for (int i = 0; i < len; ++i)
+        if (!set.Has(list[i])) list[w++] = list[i];
+    memcpy(list + w, tmp, k * sizeof(void*));
+    return k;
+}
 bool StagingTestPartition()
 {
     static RamSet set;
@@ -295,7 +314,15 @@ bool StagingTestPartition()
     for (int i = 0; i < 8; ++i)
         if (list[i] != want[i]) return false;
     set.Prune(list + 1, 7);  // pages[2] no longer in the list: forgotten
-    return set.n == 2 && !set.Has(&pages[2]) && set.Has(&pages[7]);
+    if (!(set.n == 2 && !set.Has(&pages[2]) && set.Has(&pages[7]))) return false;
+    // LoadStagingRamGiveBack's partition: ours last, order kept in both parts
+    set.Add(&pages[2]);
+    for (int i = 0; i < 8; ++i) list[i] = &pages[i];
+    if (StagingBack(list, 8, set) != 3) return false;
+    void* const back[8] = {&pages[0], &pages[1], &pages[3], &pages[4], &pages[6], &pages[2], &pages[5], &pages[7]};
+    for (int i = 0; i < 8; ++i)
+        if (list[i] != back[i]) return false;
+    return true;
 }
 namespace {
 RamSet g_ram;  // under the fast allocator's lock
@@ -306,6 +333,12 @@ struct StagingDepth {
     StagingDepth() { ++t_stagingDepth; }
     ~StagingDepth() { --t_stagingDepth; }
 };
+int Loading() { return g_testMode && g_testLoading != -2 ? g_testLoading : LoadingScreenNow(); }
+// LoadStagingRamGiveBack: the floor pre-grow may fill with video-memory pages while tight (0 = none: the key off or none of ours left)
+int ReplaceUpTo(int ramPages)
+{
+    return g_giveBack.load(std::memory_order_relaxed) && ramPages > 0 ? g_giveBackFloor.load(std::memory_order_relaxed) : 0;
+}
 std::atomic<uint64_t> s_stagingHidden{0}, s_stagingServedOk{0}, s_createdPlay{0}, s_createdPlayUs{0};
 // Under the allocator's lock: free pages after the first `skip` (our pages at the front), by the scan's own test (buffer refs 1,
 // fence <= the cached completed value). -1 if unreadable (then nothing is hidden).
@@ -359,7 +392,7 @@ extern "C" void* UploadPageRequestHook(void* pool)
     // the fences are restored by page pointer). Not on a nested call on this thread (the lock is recursive; static buffers).
     const bool staging = t_stagingDepth == 0 && (LoadStagingRamActive() || g_ram.n > 0);
     StagingDepth depth;
-    const int loading = staging ? LoadingScreenNow() : 0;
+    const int loading = staging ? Loading() : 0;
     int hidden = 0;
     static uint64_t fences[kRamMax];  // the allocator's lock is held: one caller at a time
     static void* hiddenPages[kRamMax];
@@ -383,6 +416,12 @@ extern "C" void* UploadPageRequestHook(void* pool)
             } else if (k > 0) {
                 s_stagingServedOk.fetch_add(1, std::memory_order_relaxed);
             }
+        } else if (loading != 1 && g_ram.n > 0 && g_giveBack.load(std::memory_order_relaxed) && g_tight.load(std::memory_order_relaxed)) {
+            // LoadStagingRamGiveBack (S-126): at or below the floor while video memory is tight the clean-up gives nothing back and
+            // pre-grow is making the video-memory pages that replace ours: until the list is above the floor (then the rule above),
+            // ours go to the list's back, so the scan serves a free video-memory page first and ours only when none is free (the
+            // same pages, only their order: nothing is hidden, so the scan never makes a page it would not make anyway)
+            if (StagingBack(data, n, g_ram) > 0) s_stagingBehind.fetch_add(1, std::memory_order_relaxed);
         }
         // arm only while the set can track the page (past kRamMax pages are made as the game asks)
         LoadStagingRamArm(LoadStagingRamActive() && loading == 1 && g_ram.n < kRamMax);
@@ -407,7 +446,7 @@ extern "C" void* UploadPageRequestHook(void* pool)
     const uint64_t us = Us(t1 - t0);
     g_lastCreate.store(t1, std::memory_order_relaxed);
     s_created.fetch_add(1, std::memory_order_relaxed);
-    if (LoadingScreenNow() != 1) {  // in play: the S-083 kind (made under the lock while the player plays)
+    if (Loading() != 1) {  // in play: the S-083 kind (made under the lock while the player plays)
         s_createdPlay.fetch_add(1, std::memory_order_relaxed);
         s_createdPlayUs.fetch_add(us, std::memory_order_relaxed);
     }
@@ -430,15 +469,18 @@ extern "C" void* UploadPageRequestHook(void* pool)
 
 // The pre-grow decision alone (self-test): make one page now? *retryMs = when to look again.
 bool UploadPagePreGrowDecide(bool on, int keptPages, int minPages, int target, int poolNum, int loading, bool tight, uint64_t sinceCreateMs,
-                             uint64_t sinceMadeMs, uint32_t quietMs, uint32_t* retryMs, int* why)
+                             uint64_t sinceMadeMs, uint32_t quietMs, uint32_t* retryMs, int* why, int replaceUpTo)
 {
     *retryMs = 1000;
     *why = 0;
     if (!on || keptPages <= 0 || minPages <= 0) return false;  // the key off, UploadMemoryKeep's floor not ours (off, MemoryRelief)
-    const int want = target < minPages ? target : minPages;   // never above the floor in force (pages above it would be released)
+    int want = target < minPages ? target : minPages;         // never above the floor in force (pages above it would be released)
+    // LoadStagingRamGiveBack: while tight, only video-memory pages to replace our system-memory ones, never above UploadPagesToKeep
+    // (what the game keeps when tight without LoadStagingRam)
+    if (tight && replaceUpTo > 0 && replaceUpTo < want) want = replaceUpTo;
     if (poolNum >= want) return false;
     if (loading == 1) { *retryMs = 250; *why = 1; return false; }  // behind a loading screen the load makes them
-    if (tight) { *why = 2; return false; }
+    if (tight && replaceUpTo <= 0) { *why = 2; return false; }
     if (sinceCreateMs < quietMs) {  // the game is making pages itself: its burst first
         *retryMs = static_cast<uint32_t>(quietMs - sinceCreateMs) + 1;
         *why = 3;
@@ -471,11 +513,14 @@ uint32_t Work()
     const uint64_t sinceMade = g_lastMade && now > g_lastMade ? Us(now - g_lastMade) / 1000 : ~0ull;
     uint32_t retry = 1000;
     int why = 0;
+    const int ramPages = LoadStagingRamPages();
+    const bool tight = g_tight.load(std::memory_order_relaxed);
+    const int replaceUpTo = ReplaceUpTo(ramPages);
     const bool make = UploadPagePreGrowDecide(g_on.load(std::memory_order_relaxed), g_testMode ? g_testKept : UploadPagesKeptNow(),
                                               g_testMode ? g_testMin : UploadMinPagesNow(),
-                                              g_target.load(std::memory_order_relaxed), num - LoadStagingRamPages(), LoadingScreenNow(),
-                                              g_tight.load(std::memory_order_relaxed), lastCreate ? sinceCreate : ~0ull, sinceMade,
-                                              g_quietMs.load(std::memory_order_relaxed), &retry, &why);
+                                              g_target.load(std::memory_order_relaxed), num - ramPages, Loading(),
+                                              tight, lastCreate ? sinceCreate : ~0ull, sinceMade,
+                                              g_quietMs.load(std::memory_order_relaxed), &retry, &why, replaceUpTo);
     if (why == 1) s_skipLoading.fetch_add(1, std::memory_order_relaxed);
     else if (why == 2) s_skipTight.fetch_add(1, std::memory_order_relaxed);
     else if (why == 3) s_skipQuiet.fetch_add(1, std::memory_order_relaxed);
@@ -510,6 +555,7 @@ uint32_t Work()
     }
     const uint64_t us = Us(t1 - t0);
     s_made.fetch_add(1, std::memory_order_relaxed);
+    if (tight) s_madeTight.fetch_add(1, std::memory_order_relaxed);
     s_madeUs.fetch_add(us, std::memory_order_relaxed);
     Max(s_madeMaxUs, us);
     return retry;
@@ -671,6 +717,18 @@ void SetUploadPagePreGrow(bool on, int target, int quietMs, bool stats, bool tig
     if (on) PoolAheadWake();
 }
 
+// LoadStagingRamGiveBack (s126build, S-126): monitor thread, live. tightFloor = UploadPagesToKeep.
+void SetLoadStagingRamGiveBack(bool on, int tightFloor)
+{
+    g_giveBackFloor.store(tightFloor < 5 ? 5 : tightFloor > 64 ? 64 : tightFloor, std::memory_order_relaxed);
+    const bool was = g_giveBack.exchange(on);
+    if (!g_installed || was == on) return;
+    Log(on ? "[upage] LoadStagingRamGiveBack on: while video memory is tight after a loading screen, LoadStagingRam's system-memory pages "
+             "are served last and replaced by video-memory pages made ahead (up to %d), so the game's clean-up gives them back"
+           : "[upage] LoadStagingRamGiveBack off", g_giveBackFloor.load());
+    if (on) PoolAheadWake();
+}
+
 uint64_t UploadPageLastCreateQpc() { return g_lastCreate.load(std::memory_order_relaxed); }
 
 void LogUploadPageStats()
@@ -692,11 +750,19 @@ void LogUploadPageStats()
             other ? "; another device's allocator seen (left alone)" : "");
     {
         const uint64_t cp = s_createdPlay.exchange(0), cpUs = s_createdPlayUs.exchange(0), sh = s_stagingHidden.exchange(0),
-                       so = s_stagingServedOk.exchange(0);
-        if (cp || sh || so)
+                       so = s_stagingServedOk.exchange(0), sb = s_stagingBehind.exchange(0), mt = s_madeTight.exchange(0);
+        if (cp || sh || so || sb || mt) {
+            char give[256] = "";
+            if (g_giveBack.load(std::memory_order_relaxed) || sb || mt)  // only with the key on (or after it did something)
+                snprintf(give, sizeof give,
+                         "; LoadStagingRamGiveBack (tight): ours behind the video-memory pages in %llu scans, %llu video-memory pages made "
+                         "ahead to replace them, %d of ours still tracked (in the list or in use)",
+                         static_cast<unsigned long long>(sb), static_cast<unsigned long long>(mt), LoadStagingRamPages());
             Log("[upage] in play: %llu pages created on demand (%.1f ms); LoadStagingRam: our pages kept out of %llu scans, left to %llu "
-                "scans with no free video-memory page",
-                static_cast<unsigned long long>(cp), cpUs / 1000.0, static_cast<unsigned long long>(sh), static_cast<unsigned long long>(so));
+                "scans with no free video-memory page%s",
+                static_cast<unsigned long long>(cp), cpUs / 1000.0, static_cast<unsigned long long>(sh), static_cast<unsigned long long>(so),
+                give);
+        }
     }
     // bursts: the finished ones, and the current one once 200 ms have passed
     Burst out[kRing + 1];
@@ -830,6 +896,208 @@ bool StagingTestProbe()
     g_testMode = oldMode;
     g_testMin = oldMin;
     g_testDone = ~0ull;
+    g_pool.store(oldPool);
+    return ok;
+}
+
+// Self-test of LoadStagingRamGiveBack (s126build, S-126) on a simulated pool: frames of 3 page requests through the probe (the
+// fake scan as the game's: the first page with refs 1 and fence <= the completed frame, else a new page "under the lock"), the
+// current page returned right before each request (fence = that frame; Allocate's order, so the probe sees every page but the
+// one in use), the GPU 2 frames behind; pre-grow's decision once a frame (its 50 ms /
+// quiet gaps left out) appending a video-memory page as ReturnFastAllocatorPage does; the game's clean-up once a frame (above the
+// floor: the first page unused for 10 frames is deleted). Starts with `ram` staging pages at the list's front, then `local` ones.
+namespace {
+constexpr int kSimMax = 640;
+struct SimPage { uint32_t size, pad; int32_t* buf; uint32_t next, pad2; void* data; uint64_t fence; };
+int32_t s_simBufs[kSimMax][4];
+SimPage s_simPages[kSimMax];
+void* s_simList[kSimMax];
+alignas(16) uint8_t s_simPool[0x100];
+int s_simUsed = 0, s_simScanMade = 0;
+uint64_t s_simDone = 0;
+SimPage* SimNew()
+{
+    if (s_simUsed >= kSimMax) return nullptr;
+    const int i = s_simUsed++;
+    memset(s_simBufs[i], 0, sizeof s_simBufs[i]);
+    s_simBufs[i][2] = 1;
+    s_simPages[i] = {4u << 20, 0, s_simBufs[i], 0, 0, nullptr, 0};
+    return &s_simPages[i];
+}
+void* SimScan(void* pool)
+{
+    void** data = F<void**>(pool, kPoolData);
+    int32_t& num = F<int32_t>(pool, kPoolNum);
+    for (int i = 0; i < num; ++i) {
+        auto* p = static_cast<SimPage*>(data[i]);
+        if (p->buf[2] == 1 && p->fence <= s_simDone) {
+            for (int j = i + 1; j < num; ++j) data[j - 1] = data[j];
+            --num;
+            return p;
+        }
+    }
+    ++s_simScanMade;
+    return SimNew();
+}
+void SimAppend(void* page, uint64_t fence)
+{
+    int32_t& num = F<int32_t>(s_simPool, kPoolNum);
+    if (!page || num >= kSimMax) return;
+    static_cast<SimPage*>(page)->fence = fence;
+    s_simList[num++] = page;
+}
+struct SimOut {
+    int ram, local, ramServed, ramServedLate, ramDeleted, localDeleted, made, scanMade, firstBackOk;
+    uint64_t hash;  // the served / made / deleted sequence
+};
+SimOut SimRun(int ram, int local, bool tight, int loading, bool giveBack, int floor, int frames)
+{
+    SimOut o{};
+    s_simUsed = 0;
+    s_simScanMade = 0;
+    memset(s_simPool, 0, sizeof s_simPool);
+    F<void**>(s_simPool, kPoolData) = s_simList;
+    F<int32_t>(s_simPool, kPoolNum) = 0;
+    F<int32_t>(s_simPool, kPoolNum + 4) = kSimMax;
+    g_ram = RamSet{};
+    for (int i = 0; i < ram; ++i) {
+        void* const p = SimNew();
+        g_ram.Add(p);
+        SimAppend(p, 0);
+    }
+    for (int i = 0; i < local; ++i) SimAppend(SimNew(), 0);
+    LoadStagingRamSetPages(g_ram.n);
+    g_tight.store(tight);
+    g_giveBack.store(giveBack);
+    g_giveBackFloor.store(24);
+    g_testLoading = loading;
+    g_testMin = floor;
+    g_testKept = floor;
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+    void* cur = nullptr;  // the allocator's current page: returned (fence = this frame) right before each request, as Allocate does
+    for (int f = 1; f <= frames; ++f) {
+        s_simDone = f > 2 ? static_cast<uint64_t>(f - 2) : 0;
+        g_testDone = s_simDone;
+        for (int r = 0; r < 3; ++r) {
+            if (cur) SimAppend(cur, static_cast<uint64_t>(f));
+            void* const p = UploadPageRequestHook(s_simPool);
+            cur = p;
+            const int idx = static_cast<int>(static_cast<SimPage*>(p) - s_simPages);
+            mix(static_cast<uint64_t>(idx) + 1);
+            if (idx < ram) {
+                ++o.ramServed;
+                if (f > frames / 2) ++o.ramServedLate;
+            }
+            if (f == 1 && r == 0) {  // the order the probe left: ours last while at or below the floor and tight with the key on
+                const int n = F<int32_t>(s_simPool, kPoolNum);
+                int tailRam = 0;
+                for (int i = n - 1; i >= 0 && g_ram.Has(s_simList[i]); --i) ++tailRam;
+                o.firstBackOk = tailRam;
+            }
+        }
+        // pre-grow (Work's decision, its time gaps left out)
+        {
+            const int num = F<int32_t>(s_simPool, kPoolNum);
+            const int ramPages = LoadStagingRamPages();
+            uint32_t retry = 0;
+            int why = 0;
+            if (UploadPagePreGrowDecide(true, floor, floor, 40, num - ramPages, g_testLoading, tight, ~0ull, ~0ull, 300, &retry, &why,
+                                        ReplaceUpTo(ramPages))) {
+                SimAppend(SimNew(), static_cast<uint64_t>(f) + 1);
+                ++o.made;
+                mix(1000);
+            }
+        }
+        // the game's clean-up (FD3D12FastAllocatorPagePool::CleanupPages, frame lag 10): at most one a frame, above the floor
+        {
+            int32_t& num = F<int32_t>(s_simPool, kPoolNum);
+            if (num > floor) {
+                for (int i = 0; i < num; ++i) {
+                    auto* p = static_cast<SimPage*>(s_simList[i]);
+                    if (p->buf[2] == 1 && p->fence + 10 <= s_simDone) {
+                        const int idx = static_cast<int>(p - s_simPages);
+                        if (idx < ram) ++o.ramDeleted;
+                        else ++o.localDeleted;
+                        mix(2000 + static_cast<uint64_t>(idx));
+                        for (int j = i + 1; j < num; ++j) s_simList[j - 1] = s_simList[j];
+                        --num;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (cur) SimAppend(cur, static_cast<uint64_t>(frames));
+    const int n = F<int32_t>(s_simPool, kPoolNum);
+    for (int i = 0; i < n; ++i) {
+        if (static_cast<SimPage*>(s_simList[i]) - s_simPages < ram) ++o.ram;
+        else ++o.local;
+        mix(static_cast<uint64_t>(static_cast<SimPage*>(s_simList[i]) - s_simPages) + 5000);
+    }
+    o.scanMade = s_simScanMade;
+    o.hash = h;
+    return o;
+}
+}  // namespace
+bool StagingTestGiveBack(char* why, size_t whyLen)
+{
+    const RequestFn oldReq = g_testRequest;
+    const bool oldMode = g_testMode, oldTight = g_tight.load(), oldGive = g_giveBack.load();
+    const int oldMin = g_testMin, oldKept = g_testKept;
+    void* const oldPool = g_pool.load();
+    g_testRequest = &SimScan;
+    g_testMode = true;
+    g_pool.store(s_simPool);
+    bool ok = true;
+    auto fail = [&](const char* what, const SimOut& o) {
+        const size_t used = strnlen(why, whyLen);
+        if (used + 1 < whyLen)
+            snprintf(why + used, whyLen - used, "%s%s: ram %d local %d ramServed %d late %d ramDel %d localDel %d made %d scanMade %d back %d",
+                     used ? " | " : "", what, o.ram, o.local, o.ramServed, o.ramServedLate, o.ramDeleted, o.localDeleted, o.made, o.scanMade,
+                     o.firstBackOk);
+        ok = false;
+    };
+    // 1: tight, in play, 22 of ours + 2 video-memory pages at the floor 24 (the residue seen at 7400 MB). Key off: stuck (the bug).
+    SimOut off = SimRun(22, 2, true, 0, false, 24, 400);
+    if (!(off.ram == 22 && off.ramDeleted == 0 && off.made == 0 && off.ramServedLate > 0)) fail("tight key off (the residue)", off);
+    // ... key on: ours last at once, video-memory pages made up to the floor, all 22 of ours given back by the clean-up, none served
+    // in the second half, the list ends at the floor of video-memory pages (+ the current page), no page made by the scan
+    SimOut on = SimRun(22, 2, true, 0, true, 24, 400);
+    if (!(on.firstBackOk == 22 && on.ram == 0 && on.ramDeleted == 22 && on.ramServedLate == 0 && on.local >= 24 && on.local <= 25 && on.made == on.local - 2 + on.localDeleted &&
+          on.scanMade == 0 && on.ramServed < off.ramServed))
+        fail("tight key on, 22 + 2", on);
+    // 2: tight, in play, 22 of ours + 24 video-memory pages (above the floor): the rule before the key gives them back with and
+    // without it; the key makes at most the one page that fills the list to the floor beside the page in use (pre-grow counts the
+    // list, as always; the game without the key keeps the same: the floor in the list plus the current page)
+    SimOut a = SimRun(22, 24, true, 0, false, 24, 400), b = SimRun(22, 24, true, 0, true, 24, 400);
+    // (without the key the list stops at the floor with one of ours left beside the page in use: 23 + 1, served from then on)
+    if (!(b.ram == 0 && b.ramDeleted == 22 && b.ramServed == 0 && b.made <= 1 && b.scanMade == 0 && a.scanMade == 0 && a.ram <= 1))
+        fail("tight 22 + 24", b);
+    // 3: behind a loading screen, tight: the key changes nothing (same pages served, nothing made, same list)
+    a = SimRun(22, 2, true, 1, false, 24, 200);
+    b = SimRun(22, 2, true, 1, true, 24, 200);
+    if (!(a.hash == b.hash && b.made == 0 && b.firstBackOk == 0)) fail("loading screen, tight", b);
+    // 4: not tight (floor 40, pre-grow to 40), in play and behind a screen: the key changes nothing; in play ours go back as before
+    a = SimRun(22, 2, false, 0, false, 40, 400);
+    b = SimRun(22, 2, false, 0, true, 40, 400);
+    if (!(a.hash == b.hash && b.ram == 0 && b.ramDeleted == 22)) fail("not tight, play", b);
+    a = SimRun(22, 2, false, 1, false, 40, 200);
+    b = SimRun(22, 2, false, 1, true, 40, 200);
+    if (!(a.hash == b.hash && b.made == 0)) fail("not tight, loading screen", b);
+    // 5: none of ours: the key makes nothing while tight
+    a = SimRun(0, 2, true, 0, true, 24, 100);
+    if (!(a.made == 0 && a.firstBackOk == 0)) fail("tight, none of ours", a);
+    g_ram = RamSet{};
+    LoadStagingRamSetPages(0);
+    g_testRequest = oldReq;
+    g_testMode = oldMode;
+    g_testMin = oldMin;
+    g_testKept = oldKept;
+    g_testDone = ~0ull;
+    g_testLoading = -2;
+    g_tight.store(oldTight);
+    g_giveBack.store(oldGive);
     g_pool.store(oldPool);
     return ok;
 }

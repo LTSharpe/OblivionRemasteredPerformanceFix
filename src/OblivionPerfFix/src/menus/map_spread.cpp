@@ -43,6 +43,7 @@
 #include "common.h"
 
 #include <atomic>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -69,7 +70,11 @@ uint64_t NowUs()
     return static_cast<uint64_t>(c.QuadPart / f.QuadPart * 1000000 + c.QuadPart % f.QuadPart * 1000000 / f.QuadPart);
 }
 
-int Clean(int mode) { return mode < 0 ? 0 : (mode & 5); }
+// 1 drop, 4 reuse, 16 once (maponce: the reuse also holds over the frames between the map's two builds of one open; see
+// OnceQuiet); lab: 8 = event log
+int Clean(int mode) { return mode < 0 ? 0 : (mode & 21); }
+uint64_t g_frame = 0;  // NpcCreationPacing's frame number (MapPopupSpreadFrameEnd), game thread
+#define MS_EV(...) ((void)0)
 
 // ---- the map widget (layout pinned by the checks in Discover) ----
 // Icon TMap<FMapIconData (0x50), UWidget*> at +0x590: TSparseArray data +0x590 (element 0x60, widget at +0x50), Num +0x598,
@@ -86,7 +91,7 @@ constexpr uint32_t kOffMap = 0x590, kOffFilter = 0x4D8, kOffHover = 0x608, kFilt
 // count is never 0 with icons shown). Used by the self-test only.
 constexpr uint32_t kFilterShown = 0x5F0;
 constexpr uint32_t kOffZoom = 0x580, kOffZoomMin = 0x630, kOffZoomMax = 0x634;
-constexpr uint32_t kObjClass = 0x10, kObjName = 0x18;
+constexpr uint32_t kObjClass = 0x10, kObjName = 0x18, kObjOuter = 0x20;
 int IconCount(const uint8_t* self)
 {
     __try {
@@ -253,7 +258,7 @@ WState* Ws(uint8_t* self, bool create)
     return &g_ws[g_numWs++];
 }
 struct ReuseStats {
-    uint64_t held, reused, reusedEntries, heldRun, fbCount, fbHole, fbEntry, fbDiscover, fbGuard, fbFlag, propMismatch;
+    uint64_t held, reused, reusedEntries, heldRun, fbCount, fbHole, fbEntry, fbDiscover, fbGuard, fbFlag, propMismatch, onceQuiet, onceHoverNull;
 } g_rs{};
 void RunClear(uint8_t* self)
 {
@@ -277,6 +282,21 @@ void Disturb()
     RunHeldClears();
     for (int i = 0; i < g_numWs; ++i) g_ws[i].clean = false;
 }
+// maponce (bit 16): something touched this one map widget (its own native or event): its held clear runs, its icons no longer
+// count as untouched; the other map widget of the page (world / local map) keeps its state.
+void DisturbOne(uint8_t* self)
+{
+    WState* const w = Ws(self, false);
+    if (!w) return;  // never built a list: nothing held, nothing clean
+    if (w->clearPending) {
+        w->clearPending = false;
+        ++g_rs.heldRun;
+        RunClear(self);
+    }
+    w->clean = false;
+}
+int g_mapIdEnd = 0;  // notification ids of the map widget's own natives: the readers (2..10) and the table entries 100..g_mapIdEnd-1
+bool MapWidgetId(int id) { return (id >= 2 && id <= 10) || (id >= 100 && id < g_mapIdEnd); }
 void MarkBuilt(uint8_t* self, uint8_t flag)
 {
     WState* const w = Ws(self, true);
@@ -284,6 +304,28 @@ void MarkBuilt(uint8_t* self, uint8_t flag)
     w->flag = flag;
 }
 int EffMode() { return g_window ? g_runMode : g_mode.load(std::memory_order_relaxed); }
+bool ClearHeld()
+{
+    for (int i = 0; i < g_numWs; ++i)
+        if (g_ws[i].clearPending) return true;
+    return false;
+}
+// maponce (bit 16): the map widget's C++ readers that leave every icon as it is (the notification ids of kEntries / callIds).
+// Without bit 16 every reader counts as a change (the icons are rebuilt at the next clear, as before). With it these keep the
+// icons "clean" (built by the last list, nothing else changed them), so the clear + equal list the map's data command sends
+// two frames after the open reuses them (findings "maponce"). Audited in the exe (build 19115871), none writes a map widget, icon
+// or filter field (only its stack, its return value and the engine's own viewport-size memo): the hover finder (exe+0x491CE60: returns the hovered icon +0x608 while it is still under the
+// cursor, else the icon of the set under the cursor; the callers' hover / unhover events are ProcessEvents of the map widget and
+// disturb it), GetPlayerPosition (exe+0x491D920: walks the icon set for the type-14 entry and converts its position) and
+// IsIconInLeftHalfOfView (exe+0x4921520: the view's geometry, zoom and DPI against a position). With bit 16 a map widget's own
+// natives and events also disturb only that widget (the page holds a world map and a local map widget; the map's virtual
+// cursor hovers one of them right after the open): DisturbOne.
+constexpr int kOnceQuietDefault = (1 << 2) | (1 << 6) | (1 << 10);
+bool OnceQuietId(int id)
+{
+    int mask = kOnceQuietDefault;
+    return id >= 0 && id < 31 && ((mask >> id) & 1);
+}
 bool Outstanding()
 {
     if (g_numPend) return true;
@@ -312,8 +354,23 @@ void PreCall(uint8_t* self, int id, uint8_t* a2)
     }
     if (g_inFlush) return;  // inside a list, clear or size pass we run
     if (id == g_idClearThunk || id == g_idIconsThunk || id == g_idSizeThunk) return;  // the hooks below decide
+    if ((mode & 16) && MapWidgetId(id)) {  // maponce: a native of one map widget, called on it (rcx = that widget)
+        // Kept lists are built first (the native sees the built icons, as stock), and only then is the call recorded: Flush's
+        // MarkBuilt marks a widget clean, which would forget a call on a widget whose own list was pending (review maponcerev S2-1)
+        if (g_numPend) FlushAll();
+        const WState* const w = Ws(self, false);
+        if (OnceQuietId(id) && !(w && w->clearPending)) {  // a reader that leaves the icons as they are
+            ++g_rs.onceQuiet;
+            MS_EV("pre %d %s once-quiet self %p hover %p", id, IdName(id), self, *reinterpret_cast<void* const*>(self + kOffHover));
+        } else {
+            MS_EV("pre %d %s disturbs self %p", id, IdName(id), self);
+            DisturbOne(self);
+        }
+        return;
+    }
+    MS_EV("pre %d %s DISTURB pend %d", id, IdName(id), g_numPend);
+    if (g_numPend) FlushAll();  // built first, then recorded (S2-1, as above)
     Disturb();
-    if (g_numPend) FlushAll();
 }
 
 // ProcessEvent of the map widget class (its vtable slot): any event but "Update Icons" flushes first; the quiet events (their
@@ -324,15 +381,100 @@ constexpr const wchar_t* kQuiet[] = {L"GetWidgetLayer",       L"IsNavigable",   
                                      L"OnMapInputMethodChanged", L"BP_GetDesiredFocusTarget", L"OnAddedToFocusPath",
                                      L"OnFocusReceived"};
 constexpr int kNumQuiet = sizeof kQuiet / sizeof kQuiet[0];
-NameId g_nameUpdate{}, g_nameQuiet[kNumQuiet]{};
+// maponce (bit 16): the cursor hover events of the map widget class itself. Their Blueprint body (Kismet dump
+// of MapWidget_C, ubergraph 5473 / 5572) casts the one parameter to WBP_Modern_MapIcon_C and stops when the
+// cast fails, so a call with a null icon does nothing; only then are they quiet (a real icon runs OnIconHovered: disturbs).
+// Checked by name, owning class WBP_Modern_MapWidget_C (not a subclass override) and signature (1 parameter, 8 bytes).
+constexpr const wchar_t* kHoverEv[] = {L"OnCursorHoverIcon", L"OnCursorUnhoverIcon"};
+constexpr const wchar_t* kMapWidgetClass = L"WBP_Modern_MapWidget_C";
+constexpr size_t kFnNumParms = 0xB4, kFnParmsSize = 0xB6;  // UFunction (UE 5.3), as guards/persuasion_subtitle.cpp
+constexpr const wchar_t* kUbergraph = L"ExecuteUbergraph_WBP_Modern_MapWidget";
+constexpr const wchar_t* kMapIconClass = L"WBP_Modern_MapIcon_C";
+constexpr size_t kStructScript = 0x60;  // UStruct Script TArray<uint8> (data, num), as in our Blueprint dump helper
+NameId g_nameUpdate{}, g_nameQuiet[kNumQuiet]{}, g_nameHover[2]{}, g_nameMapClass{}, g_nameUbergraph{}, g_nameIconClass{};
+bool g_hoverShapeLogged = false;
 bool g_namesResolved = false;
 void** g_peSlot = nullptr;
 PeFn g_origPe = nullptr;
 const void* g_peFns[64] = {};
-uint8_t g_peKind[64] = {};  // 1 "Update Icons", 2 quiet, 0 other
+uint8_t g_peKind[64] = {};  // 1 "Update Icons", 2 quiet, 3 hover event (quiet with a null icon, bit 16), 4 hover event with a
+                            // Blueprint that is not the audited one (an ordinary event), 0 other
 int g_numPe = 0;
 bool SameName(const NameId& a, const NameId& b) { return a.index && a.index == b.index && a.number == b.number; }
 // A UFunction's kind by its FName (UObject +0x18) against the names resolved with FNAME_Find (never added to the pool).
+// review maponcerev S2-2: the Blueprint shape the null-icon rule rests on (Kismet, UE 5.3 opcodes; pointers 8 bytes, as in
+// memory). The event: LetValueOnPersistentFrame(param), LocalFinalFunction ExecuteUbergraph(IntConst N), Return, EndOfScript
+// (36 bytes). The ubergraph of the same class: PushExecutionFlow + ComputedJump at its start (the flow stack is never empty,
+// so PopExecutionFlowIfNot returns), and at N: Let = DynamicCast<WBP_Modern_MapIcon_C>(the event's persistent parameter),
+// Let bool = Cast, PopExecutionFlowIfNot(that bool: the Let's LocalVariable destination; seen in the game, a4), LocalVirtualFunction (OnIconHovered / OnIconUnhovered), PopExecutionFlow.
+int g_shapeStep = 0;  // the first HoverShapeOk check that failed (in the log line)
+const uint8_t *g_shapeS = nullptr, *g_shapeU = nullptr;
+bool Fail(int step)
+{
+    g_shapeStep = step;
+    return false;
+}
+bool HoverShapeOk(const void* fn)
+{
+    g_shapeStep = 0;
+    g_shapeS = g_shapeU = nullptr;
+    __try {
+        const uint8_t* const f = static_cast<const uint8_t*>(fn);
+        const uint8_t* s = nullptr;
+        int ns = 0;
+        memcpy(&s, f + kStructScript, 8);
+        memcpy(&ns, f + kStructScript + 8, 4);
+        g_shapeS = s;
+        if (!s || ns != 36) return Fail(1);
+        if (s[0] != 0x64 || s[9] != 0x00 || s[18] != 0x46 || s[27] != 0x1D || s[32] != 0x16 || s[33] != 0x04 || s[34] != 0x0B ||
+            s[35] != 0x53)
+            return Fail(2);
+        const uint8_t* ub = nullptr;
+        const void* param = nullptr;
+        int n = 0;
+        memcpy(&ub, s + 19, 8);
+        memcpy(&param, s + 1, 8);
+        memcpy(&n, s + 28, 4);
+        if (!ub || !param) return Fail(3);
+        NameId un{};
+        const void *uo = nullptr, *fo = nullptr;
+        memcpy(&un, ub + kObjName, sizeof un);
+        memcpy(&uo, ub + kObjOuter, 8);
+        memcpy(&fo, f + kObjOuter, 8);
+        if (!SameName(un, g_nameUbergraph)) return Fail(4);
+        if (uo != fo) return Fail(9);
+        const uint8_t* u = nullptr;
+        int nu = 0;
+        memcpy(&u, ub + kStructScript, 8);
+        memcpy(&nu, ub + kStructScript + 8, 4);
+        if (!u || n < 6 || nu < n + 99 || u[0] != 0x4C || u[5] != 0x4E) return Fail(5);
+        const uint8_t* const c = u + n;
+        g_shapeU = c;
+        if (c[0] != 0x0F || c[9] != 0x00 || c[18] != 0x2E || c[27] != 0x00 || c[36] != 0x0F || c[45] != 0x00 || c[65] != 0x4F ||
+            c[66] != 0x00 || c[75] != 0x45 || c[98] != 0x4D)
+            return Fail(6);
+        const uint8_t* cls = nullptr;
+        const void *castSrc = nullptr, *boolLet = nullptr, *boolPop = nullptr;
+        memcpy(&cls, c + 19, 8);
+        memcpy(&castSrc, c + 28, 8);
+        memcpy(&boolLet, c + 46, 8);  // the Let's destination (its own property operand at +37 is null in this cooked build)
+        memcpy(&boolPop, c + 67, 8);
+        if (!cls) return Fail(7);
+        if (castSrc != param) return Fail(10);
+        if (!boolLet || boolLet != boolPop) return Fail(11);
+        // the bool's value: EX_PrimitiveCast CST_ObjectToBool of the cast's destination variable, then the call's parameter end
+        const void *castDst = nullptr, *castRead = nullptr;
+        memcpy(&castDst, c + 10, 8);
+        memcpy(&castRead, c + 57, 8);
+        if (c[54] != 0x38 || c[55] != 0x01 || c[56] != 0x00 || !castDst || castRead != castDst || c[97] != 0x16) return Fail(13);
+        NameId cn{};
+        memcpy(&cn, cls + kObjName, sizeof cn);
+        if (!SameName(cn, g_nameIconClass)) return Fail(12);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return Fail(8);
+    }
+}
 uint8_t KindOf(const void* fn)
 {
     NameId n{};
@@ -344,7 +486,42 @@ uint8_t KindOf(const void* fn)
     if (SameName(n, g_nameUpdate)) return 1;
     for (const NameId& q : g_nameQuiet)
         if (SameName(n, q)) return 2;
+    for (const NameId& h : g_nameHover)
+        if (SameName(n, h)) {
+            NameId cn{};
+            uint8_t parms = 0;
+            uint16_t size = 0;
+            __try {
+                const uint8_t* const outer = *reinterpret_cast<const uint8_t* const*>(static_cast<const uint8_t*>(fn) + kObjOuter);
+                if (!outer) return 0;
+                memcpy(&cn, outer + kObjName, sizeof cn);
+                parms = *(static_cast<const uint8_t*>(fn) + kFnNumParms);
+                size = *reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(fn) + kFnParmsSize);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                return 0;
+            }
+            if (!SameName(cn, g_nameMapClass) || parms != 1 || size != 8) return 0;
+            if (!HoverShapeOk(fn)) {  // review maponcerev S2-2: a game update changed the Blueprint: the events count as changes
+                if (!g_hoverShapeLogged) {
+                    g_hoverShapeLogged = true;
+                    Log("[mapspread] once: OnCursorHoverIcon / OnCursorUnhoverIcon's Blueprint is not the audited one (check %d): "
+                        "hover events count as changes (the map's second marker build is not skipped)", g_shapeStep);
+                }
+                return 4;  // a hover event whose Blueprint is not the audited one: an ordinary event (lab: see ShapeGuardOff)
+            }
+            return 3;
+        }
     return 0;
+}
+// A hover event (kind 3) called with a null icon: its Blueprint body does nothing (see kHoverEv).
+bool NullHoverEvent(const void* params)
+{
+    if (!params) return false;
+    __try {
+        return *static_cast<void* const*>(params) == nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 void PeHook(void* self, void* fn, void* params)
 {
@@ -359,8 +536,13 @@ void PeHook(void* self, void* fn, void* params)
             ++g_numPe;
         }
         const uint8_t kind = k < 64 ? g_peKind[k] : KindOf(fn);
-        if (!g_inFlush && kind == 0) Disturb();
-        if (g_numPend && !g_inFlush && kind != 1) FlushAll();
+        if (g_numPend && !g_inFlush && kind != 1) FlushAll();  // built first, then recorded (S2-1: Flush marks clean)
+        bool hoverEv = kind == 3;
+        if (!g_inFlush && (kind == 0 || kind == 3 || kind == 4)) {
+            if (!(EffMode() & 16)) Disturb();
+            else if (hoverEv && NullHoverEvent(params)) ++g_rs.onceHoverNull;  // maponce: does nothing, see kHoverEv
+            else DisturbOne(static_cast<uint8_t*>(self));                          // maponce: an event of this map widget
+        }
     }
     g_origPe(self, fn, params);
 }
@@ -373,6 +555,14 @@ void PatchPe(uint8_t* self)
         g_namesResolved = true;
         g_fname(&g_nameUpdate, kUpdateIcons, 0);  // FNAME_Find: a name not in the pool gives None (never matches)
         for (int i = 0; i < kNumQuiet; ++i) g_fname(&g_nameQuiet[i], kQuiet[i], 0);
+        for (int i = 0; i < 2; ++i) g_fname(&g_nameHover[i], kHoverEv[i], 0);
+        g_fname(&g_nameMapClass, kMapWidgetClass, 0);
+        g_fname(&g_nameUbergraph, kUbergraph, 0);
+        g_fname(&g_nameIconClass, kMapIconClass, 0);
+        if (!g_nameHover[0].index || !g_nameHover[1].index || !g_nameMapClass.index || !g_nameUbergraph.index ||
+            !g_nameIconClass.index)
+            Log("[mapspread] once: the map's hover event, class or ubergraph names are not in this game build: hover events "
+                "count as changes");
     }
     // The one slot of the widget's vtable (first 0x800 bytes) that holds ProcessEvent; it must be the slot the code calls.
     void** slot = nullptr;
@@ -569,12 +759,1025 @@ bool TryReuse(uint8_t* self, const TArr* arr)
     }
 }
 
+// ---- MapIconKeep (worker maponce 2026-12-10; design (b) step 1 + 2c; user 2026-12-10 "Yes, keep icons"). The public key's 1 is
+// the internal mode 21: keep (1) + the kept icons keep their Slate tree (4) + its rebuild replayed after the game's canvas add
+// (16; the replay at the hand-out is gone: the icon's starting size differed without it, k4). The lab's 2 (verify against a
+// fresh build) and 8 (Blueprint dump) stay lab-only. A change of the key is applied at the next frame end (KeepFrameEnd),
+// never inside a build (k4b: the drop inside a build cost ~35 ms on that open). ----
+// At a map close (ClearAllMapIcons called from the map widget's NativeDestruct, return address g_destructRet) the game's clear
+// runs as stock (each icon RemoveFromParent + filter unregister, the set emptied); the icon widgets it drops are then kept
+// instead of left to the next garbage collection: renamed (UObject::Rename exe+0x10935F0, name kept when free) under the
+// outermost object of the map's outer chain (so no reference keeps the closed map alive) and rooted. Only icons that were
+// never hovered (popup still Hidden, the class default) are kept; everything else of an icon is set again by the game below.
+// At the next open, the game's UpdateOrCreateMapIcon asks CreateWidget (call at +0x11F) for a new icon named by the entry;
+// when a kept icon of that class, name and map kind exists it is handed out instead: unrooted, its three icon delegates
+// (OnIconHovered / Unhovered / Clicked: still bound to the closed map) emptied, renamed into the new map's WidgetTree. The
+// game's own code then does all it does for a new icon: canvas add (new slot, new Slate), set add, filter register,
+// OnIconCreated (delegates bound to the new map, SetProperties(Data) -> UpdateMapIcon re-derives switcher, brush, colours,
+// rotation from the data; starting size; PlayerIcon). Saved: the icon's object creation and Initialize (widget tree from the
+// class archetype, OnInitialized: ConstructionIsFinished, the marker colour from the class default).
+// Leftovers (kept icons the open's first build of that kind did not ask for) are unrooted (the next GC takes them, as stock's
+// clear would have). Dropped altogether, with a log line: a loading screen ended since the close (load, fast travel, door:
+// FadeToGameCalls), the key off, the cap. 2 = verify: after a build that used kept icons the game's clear runs and the same
+// list is built again fresh; per icon name the two builds are compared (class, visibility, opacity, render transform, slot
+// layout / autosize / z, canvas child order, popup / switcher / size box / images, Properties) and every difference is
+// logged; the fresh build stays (verify always shows stock).
+std::atomic<int> g_keepMode{0};
+using RenameFn = bool (*)(void* obj, const wchar_t* name, void* outer, uint32_t flags);
+using CreateFn = void* (*)(void* owner, void* cls, uint64_t name);
+RenameFn g_rename = nullptr;
+CreateFn g_origCreate = nullptr;
+LoopFn g_realLoop = nullptr;    // the loop trampoline (g_origLoop = KeepLoop while MapIconKeep is installed)
+const uint8_t* g_destructRet = nullptr;
+uint8_t* g_objArray = nullptr;
+bool g_keepReady = false;
+// the FName pool for the class / property / function names the key looks up (found on the monitor thread by SetMapIconKeep;
+// the key waits for it)
+std::atomic<const uint8_t*> g_kpool{nullptr};
+int g_kpoolTries = 0;
+// an object's (or FField's, at its address - 8) FName text at +0x18 ("map_popup", "/Engine/Transient"); "" if not readable
+void KName(const void* obj, char* out, size_t size)
+{
+    if (!out || size < 16) return;
+    out[0] = 0;
+    const uint8_t* const pool = g_kpool.load(std::memory_order_acquire);
+    if (!pool || !obj) return;
+    __try {
+        const uint32_t index = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x18);
+        const uint32_t number = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(obj) + 0x1C);
+        if ((index >> 16) > *reinterpret_cast<const uint32_t*>(pool + 8)) return;  // past the pool's CurrentBlock (rev P-6)
+        const uint8_t* const block = *reinterpret_cast<const uint8_t* const*>(pool + 16 + (index >> 16) * 8);
+        if (!block) return;
+        const uint8_t* const e = block + (index & 0xFFFF) * 2;
+        const uint16_t hdr = *reinterpret_cast<const uint16_t*>(e);
+        const size_t n = hdr >> 6;
+        if (n == 0 || n + 12 >= size) return;
+        for (size_t i = 0; i < n; ++i) {
+            const int c = (hdr & 1) ? reinterpret_cast<const wchar_t*>(e + 2)[i] : reinterpret_cast<const char*>(e + 2)[i];
+            out[i] = c >= 32 && c < 127 ? static_cast<char>(c) : '?';
+        }
+        out[n] = 0;
+        if (number) snprintf(out + n, size - n, "_%u", number - 1);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out[0] = 0;
+    }
+}
+constexpr uint32_t kRenFlags = 1 | 4 | 16 | 32;  // ForceNoResetLoaders | DoNotDirty | DontCreateRedirectors | NonTransactional
+constexpr size_t kObjIndexOff = 0x0C;
+struct KItem {
+    void* object;
+    int32_t flags, cluster, serial, pad;
+};
+constexpr int32_t kRootBit = 1 << 30;
+constexpr int32_t kBadItem = (1 << 21) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29);  // garbage, async, unreachable, pending kill
+// MapIconKeep bit 4 (design 2c, step 2 research 12-10): a kept icon also keeps its Slate tree. The pattern is Epic's own
+// FUserWidgetPool::Release(Widget, bReleaseSlate = false) (UE 5.3 UserWidgetPool.h): one shared reference to the icon's
+// SObjectWidget (UWidget::MyGCWidget, a TWeakPtr: object + reference controller {vtable, shared +8, weak +0xC}) is taken
+// before the close's clear; the clear's RemoveChildAt -> UCanvasPanel::OnSlotRemoved takes it out of the canvas, our
+// reference keeps it alive, and UPanelSlot::ReleaseSlateResources leaves a UUserWidget content alone (UE 5.3 PanelSlot.cpp),
+// so MyWidget / MyGCWidget stay valid. At the next open the game's AddChildToCanvas -> TakeWidget_Private returns the cached
+// tree (no RebuildWidget, SynchronizeProperties or OnWidgetRebuilt), so at the hand-out the UObject side of what stock does
+// is replayed: NativeDestruct of each user widget of the icon (parent first, as the SObjectWidget's release at the close
+// would have), the reset to a new icon's fields, then per widget (children first, as TakeWidget) SynchronizeProperties and
+// for user widgets OnWidgetRebuilt (BuildNavigation, NativePreConstruct, NativeConstruct = the Blueprint's PreConstruct /
+// Construct). Our reference goes after the build (the canvas holds the tree then). Dropped kept icons release theirs in
+// slices at frame ends (all at once behind a loading screen): stock's teardown, spread.
+struct Pin {
+    uint8_t* obj;
+    uint8_t* ctrl;
+};
+}  // namespace
+namespace {
+int g_gcWidgetOff = 0;                               // UWidget::MyGCWidget (GetCachedWidget's first test); 0 = not found
+int g_vtSync = 0, g_vtRebuilt = 0, g_vtDestruct = 0;  // vtable byte offsets (TakeWidget_Private's tail, ResetWidget)
+int g_wobjOff = 0;                                   // SObjectWidget::WidgetObject (ResetWidget's loads and final store)
+bool g_slateReady = false;
+// bit 16 (review S2-4 switch): the rebuild's SynchronizeProperties / OnWidgetRebuilt replayed right after the game's
+// AddChildToCanvas call in UpdateOrCreateMapIcon returns (the icon then has its canvas slot and Slate parent, as in stock's
+// BuildSlot -> TakeWidget) instead of at the hand-out
+using AddFn = void* (*)(void* canvas, void* content);
+AddFn g_origAdd = nullptr;
+bool g_addReady = false;
+int g_canvasOff = 0x4D0;  // the map widget's icon canvas (the add call's mov rcx,[rsi+disp]; Snap reads it too)
+constexpr int kMaxPend = 1024;
+void* g_pendBuild[kMaxPend];
+int g_numPendBuild = 0;
+using CtrlFn = void (*)(uint8_t*);
+using CtrlDelFn = void (*)(uint8_t*, uint32_t);
+// TSharedPtr's release: the last shared reference destroys the object (vtable[0]), the last weak one deletes the controller
+void ReleasePin(Pin& p)
+{
+    uint8_t* const c = p.ctrl;
+    p = Pin{};
+    if (!c) return;
+    if (_InterlockedDecrement(reinterpret_cast<volatile long*>(c + 8)) == 0) {
+        void** const vt = *reinterpret_cast<void***>(c);
+        reinterpret_cast<CtrlFn>(vt[0])(c);
+        if (_InterlockedDecrement(reinterpret_cast<volatile long*>(c + 12)) == 0) reinterpret_cast<CtrlDelFn>(vt[1])(c, 1);
+    }
+}
+// TWeakPtr::Pin: a shared reference only while the object lives (shared count > 0)
+bool TakePin(void* w, Pin* out)
+{
+    if (!g_gcWidgetOff || !w) return false;
+    __try {
+        uint8_t* const o = *reinterpret_cast<uint8_t* const*>(static_cast<uint8_t*>(w) + g_gcWidgetOff);
+        uint8_t* const c = *reinterpret_cast<uint8_t* const*>(static_cast<uint8_t*>(w) + g_gcWidgetOff + 8);
+        if (!o || !c) return false;
+        volatile long* const n = reinterpret_cast<volatile long*>(c + 8);
+        for (long v = *n; v > 0;) {
+            const long seen = _InterlockedCompareExchange(n, v + 1, v);
+            if (seen == v) {
+                *out = Pin{o, c};
+                return true;
+            }
+            v = seen;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return false;
+}
+uint8_t* GcWidgetOf(const void* w)
+{
+    if (!g_gcWidgetOff || !w) return nullptr;
+    __try {
+        return *reinterpret_cast<uint8_t* const*>(static_cast<const uint8_t*>(w) + g_gcWidgetOff);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+bool WeakValid(const void* w, int off)
+{
+    if (!w || off <= 0) return false;
+    __try {
+        const uint8_t* const o = *reinterpret_cast<const uint8_t* const*>(static_cast<const uint8_t*>(w) + off);
+        const uint8_t* const c = *reinterpret_cast<const uint8_t* const*>(static_cast<const uint8_t*>(w) + off + 8);
+        return o && c && *reinterpret_cast<const volatile long*>(c + 8) > 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+// review S3-14: a stale reference (the icon has another Slate tree) is freed without touching the icon: with nothing else
+// holding it, the SObjectWidget's WidgetObject is cleared first, so its ResetWidget skips NativeDestruct /
+// ReleaseSlateResources (UE 5.3 SObjectWidget::ResetWidget tests WidgetObject); held elsewhere: left alive (leak)
+bool FreeStale(Pin& p)
+{
+    if (!p.ctrl || !g_wobjOff) return false;
+    if (*reinterpret_cast<volatile long*>(p.ctrl + 8) != 1) return false;
+    *reinterpret_cast<void**>(p.obj + g_wobjOff) = nullptr;
+    ReleasePin(p);
+    return true;
+}
+bool g_dropSlices = false;  // the kept icons are stale (a loading screen ended since the close): they go in slices at frame ends
+constexpr int kDropPerFrame = 12;  // key switched off: kept icons dropped (renamed + unrooted) per frame end, ~0.1 ms each (k4b)
+constexpr int kMaxRel = 2048, kRelPerFrame = 12;  // ~0.08 ms each (28 ms / 362 at a close): ~1 ms per frame (review S3-16)
+Pin g_relQ[kMaxRel];
+int g_numRel = 0;
+struct Kept {
+    void* obj;
+    int32_t index, serial;
+    void* cls;
+    NameId name;
+    uint8_t flag;
+    Pin pin;  // bit 4: the icon's SObjectWidget held across the close (null: its Slate went with the clear)
+};
+constexpr int kMaxKept = 1024;
+Kept g_kept[kMaxKept];
+int g_numKept = 0;
+uint32_t g_keptFade = 0;
+struct SelfFlag {
+    uint8_t* self;
+    int flag;
+};
+SelfFlag g_selfFlag[8] = {};
+int FlagOf(const uint8_t* self)
+{
+    for (const SelfFlag& f : g_selfFlag)
+        if (f.self == self) return f.flag;
+    return -1;
+}
+void NoteFlag(uint8_t* self, int flag)
+{
+    for (SelfFlag& f : g_selfFlag)
+        if (f.self == self || !f.self) { f = {self, flag}; return; }
+    memmove(g_selfFlag, g_selfFlag + 1, sizeof g_selfFlag - sizeof g_selfFlag[0]);
+    g_selfFlag[7] = {self, flag};
+}
+int g_listFlag = -1;  // the kind (!IsWorldMap) of the list the game is building right now, -1 = none
+uint8_t* g_listSelf = nullptr;
+bool g_usedThisList = false, g_inVerifyFresh = false;
+void* g_handedList[1024];
+Pin g_handedPin[1024];  // bit 4: the hand-out's held Slate, released after the build
+int g_numHanded = 0;  // icons handed out in the list being built (reset per outermost list)
+struct KeepStats {
+    uint64_t kept, notKept, handed, dropped, renameFail, nameDiff, verifyRuns, verifyIcons, verifyDiff, closes, verifySame,
+        verifyStruct, reset, noTemplate, holderBad, verifyByPos;
+    // bit 4 (Slate kept)
+    uint64_t slatePinned, slateNoHover, slateNoFocus, slateNoPress, slateNoBind, slateNoOther, slateReplays, slateHit,
+        slateMiss, slateSole, slateQueued, slateReleased, slateVerifyDiff, slateNoCanvas, slateAfterAdd, slateLateBuild,
+        slateStaleFreed;
+} g_ks{};
+void QueueRelease(Pin& p)
+{
+    if (!p.ctrl) return;
+    ++g_ks.slateQueued;
+    if (g_numRel < kMaxRel) {
+        g_relQ[g_numRel++] = p;
+        p = Pin{};
+    } else {
+        ReleasePin(p);
+        ++g_ks.slateReleased;
+    }
+}
+void ReleaseQueued(int max)
+{
+    while (g_numRel && max-- > 0) {
+        ReleasePin(g_relQ[--g_numRel]);
+        ++g_ks.slateReleased;
+    }
+}
+inline bool KeepOn(int m) { return (m & 3) != 0; }
+inline bool KeepVerify(int m) { return (m & 3) == 2; }
+// bit 4 only with the add hook (bit 16): the rebuild replay runs after the game's canvas add, never at the hand-out
+inline bool KeepSlate(int m) { return KeepOn(m) && (m & 4) && g_slateReady && g_addReady; }
+// the key as SetMapIconKeep last read it (monitor thread), applied at the next frame end (KeepFrameEnd); -1 = nothing pending
+std::atomic<int> g_keepWant{-1};
+// self-test overrides
+uint32_t (*g_fadeCalls)(bool*) = &FadeToGameCalls;
+int g_testTreeOff = 0, g_testDelegOff[3] = {}, g_testPopupOff = 0, g_testVisOff = 0;
+bool g_testHolderOk = false;  // self-test: the fake holder stands for /Engine/Transient
+
+KItem* KItemAt(int32_t idx)
+{
+    if (!g_objArray || idx < 0) return nullptr;
+    __try {
+        int32_t num;
+        memcpy(&num, g_objArray + 0x24, 4);
+        if (idx >= num) return nullptr;
+        KItem** chunks;
+        memcpy(&chunks, g_objArray + 0x10, 8);
+        if (!chunks || !chunks[idx >> 16]) return nullptr;
+        return chunks[idx >> 16] + (idx & 0xFFFF);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+KItem* LiveItem(void* obj, int32_t* idxOut)
+{
+    if (!obj) return nullptr;
+    int32_t idx;
+    memcpy(&idx, static_cast<uint8_t*>(obj) + kObjIndexOff, 4);
+    KItem* const it = KItemAt(idx);
+    if (!it || it->object != obj || (it->flags & kBadItem)) return nullptr;
+    if (idxOut) *idxOut = idx;
+    return it;
+}
+void Unroot(const Kept& k)
+{
+    KItem* const it = KItemAt(k.index);
+    if (it && it->object == k.obj && it->serial == k.serial) _InterlockedAnd(reinterpret_cast<volatile long*>(&it->flags), ~kRootBit);
+}
+NameId NameOf(const void* obj);
+void DropAt(int i)
+{
+    if (LiveItem(g_kept[i].obj, nullptr) && NameOf(g_kept[i].obj).index == g_kept[i].name.index) {
+        __try {
+            g_rename(g_kept[i].obj, nullptr, nullptr, kRenFlags);  // a unique name in the holder: the next close can keep that name
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    Unroot(g_kept[i]);
+    QueueRelease(g_kept[i].pin);  // bit 4: the held Slate goes in slices at frame ends (KeepFrameEnd)
+    g_kept[i] = g_kept[--g_numKept];
+    ++g_ks.dropped;
+}
+void DropAll(const char* why)
+{
+    if (!g_numKept) return;
+    Log("[mapkeep] %d kept map icons dropped: %s", g_numKept, why);
+    while (g_numKept) DropAt(g_numKept - 1);
+}
+void DropKind(int flag)
+{
+    for (int i = g_numKept - 1; i >= 0; --i)
+        if (g_kept[i].flag == flag) DropAt(i);
+}
+// a property's offset (and element size) by name on obj's class chain (FField name +0x20, Next +0x18, ElementSize +0x34,
+// Offset_Internal +0x44; UStruct ChildProperties +0x50, SuperStruct +0x40), cached per (class, name)
+struct PropKey {
+    const void* cls;
+    const char* name;
+    int off, size;
+};
+PropKey g_props[384];
+int g_numProps = 0;
+int PropOff(const void* obj, const char* name, int* size = nullptr, bool quiet = false)
+{
+    const uint8_t* cls = nullptr;
+    __try {
+        cls = *reinterpret_cast<const uint8_t* const*>(static_cast<const uint8_t*>(obj) + kObjClass);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+    for (int i = 0; i < g_numProps; ++i)
+        if (g_props[i].cls == cls && g_props[i].name == name) {
+            if (size) *size = g_props[i].size;
+            return g_props[i].off;
+        }
+    if (!g_kpool.load(std::memory_order_acquire)) return -1;  // names not readable yet: not cached (rev P-5)
+    int off = -1, sz = 0;
+    __try {
+        for (const uint8_t* c = cls; c && off < 0; c = *reinterpret_cast<const uint8_t* const*>(c + 0x40))
+            for (const uint8_t* f = *reinterpret_cast<const uint8_t* const*>(c + 0x50); f;
+                 f = *reinterpret_cast<const uint8_t* const*>(f + 0x18)) {
+                char nm[96];
+                KName(f + 0x08, nm, sizeof nm);
+                if (!_stricmp(nm, name)) {  // FNames compare without case (mapsmoke: "icon_sizebox", not "Icon_SizeBox")
+                    off = *reinterpret_cast<const int*>(f + 0x44);
+                    sz = *reinterpret_cast<const int*>(f + 0x34);
+                    break;
+                }
+            }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        off = -1;
+    }
+    if (g_numProps < 384) g_props[g_numProps++] = PropKey{cls, name, off, sz};
+    if (off < 0 && !quiet && g_numProps < 384) Log("[mapkeep] property %s not found on class %p", name, cls);
+    if (size) *size = sz;
+    return off;
+}
+void* PtrField(const void* obj, int off)
+{
+    if (!obj || off < 0) return nullptr;
+    __try {
+        return *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(obj) + off);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+// the icon's popup (map_popup) is Hidden (2), as in the class's archetype: the icon was never hovered
+bool PopupUnshown(void* icon)
+{
+    const int po = g_testPopupOff ? g_testPopupOff : PropOff(icon, "map_popup");
+    void* const pop = PtrField(icon, po);
+    if (!pop) return false;
+    const int vo = g_testVisOff ? g_testVisOff : PropOff(pop, "Visibility");
+    if (vo < 0) return false;
+    __try {
+        return static_cast<const uint8_t*>(pop)[vo] == 2;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+void* Outermost(void* obj)
+{
+    void* o = obj;
+    for (int d = 0; d < 64; ++d) {
+        void* const up = PtrField(o, kObjOuter);
+        if (!up) return o;
+        o = up;
+    }
+    return nullptr;
+}
+NameId NameOf(const void* obj)
+{
+    NameId n{};
+    __try {
+        memcpy(&n, static_cast<const uint8_t*>(obj) + kObjName, sizeof n);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return n;
+}
+
+// ---- bit 4 helpers (game thread) ----
+// a native bool function of the widget (UWidget IsHovered / HasAnyUserFocus / HasFocusedDescendants / IsVisible, UButton
+// IsPressed: each asks the Slate widget) through ProcessEvent: 1 / 0, -1 = cannot ask (function or ProcessEvent not found)
+int (*g_testCallBool)(void* obj, const char* name) = nullptr;
+struct FnKey {
+    const void* cls;
+    const char* name;
+    void* fn;
+    int ret;
+};
+FnKey g_fns[48];
+int g_numFns = 0;
+int CallBool(void* obj, const char* name)
+{
+    if (g_testCallBool) return g_testCallBool(obj, name);
+    if (!obj || !g_processEvent) return -1;
+    const uint8_t* const cls = static_cast<const uint8_t*>(PtrField(obj, kObjClass));
+    int at = -1;
+    for (int i = 0; i < g_numFns && at < 0; ++i)
+        if (g_fns[i].cls == cls && g_fns[i].name == name) at = i;
+    if (at < 0) {
+        if (!g_kpool.load(std::memory_order_acquire)) return -1;  // names not readable yet: not cached (rev P-5)
+        void* fn = nullptr;
+        int ret = -1;
+        __try {
+            for (const uint8_t* c = cls; c && !fn; c = *reinterpret_cast<const uint8_t* const*>(c + 0x40))
+                for (const uint8_t* f = *reinterpret_cast<const uint8_t* const*>(c + 0x48); f;
+                     f = *reinterpret_cast<const uint8_t* const*>(f + 0x28)) {  // UStruct::Children, UField::Next
+                    char nm[96];
+                    KName(f, nm, sizeof nm);
+                    if (!_stricmp(nm, name)) {
+                        fn = const_cast<uint8_t*>(f);
+                        break;
+                    }
+                }
+            if (fn)
+                for (const uint8_t* q = *reinterpret_cast<const uint8_t* const*>(static_cast<uint8_t*>(fn) + 0x50); q;
+                     q = *reinterpret_cast<const uint8_t* const*>(q + 0x18)) {
+                    char pn[64];
+                    KName(q + 0x08, pn, sizeof pn);
+                    if (!_stricmp(pn, "ReturnValue")) {
+                        ret = *reinterpret_cast<const int*>(q + 0x44);
+                        break;
+                    }
+                }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            fn = nullptr;
+        }
+        if (!fn || ret < 0 || ret >= 48) {
+            fn = nullptr;
+            Log("[mapkeep] %s (bool) not found on class %p: icons of that class keep no Slate", name, cls);
+        }
+        if (g_numFns >= 48) return -1;
+        g_fns[g_numFns] = FnKey{cls, name, fn, ret};
+        at = g_numFns++;
+    }
+    if (!g_fns[at].fn) return -1;
+    alignas(16) uint8_t parms[64] = {};
+    reinterpret_cast<PeFn>(g_processEvent)(obj, g_fns[at].fn, parms);
+    return parms[g_fns[at].ret] ? 1 : 0;
+}
+// the widgets of an icon's Slate tree in TakeWidget's order (children before their parent): user widgets through their
+// WidgetTree's RootWidget, panels (content widgets too) through their Slots' Content
+constexpr int kMaxTree = 48;
+int CollectTree(void* w, void** out, int n, int depth)
+{
+    if (!w || depth > 10 || n >= kMaxTree) return n;
+    const int to = PropOff(w, "WidgetTree", nullptr, true);
+    if (to >= 0) {
+        if (void* const t = PtrField(w, to)) n = CollectTree(PtrField(t, PropOff(t, "RootWidget", nullptr, true)), out, n, depth + 1);
+    } else {
+        const int so = PropOff(w, "Slots", nullptr, true);
+        if (so >= 0) {
+            void* const* sl = nullptr;
+            int ns = 0;
+            __try {
+                sl = *reinterpret_cast<void* const* const*>(static_cast<uint8_t*>(w) + so);
+                ns = *reinterpret_cast<const int*>(static_cast<uint8_t*>(w) + so + 8);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                ns = 0;
+            }
+            for (int i = 0; sl && i < ns && i < kMaxTree; ++i) {
+                void* slot = nullptr;
+                __try {
+                    slot = sl[i];
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    slot = nullptr;
+                }
+                if (slot) n = CollectTree(PtrField(slot, PropOff(slot, "Content", nullptr, true)), out, n, depth + 1);
+            }
+        }
+    }
+    if (n < kMaxTree) out[n++] = w;
+    return n;
+}
+bool IsUserWidget(void* w) { return PropOff(w, "WidgetTree", nullptr, true) >= 0; }
+// UCommonUserWidget (UE 5.3 CommonUserWidget.h): after the bool UPROPERTY bConsumePointerInput come ActionBindings and
+// ScrollRecipients (TArrays, not properties); both must be well-formed and ActionBindings empty (else its OnWidgetRebuilt /
+// NativeDestruct talk to the CommonUI action router, which a cached tree would skip). Not a CommonUserWidget: true.
+int CommonArraysAt(void* w)
+{
+    const int bo = PropOff(w, "bConsumePointerInput", nullptr, true);
+    return bo < 0 ? -1 : (bo + 8) & ~7;
+}
+bool BindingsEmpty(void* w)
+{
+    const int ab = CommonArraysAt(w);
+    if (ab < 0) return true;
+    __try {
+        for (int k = 0; k < 2; ++k) {
+            const uint8_t* const a = static_cast<const uint8_t*>(w) + ab + 0x10 * k;
+            void* p;
+            int32_t num, max;
+            memcpy(&p, a, 8);
+            memcpy(&num, a + 8, 4);
+            memcpy(&max, a + 12, 4);
+            if (num < 0 || max < num || max > 4096 || (!p) != (max == 0)) return false;
+            if (k == 0 && num) return false;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+// why an icon about to be cleared at a close may not keep its Slate (0 = it may): the stock Slate has state the UObject side
+// does not hold (hover, press, focus) or registrations a cached tree would skip (input component, CommonUI action bindings)
+enum { kSlateOk = 0, kSlateHover, kSlateFocus, kSlatePress, kSlateBind, kSlateOther };
+int (*g_testSlateWhy)(void* icon) = nullptr;
+int SlateWhyNot(void* icon, uint8_t* map)
+{
+    if (g_testSlateWhy) return g_testSlateWhy(icon);
+    if (PtrField(map, 0x608) == icon) return kSlateHover;  // the map's hovered icon
+    if (!GcWidgetOf(icon)) return kSlateOther;
+    // the icon class's layout as UE 5.3 has it: its first own property right after CommonUserWidget's two arrays
+    const int ab = CommonArraysAt(icon);
+    if (ab < 0 || PropOff(icon, "MapIconSizeBox", nullptr, true) != ab + 0x20) {
+        static bool logged = false;
+        if (!logged) Log("[mapkeep] the icon class's CommonUserWidget layout is not UE 5.3's: icons keep no Slate");
+        logged = true;
+        return kSlateOther;
+    }
+    void* t[kMaxTree];
+    const int n = CollectTree(icon, t, 0, 0);
+    if (n < 2 || n >= kMaxTree || t[n - 1] != icon) return kSlateOther;
+    for (int i = 0; i < n; ++i)
+        if (IsUserWidget(t[i])) {
+            if (PtrField(t[i], PropOff(t[i], "InputComponent", nullptr, true))) return kSlateBind;
+            if (!BindingsEmpty(t[i])) return kSlateBind;
+        }
+    if (CallBool(icon, "IsHovered") != 0) return kSlateHover;
+    if (CallBool(icon, "HasAnyUserFocus") != 0 || CallBool(icon, "HasFocusedDescendants") != 0) return kSlateFocus;
+    if (void* const btn = PtrField(icon, PropOff(icon, "icon_button", nullptr, true)))
+        if (CallBool(btn, "IsHovered") != 0 || CallBool(btn, "IsPressed") != 0) return kSlatePress;
+    return kSlateOk;
+}
+void CountWhyNot(int why)
+{
+    if (why == kSlateHover) ++g_ks.slateNoHover;
+    else if (why == kSlateFocus) ++g_ks.slateNoFocus;
+    else if (why == kSlatePress) ++g_ks.slateNoPress;
+    else if (why == kSlateBind) ++g_ks.slateNoBind;
+    else ++g_ks.slateNoOther;
+}
+void VCall(void* w, int vtOff)
+{
+    void** const vt = *reinterpret_cast<void***>(w);
+    reinterpret_cast<void (*)(void*)>(vt[vtOff / 8])(w);
+}
+
+// close: the game's clear, then its icons are kept (game thread, from ClearHook)
+void KeepClear(uint8_t* self, uint8_t flag)
+{
+    ++g_ks.closes;
+    void* icons[kMaxKept];
+    int n = 0;
+    void* const cls = PtrField(self, 0x4E8);  // the map's icon class (UpdateOrCreateMapIcon: mov rbx,[rsi+4E8h])
+    __try {
+        uint8_t* const data = *reinterpret_cast<uint8_t* const*>(self + kOffMap);
+        const int num = *reinterpret_cast<const int*>(self + kOffMap + 8);
+        for (int i = 0; data && i < num && i < 4096 && n < kMaxKept; ++i)
+            if (SparseAllocated(self, kOffMap + 0x10, kOffMap + 0x20, i))
+                if (void* const ic = *reinterpret_cast<void* const*>(data + i * 0x60 + 0x50)) icons[n++] = ic;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        n = 0;
+    }
+    // popups first (RemoveFromParent does not touch them)
+    bool unshown[kMaxKept];
+    for (int i = 0; i < n; ++i) unshown[i] = PopupUnshown(icons[i]);
+    // bit 4: a shared reference to each candidate's SObjectWidget before the clear (the clear would free it)
+    static Pin pins[kMaxKept];
+    const bool slate = cls && flag <= 1 && KeepSlate(g_keepMode.load(std::memory_order_relaxed));
+    for (int i = 0; i < n; ++i) {
+        pins[i] = Pin{};
+        if (!slate || !unshown[i] || PtrField(icons[i], kObjClass) != cls) continue;
+        const int why = SlateWhyNot(icons[i], self);
+        if (why != kSlateOk) {
+            CountWhyNot(why);
+            continue;
+        }
+        if (TakePin(icons[i], &pins[i])) ++g_ks.slatePinned;
+        else ++g_ks.slateNoOther;
+    }
+    // every pin not handed to a kept icon goes right after the clear (where stock freed that Slate)
+    auto unpin = [&]() {
+        for (int i = 0; i < n; ++i)
+            if (pins[i].ctrl) {
+                ReleasePin(pins[i]);
+                ++g_ks.slateReleased;
+            }
+    };
+    g_origClear(self);
+    if (!cls || flag > 1) return unpin();
+    bool hooked = false;
+    g_fadeCalls(&hooked);
+    if (!hooked) {  // a loading screen's end could not be seen: nothing is kept (PrepareCollisionBehindLoadingScreen's fade hook)
+        static bool logged = false;
+        if (!logged) Log("[mapkeep] the fade-to-game hook is not in: map icons are not kept");
+        logged = true;
+        return unpin();
+    }
+    if (g_dropSlices || (g_numKept && g_fadeCalls(nullptr) != g_keptFade)) {
+        // stale kept icons still going (a loading screen ended since the last close): this close keeps nothing, as stock,
+        // and drops nothing here (rev P-8: no drop inside a close or a build); the frame ends drop them in slices
+        g_dropSlices = true;
+        return unpin();
+    }
+    DropKind(flag);  // a second close of the same kind without an open between: the older set goes
+    void* const holder = Outermost(self);
+    if (!holder) return unpin();
+    if (!g_testHolderOk) {  // only under /Engine/Transient (a world's package would be pinned across a LoadMap)
+        static int holderState = 0;  // 0 unknown, 1 ok, 2 not
+        static void* holderSeen = nullptr;
+        if (holder != holderSeen) {
+            char hn[128], hc[64];
+            KName(holder, hn, sizeof hn);
+            KName(PtrField(holder, kObjClass), hc, sizeof hc);
+            holderState = !strcmp(hn, "/Engine/Transient") && !strcmp(hc, "Package") ? 1 : 2;
+            holderSeen = holder;
+            Log("[mapkeep] icon holder %s (class %s): %s", hn, hc, holderState == 1 ? "kept icons go there" : "not /Engine/Transient: nothing kept");
+        }
+        if (holderState != 1) {
+            ++g_ks.holderBad;
+            return unpin();
+        }
+    }
+    int keptNow = 0, slateNow = 0;
+    for (int i = 0; i < n; ++i) {
+        int32_t idx = -1;
+        KItem* const it = LiveItem(icons[i], &idx);
+        if (!it || (it->flags & kRootBit) || !unshown[i] || PtrField(icons[i], kObjClass) != cls || g_numKept >= kMaxKept) {
+            ++g_ks.notKept;
+            continue;
+        }
+        const NameId nm = NameOf(icons[i]);
+        bool ok = false;
+        __try {
+            ok = g_rename(icons[i], nullptr, holder, kRenFlags);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            ok = false;
+        }
+        if (!ok) {
+            ++g_ks.renameFail;
+            continue;
+        }
+        const NameId now = NameOf(icons[i]);
+        if (now.index != nm.index || now.number != nm.number) {  // the name was taken in the holder: left to GC, as stock
+            ++g_ks.nameDiff;
+            continue;
+        }
+        _InterlockedOr(reinterpret_cast<volatile long*>(&it->flags), kRootBit);
+        g_kept[g_numKept++] = Kept{icons[i], idx, it->serial, cls, nm, flag, pins[i]};
+        if (pins[i].ctrl) ++slateNow;
+        pins[i] = Pin{};
+        ++g_ks.kept;
+        ++keptNow;
+    }
+    g_keptFade = g_fadeCalls(nullptr);
+    unpin();
+    (void)keptNow;
+    (void)slateNow;
+}
+
+// open: the game's CreateWidget call in UpdateOrCreateMapIcon (owner = the map widget, the icon class, the entry's FName)
+// verify (2): per icon of the build, the compared fields as bytes
+struct VField {
+    const char* child;  // nullptr = the icon itself, "Slot" = its canvas slot
+    const char* prop;
+};
+// The slot's fields (first three) belong to the new canvas slot; the rest is the icon's own state, reset at a hand-out to what a
+// stock-created icon of the class has right after CreateWidget (FreshOf). A bool bit field reads as its whole byte (the size
+// box's bOverride_* flags share one).
+constexpr VField kVFields[] = {{"Slot", "LayoutData"}, {"Slot", "bAutoSize"}, {"Slot", "ZOrder"},
+                               {nullptr, "Visibility"}, {nullptr, "RenderOpacity"}, {nullptr, "RenderTransform"},
+                               {nullptr, "RenderTransformPivot"}, {"map_popup", "Visibility"}, {"map_popup", "RenderTransform"},
+                               {"icon_switcher", "ActiveWidgetIndex"}, {"icon_switcher", "Visibility"},
+                               {"icon_switcher", "RenderTransform"}, {"icon_sizebox", "WidthOverride"},
+                               {"icon_sizebox", "HeightOverride"}, {"icon_sizebox", "MinDesiredWidth"},
+                               {"icon_sizebox", "MinDesiredHeight"}, {"icon_sizebox", "MaxDesiredWidth"},
+                               {"icon_sizebox", "MaxDesiredHeight"}, {"icon_sizebox", "bOverride_WidthOverride"},
+                               {"icon_sizebox", "bOverride_MinDesiredWidth"}, {"icon_sizebox", "bOverride_MaxDesiredWidth"},
+                               {"icon_sizebox", "Visibility"}, {"icon_sizebox", "RenderTransform"},
+                               {"player_sizebox", "RenderTransform"}, {"player_sizebox", "Visibility"},
+                               {"quest_icon_filling", "ColorAndOpacity"}, {"playermarker_icon_filling", "ColorAndOpacity"},
+                               {"Icon", "ColorAndOpacity"}, {"Icon", "RenderTransform"}, {"Icon", "Visibility"},
+                               // the game's native icon class (VModern_MapIconCommonUserWidget): its size state, carried
+                               // from the last open on a kept icon (k2, 12-10: the only differences mode 2 found)
+                               {nullptr, "CurrentIconSize"}, {nullptr, "IconBaseSize"}};
+constexpr int kNumSlotFields = 3;
+constexpr int kNumVFields = sizeof kVFields / sizeof kVFields[0];
+struct VIcon {
+    NameId name;
+    void* obj;
+    void* cls;
+    int child;  // index of its slot in the canvas's Slots
+    uint8_t bytes[kNumVFields][64];
+    int sizes[kNumVFields];
+    // bit 4 verify, read from the Slate widgets (UWidget::IsVisible / IsHovered ask them): per widget of the icon's tree in
+    // TakeWidget order, bit 2i visible, bit 2i+1 hovered; slateN widgets (-1 = not read)
+    uint64_t slateBits;
+    int slateN;
+};
+// one icon's fields (slot fields only when withSlot)
+void SnapIcon(void* ic, VIcon& v, bool withSlot)
+{
+    for (int f = withSlot ? 0 : kNumSlotFields; f < kNumVFields; ++f) {
+        void* const o = !kVFields[f].child ? ic : PtrField(ic, PropOff(ic, kVFields[f].child));
+        int sz = 0;
+        const int off = o ? PropOff(o, kVFields[f].prop, &sz) : -1;
+        if (off < 0 || sz <= 0) {
+            v.sizes[f] = -1;
+            continue;
+        }
+        if (sz > 64) sz = 64;
+        v.sizes[f] = sz;
+        __try {
+            memcpy(v.bytes[f], static_cast<uint8_t*>(o) + off, sz);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            v.sizes[f] = -1;
+        }
+    }
+}
+VIcon g_fresh[4];
+int g_numFresh = 0;
+const VIcon* FreshOf(const void* cls)
+{
+    for (int i = 0; i < g_numFresh; ++i)
+        if (g_fresh[i].cls == cls) return &g_fresh[i];
+    return nullptr;
+}
+void NoteFresh(void* ic, void* cls)
+{
+    // refreshed from every icon the game makes (re-review S3-a: a setting that changes what Initialize computes would
+    // otherwise leave a stale template)
+    int slot = -1;
+    for (int i = 0; i < g_numFresh && slot < 0; ++i)
+        if (g_fresh[i].cls == cls) slot = i;
+    if (slot < 0) {
+        if (g_numFresh >= 4) return;
+        slot = g_numFresh++;
+    }
+    VIcon& v = g_fresh[slot];
+    memset(&v, 0, sizeof v);
+    v.cls = cls;
+    v.obj = nullptr;
+    for (int f = 0; f < kNumSlotFields; ++f) v.sizes[f] = -1;
+    SnapIcon(ic, v, false);
+}
+// the icon's own fields back to a new icon's (the field must exist on both, with the same size)
+void ResetToFresh(void* ic, const VIcon& tpl)
+{
+    for (int f = kNumSlotFields; f < kNumVFields; ++f) {
+        if (tpl.sizes[f] <= 0) continue;
+        void* const o = !kVFields[f].child ? ic : PtrField(ic, PropOff(ic, kVFields[f].child));
+        int sz = 0;
+        const int off = o ? PropOff(o, kVFields[f].prop, &sz) : -1;
+        if (off < 0 || (sz > 64 ? 64 : sz) != tpl.sizes[f]) continue;
+        __try {
+            if (memcmp(static_cast<uint8_t*>(o) + off, tpl.bytes[f], tpl.sizes[f])) {
+                memcpy(static_cast<uint8_t*>(o) + off, tpl.bytes[f], tpl.sizes[f]);
+                ++g_ks.reset;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+}
+// bit 4: what stock does to a new icon's Slate, on the cached tree (see Pin): NativeDestruct of the UserWidgets (parent
+// first, as SObjectWidget::ResetWidget), the reset, then per widget SynchronizeProperties and OnWidgetRebuilt (children
+// first, as TakeWidget_Private's newly-created branch)
+void (*g_testReplay)(void* icon) = nullptr;  // self-test: called for the build half
+void ReplayDestruct(void* icon)
+{
+    if (g_testReplay) return;
+    void* t[kMaxTree];
+    const int n = CollectTree(icon, t, 0, 0);
+    for (int i = n - 1; i >= 0; --i)
+        if (IsUserWidget(t[i])) VCall(t[i], g_vtDestruct);
+}
+void ReplayBuild(void* icon)
+{
+    ++g_ks.slateReplays;
+    if (g_testReplay) return g_testReplay(icon);
+    void* t[kMaxTree];
+    const int n = CollectTree(icon, t, 0, 0);
+    for (int i = 0; i < n; ++i) {  // TakeWidget_Private's newly-created branch, per widget (UWidget::OnWidgetRebuilt is empty)
+        VCall(t[i], g_vtSync);
+        VCall(t[i], g_vtRebuilt);
+    }
+}
+// the add hook (bit 16): the icon's pending build half after AddChildToCanvas (game thread)
+void* AddIconHook(void* canvas, void* content)
+{
+    void* const r = g_origAdd(canvas, content);
+    if (g_numPendBuild && content && IsGt())
+        for (int i = 0; i < g_numPendBuild; ++i)
+            if (g_pendBuild[i] == content) {
+                g_pendBuild[i] = g_pendBuild[--g_numPendBuild];
+                ++g_ks.slateAfterAdd;
+                ReplayBuild(content);
+                break;
+            }
+    return r;
+}
+void* HandOut(void* owner, void* cls, uint64_t name)
+{
+    if (g_dropSlices || (g_numKept && g_fadeCalls(nullptr) != g_keptFade)) {
+        g_dropSlices = true;  // stale: nothing handed out, nothing dropped inside the build (rev P-8); the frame ends drop them
+        return nullptr;
+    }
+    NameId want;
+    memcpy(&want, &name, 8);
+    for (int i = 0; i < g_numKept; ++i) {
+        Kept& k = g_kept[i];
+        if (k.flag != g_listFlag || k.cls != cls || k.name.index != want.index || k.name.number != want.number) continue;
+        KItem* const it = KItemAt(k.index);
+        if (!it || it->object != k.obj || it->serial != k.serial || (it->flags & kBadItem) || PtrField(k.obj, kObjClass) != k.cls) {
+            DropAt(i);
+            return nullptr;
+        }
+        const VIcon* const tpl = FreshOf(cls);
+        if (!tpl) {  // no stock-created icon of this class seen yet: nothing to reset to
+            ++g_ks.noTemplate;
+            return nullptr;
+        }
+        const int to = g_testTreeOff ? g_testTreeOff : PropOff(owner, "WidgetTree");
+        void* const tree = PtrField(owner, to);
+        if (!tree) return nullptr;
+        const char* const dn[3] = {"OnIconHovered", "OnIconUnhovered", "OnIconClicked"};
+        int doff[3];
+        for (int d = 0; d < 3; ++d) {
+            doff[d] = g_testDelegOff[d] ? g_testDelegOff[d] : PropOff(k.obj, dn[d]);
+            if (doff[d] < 0) return nullptr;
+        }
+        bool ok = false;
+        __try {
+            for (int d = 0; d < 3; ++d) *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(k.obj) + doff[d] + 8) = 0;  // InvocationList.Num
+            ok = g_rename(k.obj, nullptr, tree, kRenFlags);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            ok = false;
+        }
+        void* const obj = k.obj;
+        Pin pin = k.pin;
+        Unroot(k);
+        g_kept[i] = g_kept[--g_numKept];
+        if (!ok) {
+            ++g_ks.renameFail;
+            QueueRelease(pin);
+            return nullptr;  // unrooted: the game makes a new one
+        }
+        const NameId got = NameOf(obj);
+        if (got.index != want.index || got.number != want.number) {  // the name is taken in the new tree: stock would differ
+            ++g_ks.nameDiff;
+            __try {
+                g_rename(obj, nullptr, Outermost(owner), kRenFlags);  // out of the tree again, unrooted: GC takes it
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+            QueueRelease(pin);
+            return nullptr;
+        }
+        if (pin.ctrl && GcWidgetOf(obj) != pin.obj) {
+            // the icon has another Slate now (should not happen): releasing ours would run its ResetWidget on the icon again
+            // (NativeDestruct, ReleaseSlateResources of the new tree): freed without the icon when sole, else left alive
+            ++g_ks.slateMiss;
+            const bool freed = FreeStale(pin);
+            if (freed) ++g_ks.slateStaleFreed;
+            static int logged = 0;
+            if (logged++ < 4)
+                Log("[mapkeep] a kept icon has another Slate tree at the hand-out: its old one %s", freed ? "freed" : "left alive");
+            pin = Pin{};
+        }
+        if (pin.ctrl && (!WeakValid(PtrField(owner, g_canvasOff), g_gcWidgetOff - 0x10) || !g_addReady || g_numPendBuild >= kMaxPend)) {
+            // review S2-5: the canvas has no Slate yet, so the add would not take the tree (or the build after the add cannot be
+            // queued): ours goes now (its NativeDestruct is stock's close one, late) and the icon gets stock's fresh build when
+            // the canvas takes it. Nothing is replayed at the hand-out (k4: without the add hook the starting size differed).
+            ++g_ks.slateNoCanvas;
+            ReleasePin(pin);
+            ++g_ks.slateReleased;
+        }
+        if (pin.ctrl) {  // the cached tree: what stock's new Slate would have run; its build half after the game's canvas add
+            ReplayDestruct(obj);
+            ResetToFresh(obj, *tpl);
+            g_pendBuild[g_numPendBuild++] = obj;
+        } else {
+            ResetToFresh(obj, *tpl);  // as stock leaves a new icon before OnIconCreated (S2-2)
+        }
+        if (g_numHanded < 1024) {
+            g_handedPin[g_numHanded] = pin;
+            pin = Pin{};
+            g_handedList[g_numHanded++] = obj;
+        }
+        QueueRelease(pin);
+        ++g_ks.handed;
+        g_usedThisList = true;
+        return obj;
+    }
+    return nullptr;
+}
+void* CreateIconHook(void* owner, void* cls, uint64_t name)
+{
+    if (IsGt() && KeepOn(g_keepMode.load(std::memory_order_relaxed)) && !g_inVerifyFresh && g_listFlag >= 0 && owner == g_listSelf)
+        if (void* const k = HandOut(owner, cls, name)) return k;
+    void* const r = g_origCreate(owner, cls, name);
+    if (r && IsGt()) NoteFresh(r, cls);  // every icon the game makes: the state a new icon has
+    return r;
+}
+
+// each game-thread frame end: kept icons go (unrooted) as soon as a loading screen shows (freeze mode 1: load, fast travel,
+// door, quit to the main menu) or has ended, not only at the next map open
+void KeepFrameEnd()
+{
+    // the key's change (SetMapIconKeep, monitor thread) takes effect here, between frames, never inside a build (k4b: the drop
+    // of 362 kept icons inside a build cost ~35 ms); switched on it waits for the FName pool; switched off, the kept icons go
+    // in slices below
+    const int want = g_keepWant.load(std::memory_order_relaxed);
+    if (want >= 0 && (!KeepOn(want) || g_kpool.load(std::memory_order_acquire) || g_testGt)) {
+        int expect = want;
+        if (g_keepWant.compare_exchange_strong(expect, -1)) {
+            g_keepMode.store(want, std::memory_order_relaxed);
+            if (!KeepOn(want) && g_numKept)
+                Log("[mapkeep] MapIconKeep off: %d kept map icons go, %d per frame", g_numKept, kDropPerFrame);
+        }
+    }
+    int32_t named = 0, mode = 0;
+    const bool screen = (g_numKept || g_numRel) && ReadMenuFreeze(&named, &mode) && mode == 1;
+    if (g_numKept) {
+        if (screen) DropAll("a loading screen began");  // behind the screen: all at once
+        else if (!g_dropSlices && g_fadeCalls(nullptr) != g_keptFade) {
+            g_dropSlices = true;
+            Log("[mapkeep] a loading screen ended since the close: %d kept map icons go, %d per frame", g_numKept, kDropPerFrame);
+        }
+    }
+    // switched off: the kept icons go a few per frame, each renamed to a free name as every drop (smoke s1: dropped without the
+    // rename, their names stayed taken in the holder until the next garbage collection and the next closes kept nothing); still
+    // rooted until their turn; switched on again meanwhile, the rest stay kept
+    if (g_numKept && (g_dropSlices || !KeepOn(g_keepMode.load(std::memory_order_relaxed))))
+        for (int n = 0; n < kDropPerFrame && g_numKept; ++n) DropAt(g_numKept - 1);
+    if (!g_numKept) g_dropSlices = false;
+    // bit 4: released Slate trees of dropped icons, a few per frame (stock's teardown, spread); all at once behind a screen
+    if (g_numRel) ReleaseQueued(screen ? g_numRel : kRelPerFrame);
+}
+// ClearHook's stock path: at a map close (called from NativeDestruct) the icons are kept after the game's clear
+bool KeepAtClose(uint8_t* self, const void* ret)
+{
+    if (!g_keepReady || !KeepOn(g_keepMode.load(std::memory_order_relaxed)) || ret != g_destructRet) return false;
+    const int fl = FlagOf(self);
+    if (fl < 0) return false;
+    KeepClear(self, static_cast<uint8_t>(fl));
+    return true;
+}
+// every list the game builds runs through here (g_origLoop while MapIconKeep is installed)
+void KeepLoop(uint8_t* self, TArr* arr, uint8_t flag)
+{
+    if (!IsGt()) return g_realLoop(self, arr, flag);
+    const int pf = g_listFlag;
+    uint8_t* const ps = g_listSelf;
+    const bool pu = g_usedThisList;
+    g_listFlag = flag;
+    g_listSelf = self;
+    if (!g_inVerifyFresh) {
+        NoteFlag(self, flag);
+        if (pf < 0) g_numHanded = 0;  // outermost list only (a nested one must not lose the outer one's held Slate)
+    }
+    g_usedThisList = false;
+    g_realLoop(self, arr, flag);
+    const bool used = g_usedThisList;
+    g_listFlag = pf;
+    g_listSelf = ps;
+    g_usedThisList = pu;
+    if (g_inVerifyFresh) return;
+    // bit 16: a handed-out icon the game did not add (cannot happen in UpdateOrCreateMapIcon): its build half now
+    if (pf < 0)
+        while (g_numPendBuild) {
+            ++g_ks.slateLateBuild;
+            ReplayBuild(g_pendBuild[--g_numPendBuild]);
+        }
+    // bit 4: the handed-out icons' cached Slate is in the canvas now; our reference goes
+    for (int h = 0; h < g_numHanded; ++h) {
+        Pin& hp = g_handedPin[h];
+        if (!hp.ctrl) continue;
+        if (GcWidgetOf(g_handedList[h]) == hp.obj) {
+            ++g_ks.slateHit;
+            if (*reinterpret_cast<volatile long*>(hp.ctrl + 8) == 1) ++g_ks.slateSole;  // nothing else holds it (no canvas Slate)
+            ReleasePin(hp);
+            ++g_ks.slateReleased;
+        } else {
+            ++g_ks.slateMiss;  // rebuilt by someone: releasing ours would destruct the icon again (review S3-14: FreeStale)
+            const bool freed = FreeStale(hp);
+            if (freed) ++g_ks.slateStaleFreed;
+            static int logged = 0;
+            if (logged++ < 4)
+                Log("[mapkeep] a handed-out icon has another Slate tree after the build: its old one %s", freed ? "freed" : "left alive");
+            hp = Pin{};
+        }
+    }
+    // (the key switched off is applied at the frame end: KeepFrameEnd, which also drops what is kept then, in slices)
+    const int before = g_numKept;
+    if (KeepOn(g_keepMode.load(std::memory_order_relaxed)) && !g_dropSlices)
+        DropKind(flag);  // the open's build of this kind took what it needed: the rest is what stock's clear dropped
+    (void)before;
+    (void)used;
+    (void)arr;
+}
+
 void ClearHook(uint8_t* self)
 {
     if (!IsGt() || g_inFlush) return g_origClear(self);
     const int mode = EffMode();
     if (!mode) {
         if (Outstanding()) DrainAll();  // stock order: kept work first
+        if (KeepAtClose(self, _ReturnAddress())) return;  // MapIconKeep: the game's clear, then its icons kept
         return g_origClear(self);
     }
     const int i = FindPend(self);
@@ -593,10 +1796,13 @@ void ClearHook(uint8_t* self)
     if ((mode & 4) && g_window && w->clean && ReuseGuards(self)) {
         w->clearPending = true;
         ++g_rs.held;
+        MS_EV("clear HELD");
         return;
     }
+    MS_EV("clear RUN");
     if ((mode & 4) && w->clean) ++g_rs.fbGuard;
     w->clean = false;
+    if (KeepAtClose(self, _ReturnAddress())) return;  // MapIconKeep: the game's clear, then its icons kept
     g_origClear(self);
 }
 
@@ -621,7 +1827,14 @@ void LoopHook(uint8_t* self, TArr* arr, uint8_t flag)
         ws->clearPending = false;
         if ((mode & 4) && thunkCopy) {
             if (ws->flag != flag) ++g_rs.fbFlag;  // M-S1: icons made for the other kind of map are never kept
-            else if (TryReuse(self, arr)) return;  // the icons stay (clean), with the new entries
+            else if (TryReuse(self, arr)) {  // the icons stay (clean), with the new entries
+                MS_EV("list REUSED");
+                return;
+            }
+            MS_EV("list not reused (count %llu holes %llu entry %llu flag %llu disc %llu prop %llu)",
+                  static_cast<unsigned long long>(g_rs.fbCount), static_cast<unsigned long long>(g_rs.fbHole),
+                  static_cast<unsigned long long>(g_rs.fbEntry), static_cast<unsigned long long>(g_rs.fbFlag),
+                  static_cast<unsigned long long>(g_rs.fbDiscover), static_cast<unsigned long long>(g_rs.propMismatch));
         }
         ++g_rs.heldRun;
         ws->clean = false;
@@ -642,8 +1855,10 @@ void LoopHook(uint8_t* self, TArr* arr, uint8_t flag)
             return;
         }
         ++g_st.kept;
+        MS_EV("list KEPT");
         return;
     }
+    MS_EV("list RUN");
     if (mode & 1) ++g_st.notKept;
     ++g_inFlush;
     g_origLoop(self, arr, flag);
@@ -653,6 +1868,7 @@ void LoopHook(uint8_t* self, TArr* arr, uint8_t flag)
 
 void SizeHook(uint8_t* self)
 {
+    MS_EV("size%s", g_inFlush ? " (in our run)" : "");
     const int mode = IsGt() && !g_inFlush ? EffMode() : 0;
     if (!mode && IsGt() && !g_inFlush && Outstanding()) DrainAll();
     if (mode) {
@@ -1020,6 +2236,7 @@ bool Discover(const GameModule& game, Sites* s)
 int PatchTables(const Sites& s)
 {
     int n = 0, id = 100;
+    g_mapIdEnd = 100 + s.tables[0].count;
     for (int ti = 0; ti < 3; ++ti) {
         const NativeTable& t = s.tables[ti];
         uint8_t* const stubs = AllocNearGame(static_cast<size_t>(t.count) * 128);
@@ -1048,6 +2265,157 @@ int PatchTables(const Sites& s)
 }
 
 bool g_installed = false;
+// MapIconKeep's sites: UObject::Rename (its own prologue up to the REN flags / outer / name moves and the null-outer test);
+// UpdateOrCreateMapIcon's CreateWidget call (+0x11F: owner rsi, class rbx = [rsi+4E8h], name rdi; the result checked for null);
+// the one call of ClearAllMapIcons (in the map widget's NativeDestruct: its return address marks a close).
+constexpr char kRenameBytes[] =
+    "40 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 E1 48 81 EC C8 00 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 45 07 "
+    "48 8D 1D ?? ?? ?? ?? 45 8B F1 49 8B F0 4C 8B E2 48 8B F9 4D 85 C0 0F 84";
+constexpr char kCreateSite[] = "4C 8B C7 48 8B D3 48 8B CE E8 ?? ?? ?? ?? 33 FF 48 8B D8 48 85 C0 74";
+constexpr size_t kCreateSiteAt = 0x116, kCreateCallIn = 9;
+constexpr char kIconClassLoad[] = "48 8B 9E E8 04 00 00";
+// bit 4's engine sites: UWidget::GetCachedWidget (cmp [rcx+MyGCWidget],0 ... mov rax,[rcx+MyGCWidget+8]); the tail of
+// UWidget::TakeWidget_Private (newly created: call [rax+SynchronizeProperties]; call [rax+OnWidgetRebuilt]); SObjectWidget::
+// ResetWidget (call [rax+NativeDestruct]; mov dl,1; call [rax+ReleaseSlateResources]; WidgetObject = null)
+constexpr char kGetCachedBytes[] =
+    "40 53 48 83 EC 20 48 83 B9 ?? ?? 00 00 00 48 8B DA 4C 8B C9 0F 84 ?? ?? ?? ?? 48 8B 81 ?? ?? 00 00 48 85 C0 0F 84";
+constexpr char kTakeTailBytes[] = "48 8B 06 48 8B CE FF 90 ?? ?? 00 00 48 8B 06 48 8B CE FF 90 ?? ?? 00 00 48 8B 4D ?? 48 8B 45";
+constexpr char kResetBytes[] =
+    "48 8B 8B ?? ?? 00 00 48 8B 01 FF 90 ?? ?? 00 00 48 8B 8B ?? ?? 00 00 B2 01 48 8B 01 FF 90 ?? ?? 00 00 48 C7 83 ?? ?? 00 00 00 00 00 00";
+// the three offsets, or why not
+const char* FindSlateOffsets(const GameModule& game, int* gc, int* sync, int* rebuilt, int* destruct, int* wobj)
+{
+    const auto g = FindAll(game.text, ParsePattern(kGetCachedBytes));
+    if (g.size() != 1) return "UWidget::GetCachedWidget";
+    int32_t a, b;
+    memcpy(&a, g[0] + 9, 4);
+    memcpy(&b, g[0] + 29, 4);
+    if (a < 0x40 || a > 0x400 || b != a + 8) return "UWidget::MyGCWidget's offset";
+    const auto t = FindAll(game.text, ParsePattern(kTakeTailBytes));
+    if (t.size() != 1) return "UWidget::TakeWidget_Private's tail";
+    int32_t sy, rb;
+    memcpy(&sy, t[0] + 8, 4);
+    memcpy(&rb, t[0] + 20, 4);
+    const auto r = FindAll(game.text, ParsePattern(kResetBytes));
+    if (r.size() != 1) return "SObjectWidget::ResetWidget";
+    int32_t de, w1, w2, w3;
+    memcpy(&de, r[0] + 12, 4);
+    memcpy(&w1, r[0] + 3, 4);
+    memcpy(&w2, r[0] + 19, 4);
+    memcpy(&w3, r[0] + 37, 4);
+    if (w1 != w2 || w1 != w3 || w1 < 0x100 || w1 > 0x800 || (w1 & 7)) return "SObjectWidget::WidgetObject's offset";
+    for (const int32_t v : {sy, rb, de})
+        if (v < 0x100 || v > 0x800 || (v & 7)) return "a widget vtable slot";
+    if (sy == rb || sy == de || rb == de) return "distinct widget vtable slots";
+    *gc = a, *sync = sy, *rebuilt = rb, *destruct = de, *wobj = w1;
+    return nullptr;
+}
+// bit 16: the AddChildToCanvas call right after UpdateOrCreateMapIcon's CreateWidget call (between them only the IsA check):
+// mov rcx,[rsi+canvas]; mov rdx,rbx; mov [rbp+x],rbx; call AddChildToCanvas
+constexpr char kAddCallBytes[] = "48 8B 8E ?? ?? 00 00 48 8B D3 48 89 5D ?? E8";
+uint8_t* FindAddCall(const GameModule& game, uint8_t* createSite, int* canvasOff)
+{
+    if (!createSite) return nullptr;
+    const Pattern pat = ParsePattern(kAddCallBytes);
+    uint8_t* hit = nullptr;
+    for (uint8_t* p = createSite + 5; p < createSite + 0x80; ++p)
+        if (game.text.Contains(p + 20) && MatchesAt(p, pat)) {
+            if (hit) return nullptr;  // two: not the code we know
+            hit = p;
+        }
+    if (!hit) return nullptr;
+    int32_t c;
+    memcpy(&c, hit + 3, 4);
+    if (c != 0x4D0) return nullptr;  // the canvas the hand-out's Slate check reads (and the lab verify)
+    *canvasOff = c;
+    return hit + 14;
+}
+std::atomic<bool> g_keepWanted{false};
+uint8_t* g_keepSingle = nullptr;  // UpdateOrCreateMapIcon, taken before the call sites are written
+const char* FindKeep(const GameModule& game, const Sites& s, uint8_t** rename, uint8_t** site, uint8_t** destructRet)
+{
+    const auto rn = FindAll(game.text, ParsePattern(kRenameBytes));
+    if (rn.size() != 1) return "UObject::Rename";
+    *rename = rn[0];
+    // UpdateOrCreateMapIcon: read before InstallOn redirects that call to its notification stub (k1, 12-10: read after it,
+    // the search looked at the stub and the key was not installed)
+    uint8_t* const single = g_keepSingle ? g_keepSingle : s.calls[0] ? RipTarget(s.calls[0], 1, 5) : nullptr;
+    if (!single || !game.text.Contains(single + kCreateSiteAt + 0x20) || !MatchesAt(single + kCreateSiteAt, ParsePattern(kCreateSite)))
+        return "UpdateOrCreateMapIcon's CreateWidget call";
+    bool cls = false;
+    const auto load = ParsePattern(kIconClassLoad);
+    for (uint8_t* q = single; q < single + kCreateSiteAt && !cls; ++q) cls = MatchesAt(q, load);
+    if (!cls) return "UpdateOrCreateMapIcon's icon class load (+0x4E8)";
+    *site = single + kCreateSiteAt + kCreateCallIn;
+    if (!game.text.Contains(RipTarget(*site, 1, 5))) return "CreateWidget";
+    int n = 0;
+    for (uint8_t* q = game.text.begin; q + 5 <= game.text.end; ++q)
+        if (*q == 0xE8 && RipTarget(q, 1, 5) == s.clear) {
+            *destructRet = q + 5;
+            ++n;
+        }
+    return n == 1 ? nullptr : "the one call of ClearAllMapIcons";
+}
+void InstallKeep(const GameModule& game, const Sites& s)
+{
+    if (!g_keepWanted.load()) return;
+    uint8_t *rename = nullptr, *site = nullptr, *ret = nullptr;
+    if (const char* miss = FindKeep(game, s, &rename, &site, &ret)) {
+        Log("[mapkeep] MapIconKeep: %s not found: not installed", miss);
+        return;
+    }
+    g_objArray = FindObjectArrayFromDtor();
+    uint8_t* const stub = AllocNearGame(64);
+    if (!g_objArray || !stub) {
+        Log("[mapkeep] MapIconKeep: %s: not installed", g_objArray ? "no memory near the game's code" : "GUObjectArray not found");
+        return;
+    }
+    BuildAbsJmp(stub, reinterpret_cast<const void*>(&CreateIconHook));
+    DWORD old;
+    VirtualProtect(stub, 64, PAGE_EXECUTE_READ, &old);
+    FlushInstructionCache(GetCurrentProcess(), stub, 64);
+    g_rename = reinterpret_cast<RenameFn>(rename);
+    g_origCreate = reinterpret_cast<CreateFn>(RipTarget(site, 1, 5));
+    g_destructRet = ret;
+    g_realLoop = g_origLoop;
+    g_origLoop = &KeepLoop;
+    if (!PatchCall(site, stub)) {
+        g_origLoop = g_realLoop;
+        Log("[mapkeep] MapIconKeep: the CreateWidget call could not be written: not installed");
+        return;
+    }
+    g_keepReady = true;
+    Log("[mapkeep] MapIconKeep installed: Rename exe+0x%llX, CreateWidget call exe+0x%llX, close return exe+0x%llX",
+        static_cast<unsigned long long>(rename - game.base), static_cast<unsigned long long>(site - game.base),
+        static_cast<unsigned long long>(ret - game.base));
+    int gc = 0, sy = 0, rb = 0, de = 0, wo = 0;
+    if (const char* miss = FindSlateOffsets(game, &gc, &sy, &rb, &de, &wo)) {
+        Log("[mapkeep] MapIconKeep: %s not found: kept icons keep no Slate tree (each gets a new one, as stock)", miss);
+    } else if (!g_processEvent) {
+        Log("[mapkeep] MapIconKeep: ProcessEvent not found: kept icons keep no Slate tree (each gets a new one, as stock)");
+    } else {
+        g_gcWidgetOff = gc, g_vtSync = sy, g_vtRebuilt = rb, g_vtDestruct = de, g_wobjOff = wo;
+        g_slateReady = true;
+        int co = 0;
+        uint8_t* const add = FindAddCall(game, site, &co);
+        uint8_t* const stub2 = add ? AllocNearGame(64) : nullptr;
+        if (add && stub2 && add[0] == 0xE8) {
+            BuildAbsJmp(stub2, reinterpret_cast<const void*>(&AddIconHook));
+            DWORD o2;
+            VirtualProtect(stub2, 64, PAGE_EXECUTE_READ, &o2);
+            FlushInstructionCache(GetCurrentProcess(), stub2, 64);
+            g_origAdd = reinterpret_cast<AddFn>(RipTarget(add, 1, 5));
+            g_canvasOff = co;
+            g_addReady = PatchCall(add, stub2);
+        }
+        if (!g_addReady)
+            Log("[mapkeep] MapIconKeep: the map's AddChildToCanvas call not found: kept icons keep no Slate tree (each gets a new one, as stock)");
+        else Log("[mapkeep] MapIconKeep: kept icons keep their Slate tree (rebuild replayed after the canvas add exe+0x%llX)",
+                 static_cast<unsigned long long>(add - game.base));
+        if (g_addReady) Log("[mapkeep] MapIconKeep Slate offsets: MyGCWidget +0x%X, vtable SynchronizeProperties +0x%X, OnWidgetRebuilt "
+            "+0x%X, NativeDestruct +0x%X", gc, sy, rb, de);
+    }
+}
 bool InstallOn(const GameModule& game, const Sites& s)
 {
     constexpr size_t kSlot = 192;
@@ -1057,6 +2425,7 @@ bool InstallOn(const GameModule& game, const Sites& s)
         Log("[mapspread] MapPopupSpread: no memory near the game's code: not installed");
         return false;
     }
+    g_keepSingle = s.calls[0] ? RipTarget(s.calls[0], 1, 5) : nullptr;  // MapIconKeep: before the call is redirected
     g_free = reinterpret_cast<FreeFn>(s.free);
     g_copyEntry = reinterpret_cast<CopyFn>(s.copy);
     g_rehash = reinterpret_cast<RehashFn>(s.rehash);
@@ -1104,6 +2473,7 @@ bool InstallOn(const GameModule& game, const Sites& s)
         return false;
     }
     g_installed = true;
+    InstallKeep(game, s);
     int mapWrapped = 0;
     for (int i = 0; i < s.tables[0].count; ++i) mapWrapped += WrapEntry(0, i, s.mapAudited);
     Log("[mapspread] MapPopupSpread installed: UpdateOrCreateMapIcons exe+0x%llX, ClearAllMapIcons exe+0x%llX, %zu code sites, "
@@ -1122,7 +2492,11 @@ bool g_offForGood = false;  // installed but switched off (a write failed or Pro
 // Start-up only (the native tables must be patched before the classes register them). mode 0 = not installed.
 bool InstallMapPopupSpread(bool beforeGameCode, int mode, bool pacingHooked)
 {
-    if (!mode) { Log("[mapspread] MapPopupSpread off in OblivionPerfFix.ini (takes a restart to switch on)"); return false; }
+    if (!mode) {
+        Log("[mapspread] MapPopupSpread off in OblivionPerfFix.ini (takes a restart to switch on)");
+        if (g_keepWanted.load()) Log("[mapkeep] MapIconKeep not installed: it needs MapPopupSpread != 0");
+        return false;
+    }
     if (!beforeGameCode) { Log("[mapspread] MapPopupSpread: start-up only (loaded late here), not installed"); return false; }
     if (!pacingHooked) { Log("[mapspread] MapPopupSpread: NpcCreationPacing's frame hooks are not installed: not installed"); return false; }
     Sites s;
@@ -1145,7 +2519,49 @@ void SetMapPopupSpread(int mode)
     if (!g_installed || g_offForGood || g_peFailed) return;
     mode = Clean(mode);
     const int was = g_mode.exchange(mode, std::memory_order_relaxed);
-    if (was != mode) Log("[mapspread] MapPopupSpread=%d (drop %s, reuse %s)", mode, (mode & 1) ? "on" : "off", (mode & 4) ? "on" : "off");
+    if (was != mode)
+        Log("[mapspread] MapPopupSpread=%d (drop %s, reuse %s, once %s)", mode, (mode & 1) ? "on" : "off", (mode & 4) ? "on" : "off",
+            (mode & 20) == 20 ? "on" : (mode & 16) ? "needs reuse (4)" : "off");
+}
+
+// MapIconKeep's internal mode from the ini value. Public: 0 off, any other value = 21 (keep + the kept icons keep their Slate
+// tree + its rebuild after the canvas add). Lab: the same 1 = 21; other values are the bits (2 verify, 3 = step 1 alone, 4 Slate,
+// 8 one Blueprint dump, masked out here); 16 is implied by 4 (no replay at the hand-out any more)
+int MapIconKeepMode(int raw)
+{
+    return raw ? 21 : 0;
+}
+
+// MapIconKeep: installed at start-up only when != 0 (with MapPopupSpread), then live; the monitor calls this about once a second.
+// A change is applied at the next frame end (KeepFrameEnd).
+void SetMapIconKeep(int raw)
+{
+    const int mode = MapIconKeepMode(raw);
+    if (!g_installed) g_keepWanted.store(KeepOn(mode));
+    if (g_keepReady && KeepOn(mode) && !g_kpool.load() && g_kpoolTries < 5) {
+        const uint8_t* const pool = FindFNamePool(Game());  // core/mem.cpp: the shared scan (S-103)
+        ++g_kpoolTries;
+        g_kpool.store(pool, std::memory_order_release);
+        if (pool) Log("[mapkeep] FName pool at exe+0x%X", static_cast<unsigned>(pool - Game().base));
+        else if (g_kpoolTries < 5) Log("[mapkeep] FName pool not found (try %d of 5): map icons are not kept yet", g_kpoolTries);
+        else Log("[mapkeep] FName pool not found (5 tries): MapIconKeep stays off");
+    }
+    static int last = 0;
+    if (mode == last) return;
+    last = mode;
+    g_keepWant.store(mode, std::memory_order_relaxed);
+    Log("[mapkeep] MapIconKeep %d (mode %d, from the next frame end)%s", raw, mode,
+        g_installed && !g_keepReady && KeepOn(mode) ? " (not installed: takes a restart)"
+        : g_keepReady && (mode & 4) && !(g_slateReady && g_addReady) ? " (kept icons keep no Slate tree: not found at start-up)"
+                                                                      : "");
+}
+void SetMapOnceShapeGuard(int on)
+{
+    (void)on;
+}
+void SetMapOnceQuiet(int mask)
+{
+    (void)mask;
 }
 
 // NpcCreationPacing's FrameRun (game thread): begin = its main pairing run starts (kept work allowed), end = it ended:
@@ -1156,8 +2572,10 @@ void MapPopupSpreadPairing(bool begin)
     if (begin) {
         g_runMode = g_mode.load(std::memory_order_relaxed);  // one mode for the whole run
         g_window = true;
+        MS_EV("win begin");
         return;
     }
+    MS_EV("win end pend %d held %d", g_numPend, ClearHeld());
     g_window = false;
     RunHeldClears();
     if (g_numPend) FlushAll();
@@ -1173,9 +2591,11 @@ void MapPopupSpreadPostTick()
     FlushAll();
 }
 
-void MapPopupSpreadFrameEnd(uint64_t)
+void MapPopupSpreadFrameEnd(uint64_t frame)
 {
     if (!g_installed) return;
+    g_frame = frame;
+    KeepFrameEnd();
     RunHeldClears();
     if (g_numPend) {
         g_st.late += static_cast<uint64_t>(g_numPend);
@@ -1185,6 +2605,22 @@ void MapPopupSpreadFrameEnd(uint64_t)
 
 void LogMapPopupSpreadStats()
 {
+    static uint64_t keepLogged = 0;  // rev P-3: the [mapkeep] lines only when something changed
+    const uint64_t keepSum = g_ks.closes + g_ks.handed + g_ks.dropped + g_ks.slateReleased + g_ks.slatePinned;
+    const bool keepNew = keepSum != keepLogged;
+    keepLogged = keepSum;
+    if (keepNew && (g_ks.closes || g_ks.handed))
+        Log("[mapkeep] map closes %llu: icons kept %llu, not kept %llu, handed out %llu, dropped %llu, rename failed %llu, name taken "
+            "%llu, fields reset %llu, no template %llu, holder refused %llu; %d kept now",
+            g_ks.closes, g_ks.kept, g_ks.notKept, g_ks.handed, g_ks.dropped, g_ks.renameFail, g_ks.nameDiff, g_ks.reset, g_ks.noTemplate,
+            g_ks.holderBad, g_numKept);
+    if (keepNew && (g_ks.slatePinned || g_ks.slateReplays || g_ks.slateReleased))
+        Log("[mapkeep] kept Slate trees: held at close %llu, not held: hovered %llu, focused %llu, pressed %llu, bindings %llu, other "
+            "%llu; rebuilt after the canvas add %llu (late %llu), cache hits %llu, misses %llu; released %llu (%d waiting); no canvas "
+            "Slate at the hand-out %llu, stale freed %llu",
+            g_ks.slatePinned, g_ks.slateNoHover, g_ks.slateNoFocus, g_ks.slateNoPress, g_ks.slateNoBind, g_ks.slateNoOther,
+            g_ks.slateAfterAdd, g_ks.slateLateBuild, g_ks.slateHit, g_ks.slateMiss, g_ks.slateReleased, g_numRel, g_ks.slateNoCanvas,
+            g_ks.slateStaleFreed);
     if (!g_installed || !(g_st.kept | g_st.notKept | g_rs.held)) return;
     static uint64_t logged = ~0ull;
     const uint64_t n = g_st.kept + g_st.notKept + g_rs.held;
@@ -1193,7 +2629,7 @@ void LogMapPopupSpreadStats()
     Log("[mapspread] MapPopupSpread mode %d (since start): lists kept %llu, dropped %llu (%llu icons never built), run later %llu "
         "(%llu icons, %.1f ms), not kept %llu, size passes kept %llu (zoom restored %llu), late %llu; reuse: clears held %llu, "
         "lists reused %llu (%llu icons), held clears run %llu; not reused: count %llu, holes %llu, entry differs %llu, map kind "
-        "%llu, discovery %llu, guards %llu, Properties not matching %llu",
+        "%llu, discovery %llu, guards %llu, Properties not matching %llu; once: quiet reads %llu, null hover events %llu",
         g_mode.load(), static_cast<unsigned long long>(g_st.kept), static_cast<unsigned long long>(g_st.dropped),
         static_cast<unsigned long long>(g_st.droppedEntries), static_cast<unsigned long long>(g_st.flushed),
         static_cast<unsigned long long>(g_st.flushedEntries), g_st.flushUs / 1000.0, static_cast<unsigned long long>(g_st.notKept),
@@ -1203,7 +2639,8 @@ void LogMapPopupSpreadStats()
         static_cast<unsigned long long>(g_rs.heldRun), static_cast<unsigned long long>(g_rs.fbCount),
         static_cast<unsigned long long>(g_rs.fbHole), static_cast<unsigned long long>(g_rs.fbEntry),
         static_cast<unsigned long long>(g_rs.fbFlag), static_cast<unsigned long long>(g_rs.fbDiscover),
-        static_cast<unsigned long long>(g_rs.fbGuard), static_cast<unsigned long long>(g_rs.propMismatch));
+        static_cast<unsigned long long>(g_rs.fbGuard), static_cast<unsigned long long>(g_rs.propMismatch),
+        static_cast<unsigned long long>(g_rs.onceQuiet), static_cast<unsigned long long>(g_rs.onceHoverNull));
 }
 
 // ---- self-test ----
@@ -1463,6 +2900,245 @@ int MapSpreadTestLogic()
         ClearHook(map);
         check(t_clears == 1);
         MapPopupSpreadPairing(false);
+        // 14 (maponce): a once-quiet reader (GetPlayerPosition, id 6) in a frame between the build and the clear: mode 4 does
+        // not hold (as before), mode 20 holds and reuses; a reader that is not in the set (UpdatePlayerMarkerPosition, id 7) still
+        // disturbs in mode 20; a quiet reader while a clear is held runs the held clear first (it would see no icons in stock)
+        for (const int m : {4, 20}) {
+            buildMap();
+            memcpy(icons[0] + 0x3A8, keys, 0x50);
+            memcpy(icons[1] + 0x3A8, keys + 0x60, 0x50);
+            g_mode.store(m);
+            MapPopupSpreadPairing(true);
+            MarkBuilt(map, 1);
+            MapPopupSpreadPairing(false);
+            PreCall(map, 6, nullptr);  // the frame between
+            MapPopupSpreadPairing(true);
+            t_clears = t_loops = t_rehash = 0;
+            ClearHook(map);
+            LoopHook(map, &l, 1);
+            MapPopupSpreadPairing(false);
+            check(m == 4 ? (t_clears == 1 && t_loops == 1 && t_rehash == 0) : (t_clears == 0 && t_loops == 0 && t_rehash == 1));
+        }
+        {
+            buildMap();
+            memcpy(icons[0] + 0x3A8, keys, 0x50);
+            memcpy(icons[1] + 0x3A8, keys + 0x60, 0x50);
+            g_mode.store(20);
+            MapPopupSpreadPairing(true);
+            MarkBuilt(map, 1);
+            MapPopupSpreadPairing(false);
+            PreCall(map, 7, nullptr);  // UpdatePlayerMarkerPosition: not in the set
+            MapPopupSpreadPairing(true);
+            t_clears = t_loops = 0;
+            ClearHook(map);
+            LoopHook(map, &l, 1);
+            MapPopupSpreadPairing(false);
+            const bool hoverDisturbs = t_clears == 1 && t_loops == 1;
+            MapPopupSpreadPairing(true);
+            MarkBuilt(map, 1);
+            t_clears = 0;
+            ClearHook(map);            // held
+            PreCall(map, 6, nullptr);  // a quiet reader while the clear is held: the clear runs first
+            const bool heldRan = t_clears == 1;
+            MapPopupSpreadPairing(false);
+            check(hoverDisturbs && heldRan && OnceQuietId(2) && OnceQuietId(6) && OnceQuietId(10) && !OnceQuietId(7) &&
+                  !OnceQuietId(150));
+        }
+        // 15 (maponce): per widget in mode 20: a non-quiet native of another map widget (id 150 inside the map table) leaves this
+        // widget clean (held + reused); an icon or filter native (id 170, past the map table) disturbs every widget, as before
+        {
+            const int savedEnd = g_mapIdEnd;
+            g_mapIdEnd = 165;
+            alignas(16) static uint8_t other[0x700];
+            memset(other, 0, sizeof other);
+            int got[2] = {0, 0};
+            for (int k = 0; k < 2; ++k) {
+                buildMap();
+                memcpy(icons[0] + 0x3A8, keys, 0x50);
+                memcpy(icons[1] + 0x3A8, keys + 0x60, 0x50);
+                g_numWs = 0;
+                g_mode.store(20);
+                MapPopupSpreadPairing(true);
+                MarkBuilt(map, 1);
+                MarkBuilt(other, 1);
+                MapPopupSpreadPairing(false);
+                PreCall(other, k == 0 ? 150 : 170, nullptr);
+                MapPopupSpreadPairing(true);
+                t_clears = t_loops = 0;
+                ClearHook(map);
+                LoopHook(map, &l, 1);
+                MapPopupSpreadPairing(false);
+                got[k] = t_clears * 10 + t_loops;
+            }
+            g_mapIdEnd = savedEnd;
+            check(got[0] == 0 && got[1] == 11 && MapWidgetId(2) && MapWidgetId(10) && !MapWidgetId(11) && !MapWidgetId(99));
+        }
+        // 16 (maponce): a map hover event (OnCursorHoverIcon of WBP_Modern_MapWidget_C, 1 parameter of 8 bytes) with a null icon
+        // between the build and the clear keeps the widget clean in mode 20 (held + reused); with an icon it disturbs; mode 4
+        // treats it as any event (disturbs); the same name owned by another class, or with another signature, is an ordinary event
+        {
+            const NameId savedHover0 = g_nameHover[0], savedCls = g_nameMapClass, savedUb = g_nameUbergraph,
+                         savedIcon = g_nameIconClass;
+            const bool savedShapeLogged = g_hoverShapeLogged;
+            g_nameUbergraph = NameId{0x7105, 0};
+            g_nameIconClass = NameId{0x7106, 0};
+            const int savedNumPe = g_numPe;
+            const PeFn savedOrig = g_origPe;
+            g_nameHover[0] = NameId{0x7101, 0};
+            g_nameMapClass = NameId{0x7102, 0};
+            g_numPe = 0;
+            g_origPe = [](void*, void*, void*) {};
+            alignas(16) static uint8_t fnObj[3][0x100], clsObj[2][0x40];
+            memset(fnObj, 0, sizeof fnObj);
+            memset(clsObj, 0, sizeof clsObj);
+            memcpy(clsObj[0] + kObjName, &g_nameMapClass, sizeof(NameId));
+            const NameId otherCls{0x7103, 0};
+            memcpy(clsObj[1] + kObjName, &otherCls, sizeof(NameId));
+            for (int f = 0; f < 3; ++f) {
+                memcpy(fnObj[f] + kObjName, &g_nameHover[0], sizeof(NameId));
+                const void* o = clsObj[f == 1 ? 1 : 0];
+                memcpy(fnObj[f] + kObjOuter, &o, 8);
+                fnObj[f][kFnNumParms] = 1;
+                const uint16_t sz = f == 2 ? 16 : 8;
+                memcpy(fnObj[f] + kFnParmsSize, &sz, 2);
+            }
+            // the audited Blueprint shape (S2-2): event script (36 bytes) and the ubergraph's cast at N = 10
+            alignas(16) static uint8_t evScript[36], ubScript[120], ubObj[0x100], iconClsObj[0x40];
+            static uint8_t paramProp[8], boolProp[8];
+            memset(evScript, 0, sizeof evScript);
+            memset(ubScript, 0, sizeof ubScript);
+            memset(ubObj, 0, sizeof ubObj);
+            memset(iconClsObj, 0, sizeof iconClsObj);
+            auto putPtr = [](uint8_t* at, const void* v) { memcpy(at, &v, 8); };
+            const int nUb = 10;
+            evScript[0] = 0x64;
+            putPtr(evScript + 1, paramProp);
+            evScript[9] = 0x00;
+            evScript[18] = 0x46;
+            putPtr(evScript + 19, ubObj);
+            evScript[27] = 0x1D;
+            memcpy(evScript + 28, &nUb, 4);
+            evScript[32] = 0x16;
+            evScript[33] = 0x04;
+            evScript[34] = 0x0B;
+            evScript[35] = 0x53;
+            ubScript[0] = 0x4C;
+            ubScript[5] = 0x4E;
+            uint8_t* const cu = ubScript + nUb;
+            cu[0] = 0x0F;
+            cu[9] = 0x00;
+            cu[18] = 0x2E;
+            putPtr(cu + 19, iconClsObj);
+            cu[27] = 0x00;
+            putPtr(cu + 28, paramProp);
+            cu[36] = 0x0F;           // Let: its property operand (cu + 37) null, as in the game
+            cu[45] = 0x00;
+            putPtr(cu + 46, boolProp);  // its destination: the bool PopExecutionFlowIfNot reads
+            putPtr(cu + 10, iconClsObj);  // the cast's destination variable (any non-null pointer here)
+            cu[54] = 0x38;
+            cu[55] = 0x01;
+            cu[56] = 0x00;
+            putPtr(cu + 57, iconClsObj);
+            cu[97] = 0x16;
+            cu[65] = 0x4F;
+            cu[66] = 0x00;
+            putPtr(cu + 67, boolProp);
+            cu[75] = 0x45;
+            cu[98] = 0x4D;
+            memcpy(iconClsObj + kObjName, &g_nameIconClass, sizeof(NameId));
+            memcpy(ubObj + kObjName, &g_nameUbergraph, sizeof(NameId));
+            putPtr(ubObj + kObjOuter, clsObj[0]);
+            putPtr(ubObj + kStructScript, ubScript);
+            const int nUbScript = static_cast<int>(sizeof ubScript), nEvScript = 36;
+            memcpy(ubObj + kStructScript + 8, &nUbScript, 4);
+            for (int f = 0; f < 3; ++f) {
+                putPtr(fnObj[f] + kStructScript, evScript);
+                memcpy(fnObj[f] + kStructScript + 8, &nEvScript, 4);
+            }
+            const bool shapeOk = HoverShapeOk(fnObj[0]);
+            cu[65] = 0x4E;  // a changed Blueprint (not PopExecutionFlowIfNot): an ordinary event, one log line
+            g_hoverShapeLogged = false;
+            const bool shapeBad = !HoverShapeOk(fnObj[0]) && KindOf(fnObj[0]) == 4 && g_hoverShapeLogged;
+            cu[65] = 0x4F;
+            putPtr(cu + 28, boolProp);  // the cast reads another variable than the event's parameter
+            const bool srcBad = !HoverShapeOk(fnObj[0]);
+            putPtr(cu + 28, paramProp);
+            const bool kinds = shapeOk && shapeBad && srcBad && KindOf(fnObj[0]) == 3 && KindOf(fnObj[1]) == 0 &&
+                               KindOf(fnObj[2]) == 0;
+            void* nullArg[2] = {nullptr, nullptr};
+            void* iconArg[2] = {icons[0], nullptr};
+            int got[5] = {0, 0, 0, 0, 0};
+            for (int k = 0; k < 5; ++k) {  // 0: mode 20 null, 1: mode 20 icon, 2: mode 4 null, 3: mode 20 null, other class,
+                                           // 4: mode 20 null, Blueprint not the audited one (kind 4: an ordinary event)
+                if (k == 4) {
+                    g_numPe = 0;
+                    cu[65] = 0x4E;
+                }
+                buildMap();
+                memcpy(icons[0] + 0x3A8, keys, 0x50);
+                memcpy(icons[1] + 0x3A8, keys + 0x60, 0x50);
+                g_numWs = 0;
+                g_mode.store(k == 2 ? 4 : 20);
+                MapPopupSpreadPairing(true);
+                MarkBuilt(map, 1);
+                MapPopupSpreadPairing(false);
+                PeHook(map, fnObj[k == 3 ? 1 : 0], k == 1 ? iconArg : nullArg);
+                MapPopupSpreadPairing(true);
+                t_clears = t_loops = 0;
+                ClearHook(map);
+                LoopHook(map, &l, 1);
+                MapPopupSpreadPairing(false);
+                got[k] = t_clears * 10 + t_loops;
+                if (k == 4) cu[65] = 0x4F;
+            }
+            g_nameHover[0] = savedHover0;
+            g_nameMapClass = savedCls;
+            g_nameUbergraph = savedUb;
+            g_nameIconClass = savedIcon;
+            g_hoverShapeLogged = savedShapeLogged;
+            g_numPe = savedNumPe;
+            g_origPe = savedOrig;
+            check(kinds && got[0] == 0 && got[1] == 11 && got[2] == 11 && got[3] == 11 && got[4] == 11 && NullHoverEvent(nullArg) &&
+                  !NullHoverEvent(iconArg) && !NullHoverEvent(nullptr));
+        }
+        // 17 (review maponcerev S2-1): a list kept for a widget, then a non-quiet native (id 7) or event on that widget in the
+        // same pairing run: the list is built first and the call is recorded after it, so the next clear + equal list is NOT
+        // reused (the call may have changed the icons). Modes 5 (shipped: Disturb) and 21 (once: DisturbOne), native and event.
+        {
+            const int savedNumPe = g_numPe;
+            const PeFn savedOrig = g_origPe;
+            g_numPe = 0;
+            g_origPe = [](void*, void*, void*) {};
+            alignas(16) static uint8_t evFn[0x100];
+            memset(evFn, 0, sizeof evFn);
+            const NameId evName{0x7104, 0};
+            memcpy(evFn + kObjName, &evName, sizeof(NameId));
+            void* noArgs[2] = {nullptr, nullptr};
+            int got[4] = {0, 0, 0, 0};
+            for (int k = 0; k < 4; ++k) {  // 0: mode 5 native, 1: mode 21 native, 2: mode 5 event, 3: mode 21 event
+                buildMap();
+                memcpy(icons[0] + 0x3A8, keys, 0x50);
+                memcpy(icons[1] + 0x3A8, keys + 0x60, 0x50);
+                g_numWs = 0;
+                g_mode.store(k & 1 ? 21 : 5);
+                MapPopupSpreadPairing(true);
+                LoopHook(map, &l, 1);  // kept (drop bit)
+                const bool kept = g_numPend == 1;
+                if (k < 2) PreCall(map, 7, nullptr);
+                else PeHook(map, evFn, noArgs);
+                const bool built = g_numPend == 0;
+                MapPopupSpreadPairing(false);
+                MapPopupSpreadPairing(true);
+                t_clears = t_loops = 0;
+                ClearHook(map);
+                LoopHook(map, &l, 1);
+                MapPopupSpreadPairing(false);
+                got[k] = kept && built ? t_clears * 10 + t_loops : -1;
+            }
+            g_numPe = savedNumPe;
+            g_origPe = savedOrig;
+            check(got[0] == 11 && got[1] == 11 && got[2] == 11 && got[3] == 11);
+        }
     }
     // 12: reuse guards: no filter, or a filter showing all (mask 0x7FFF) -> ok, whatever its displayed-icon count (+0x5F0, a
     // count the clear recomputes, not a reuse condition: MS-S1); a filter mask set, or a hovered icon -> no reuse
@@ -1490,7 +3166,8 @@ int MapSpreadTestLogic()
         memset(map + kOffHover, 0, 8);
     }
     // 11: public values keep only the drop and reuse bits
-    check(Clean(5) == 5 && Clean(7) == 5 && Clean(2) == 0 && Clean(-1) == 0 && Clean(32) == 0);
+    check(Clean(5) == 5 && Clean(7) == 5 && Clean(2) == 0 && Clean(-1) == 0 && Clean(32) == 0 && Clean(21) == 21 && Clean(16) == 16 &&
+          Clean(55) == 21);
     // 13 (mapshrink): the audited map table (same names, same order) wraps only its icon natives; one name different, or one
     // entry more or less, wraps every entry; the icon filter's and icon's tables always wrap every entry
     {
@@ -1535,6 +3212,511 @@ int MapSpreadTestLogic()
     g_window = false;
     g_st = Stats{};
     g_rs = ReuseStats{};
+    return fail;
+}
+
+// ---- MapIconKeep self-test ----
+namespace {
+int t_kcreates = 0, t_krenames = 0;
+bool t_ktaken = false;
+uint8_t t_kfresh[4][0x100];
+uint32_t t_kfade = 0;
+uint32_t FakeFade(bool* hooked)
+{
+    if (hooked) *hooked = true;
+    return t_kfade;
+}
+bool t_kfail = false;
+bool FakeRename(void* obj, const wchar_t*, void* outer, uint32_t)
+{
+    ++t_krenames;
+    if (t_kfail) return false;
+    if (outer) memcpy(static_cast<uint8_t*>(obj) + kObjOuter, &outer, 8);
+    if (t_ktaken || !outer) ++*reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(obj) + kObjName + 4);  // a unique name
+    return true;
+}
+void* t_kcls = nullptr;
+void* FakeCreate(void*, void* cls, uint64_t name)
+{
+    uint8_t* const o = t_kfresh[t_kcreates++ & 3];
+    memset(o, 0, 0x100);
+    memcpy(o + kObjClass, &cls, 8);
+    memcpy(o + kObjName, &name, 8);
+    return o;
+}
+uint64_t t_kwant[4];
+int t_knwant = 0;
+void* t_kgot[4];
+bool t_kintoSet = false;  // the build puts its icons into the map's set (mode 2's fresh build is read from it)
+// bit 4 fakes: a reference controller {vtable, shared, weak} per icon, its SObjectWidget pointer at +0xA0 / controller +0xA8
+struct FakeCtrl {
+    void** vt;
+    int32_t shared, weak;
+};
+int t_kdestroyed = 0, t_kdeleted = 0, t_kreplays = 0;
+void FakeDestroy(uint8_t*) { ++t_kdestroyed; }
+void FakeDelete(uint8_t*, uint32_t) { ++t_kdeleted; }
+void* t_kvt[2] = {reinterpret_cast<void*>(&FakeDestroy), reinterpret_cast<void*>(&FakeDelete)};
+FakeCtrl t_kctrl[8];
+uint8_t t_kslate[8][16];
+void* t_knoSlate = nullptr;  // SlateWhyNot says "hovered" for this icon
+int FakeWhy(void* icon) { return icon == t_knoSlate ? kSlateHover : kSlateOk; }
+int t_kadds = 0, t_kreplayAfterAdd = 0;
+void FakeReplay(void*)
+{
+    ++t_kreplays;
+    if (t_kadds) ++t_kreplayAfterAdd;
+}
+bool t_kcanvasAdd = false;  // the build's canvas add takes a reference to a handed-out icon's cached Slate
+bool t_kcallAdd = false;    // bit 16: the build calls the add hook after each create
+void* FakeAdd(void*, void*)
+{
+    ++t_kadds;
+    return nullptr;
+}
+void FakeBuild(uint8_t* self, TArr*, uint8_t)
+{
+    for (int i = 0; i < t_knwant; ++i) {
+        t_kgot[i] = CreateIconHook(self, PtrField(self, 0x4E8), t_kwant[i]);
+        if (t_kcanvasAdd && t_kgot[i])
+            if (FakeCtrl* const c = *reinterpret_cast<FakeCtrl**>(static_cast<uint8_t*>(t_kgot[i]) + 0xA8)) ++c->shared;
+        if (t_kcallAdd) AddIconHook(nullptr, t_kgot[i]);
+        if (t_kintoSet) memcpy(*reinterpret_cast<uint8_t**>(self + kOffMap) + i * 0x60 + 0x50, &t_kgot[i], 8);
+    }
+}
+}  // namespace
+
+const char* MapIconKeepTestFind(const GameModule& game, uint8_t** rename, uint8_t** site, uint8_t** destructRet)
+{
+    Sites s;
+    if (!Discover(game, &s)) return s.missing ? s.missing : "MapPopupSpread's sites";
+    return FindKeep(game, s, rename, site, destructRet);
+}
+const char* MapIconKeepTestSlateFind(const GameModule& game, int* gc, int* sync, int* rebuilt, int* destruct, int* wobj)
+{
+    return FindSlateOffsets(game, gc, sync, rebuilt, destruct, wobj);
+}
+uint8_t* MapIconKeepTestAddFind(const GameModule& game, uint8_t* createSite, int* canvasOff)
+{
+    return FindAddCall(game, createSite, canvasOff);
+}
+
+// keep at close (only from the close's return address, only never-hovered icons of the map's class, only with the name kept),
+// hand-out by name and kind into the new map's tree (delegates emptied, root removed), leftovers dropped after the build,
+// everything dropped after a loading screen; returns a bit per failed check
+int MapIconKeepTestLogic()
+{
+    int fail = 0, bit = 1;
+    auto check = [&](bool c) {
+        if (!c) fail |= bit;
+        bit <<= 1;
+    };
+    const ClearFn scl = g_origClear;
+    const LoopFn srl = g_realLoop;
+    const RenameFn srn = g_rename;
+    const CreateFn scr = g_origCreate;
+    uint8_t* const sarr = g_objArray;
+    const uint8_t* const sret = g_destructRet;
+    const bool sready = g_keepReady;
+    const int smode = g_keepMode.load();
+    const int swant = g_keepWant.exchange(-1);
+    auto* const sfade = g_fadeCalls;
+    g_testGt = true;
+    g_origClear = &FakeClear;
+    g_realLoop = &FakeBuild;
+    g_rename = &FakeRename;
+    g_origCreate = &FakeCreate;
+    g_fadeCalls = &FakeFade;
+    g_keepReady = true;
+    g_keepMode.store(1);
+    static const uint8_t retMark[2] = {};
+    g_destructRet = retMark;
+    // fake objects: index +0x0C, class +0x10, name +0x18, outer +0x20; icon popup pointer +0x40, delegates +0x60/+0x70/+0x80;
+    // popup visibility +0x30; the map's tree pointer +0x48
+    g_testPopupOff = 0x40;
+    g_testVisOff = 0x30;
+    g_testDelegOff[0] = 0x60, g_testDelegOff[1] = 0x70, g_testDelegOff[2] = 0x80;
+    g_testTreeOff = 0x48;
+    g_testHolderOk = true;
+    const int sNumFresh = g_numFresh;
+    g_numFresh = 0;
+    alignas(16) static uint8_t objs[8][0x100];
+    alignas(16) static uint8_t popups[4][0x40];
+    alignas(16) static uint8_t holder[0x100], tree[0x100], cls[0x100];
+    static KItem items[16];
+    static KItem* chunks[1];
+    alignas(16) static uint8_t array[0x40];
+    memset(objs, 0, sizeof objs);
+    memset(items, 0, sizeof items);
+    memset(array, 0, sizeof array);
+    chunks[0] = items;
+    KItem** cp = chunks;
+    memcpy(array + 0x10, &cp, 8);
+    const int32_t numItems = 16;
+    memcpy(array + 0x24, &numItems, 4);
+    g_objArray = array;
+    for (int i = 0; i < 8; ++i) {
+        const int32_t idx = i + 1;
+        memcpy(objs[i] + kObjIndexOff, &idx, 4);
+        items[idx].object = objs[i];
+        items[idx].serial = 100 + i;
+    }
+    alignas(16) static uint8_t self[0x700], self2[0x700];
+    alignas(16) static uint8_t set[4 * 0x60];
+    auto setupMap = [&](uint8_t* m, int nIcons) {
+        memset(m, 0, 0x700);
+        memset(set, 0, sizeof set);
+        void* const c = cls;
+        memcpy(m + 0x4E8, &c, 8);
+        void* const h = holder;
+        memcpy(m + kObjOuter, &h, 8);  // the map's outer: the holder (outermost)
+        void* const t = tree;
+        memcpy(m + 0x48, &t, 8);
+        uint8_t* const d = set;
+        memcpy(m + kOffMap, &d, 8);
+        memcpy(m + kOffMap + 8, &nIcons, 4);
+        *reinterpret_cast<uint32_t*>(m + kOffMap + 0x10) = (1u << nIcons) - 1;
+    };
+    auto icon = [&](int i, uint32_t name, uint8_t vis) {
+        void* const c = cls;
+        memcpy(objs[i] + kObjClass, &c, 8);
+        const NameId n{name, 0};
+        memcpy(objs[i] + kObjName, &n, 8);
+        void* const p = popups[i & 3];
+        memcpy(objs[i] + 0x40, &p, 8);
+        popups[i & 3][0x30] = vis;
+        for (int d = 0; d < 3; ++d) *reinterpret_cast<int32_t*>(objs[i] + 0x60 + 0x10 * d + 8) = 2;  // bound to the old map
+        items[i + 1].flags = 0;
+    };
+    auto put = [&](int slot, int i) {
+        void* const o = objs[i];
+        memcpy(set + slot * 0x60 + 0x50, &o, 8);
+    };
+    auto rooted = [&](int i) { return (items[i + 1].flags & kRootBit) != 0; };
+    TArr arr{nullptr, 0, 0};
+    t_knwant = 0;
+    t_kcreates = 0;
+    check(CreateIconHook(self, cls, 99) == t_kfresh[0] && FreshOf(cls) != nullptr);  // 0: a stock create notes the class's new-icon state
+    // 1: a close: icons 0 and 2 never hovered are kept (rooted, under the holder), icon 1 (popup shown) is not
+    setupMap(self, 3);
+    icon(0, 11, 2), icon(1, 12, 0), icon(2, 13, 2);
+    put(0, 0), put(1, 1), put(2, 2);
+    t_knwant = 0;
+    KeepLoop(self, &arr, 1);  // the open's list notes the map's kind
+    t_clears = 0;
+    check(KeepAtClose(self, retMark) && t_clears == 1 && g_numKept == 2 && rooted(0) && !rooted(1) && rooted(2) &&
+          PtrField(objs[0], kObjOuter) == holder);
+    // 2: not from the close: no keep (the game's clear runs in ClearHook)
+    check(!KeepAtClose(self, retMark + 1) && g_numKept == 2);
+    // 3: the next open's build asks for 11 and 14: 11 handed out (delegates emptied, root removed, in the new tree), 14 created;
+    // 13 (not asked for) dropped after the build
+    setupMap(self2, 0);
+    t_kwant[0] = 11, t_kwant[1] = 14;
+    t_knwant = 2;
+    t_kcreates = 0;
+    KeepLoop(self2, &arr, 1);
+    check(t_kgot[0] == objs[0] && t_kgot[1] == t_kfresh[0] && t_kcreates == 1 && !rooted(0) && !rooted(2) && g_numKept == 0 &&
+          PtrField(objs[0], kObjOuter) == tree && *reinterpret_cast<int32_t*>(objs[0] + 0x60 + 8) == 0 &&
+          *reinterpret_cast<int32_t*>(objs[0] + 0x80 + 8) == 0);
+    // 4: another kind's build gets nothing (world map vs local map)
+    icon(0, 11, 2);
+    put(0, 0);
+    setupMap(self, 1);
+    put(0, 0);
+    KeepLoop(self, &arr, 1);
+    check(KeepAtClose(self, retMark) && g_numKept == 1);
+    t_kwant[0] = 11;
+    t_knwant = 1;
+    t_kcreates = 0;
+    KeepLoop(self2, &arr, 0);
+    check(t_kgot[0] == t_kfresh[0] && g_numKept == 1 && rooted(0));
+    // 5: a loading screen ended since the close: nothing handed out and nothing dropped inside the build (the game creates);
+    // the frame end drops them (rev P-8)
+    ++t_kfade;
+    t_kcreates = 0;
+    KeepLoop(self2, &arr, 1);
+    check(t_kgot[0] == t_kfresh[0] && g_numKept == 1 && rooted(0) && g_dropSlices);
+    KeepFrameEnd();
+    check(g_numKept == 0 && !rooted(0) && !g_dropSlices);
+    // 6: the name was taken in the holder (Rename made it unique): not kept
+    icon(0, 11, 2);
+    setupMap(self, 1);
+    put(0, 0);
+    KeepLoop(self, &arr, 1);
+    t_ktaken = true;
+    check(KeepAtClose(self, retMark) && g_numKept == 0 && !rooted(0));
+    t_ktaken = false;
+    // 8: an icon already rooted (by the game) or a list kind > 1 is not kept; the fade hook missing keeps nothing
+    icon(0, 11, 2), icon(1, 12, 2);
+    setupMap(self, 2);
+    put(0, 0), put(1, 1);
+    t_knwant = 0;
+    KeepLoop(self, &arr, 1);
+    items[1].flags = kRootBit;  // objs[0] rooted by someone else
+    check(KeepAtClose(self, retMark) && g_numKept == 1 && g_kept[0].obj == objs[1]);
+    while (g_numKept) DropAt(g_numKept - 1);
+    items[1].flags = 0;
+    icon(1, 12, 2);
+    setupMap(self, 1);
+    put(0, 1);
+    KeepLoop(self, &arr, 2);
+    check(KeepAtClose(self, retMark) && g_numKept == 0);
+    KeepLoop(self, &arr, 1);
+    g_fadeCalls = [](bool* h) -> uint32_t {
+        if (h) *h = false;
+        return 0u;
+    };
+    check(KeepAtClose(self, retMark) && g_numKept == 0);
+    g_fadeCalls = &FakeFade;
+    t_kfade = 0;
+    // 9: a second close of the same kind before an open: the older set goes, the newer stays
+    icon(0, 11, 2), icon(1, 12, 2);
+    setupMap(self, 1);
+    put(0, 0);
+    KeepLoop(self, &arr, 1);
+    KeepAtClose(self, retMark);
+    setupMap(self, 1);
+    put(0, 1);
+    check(KeepAtClose(self, retMark) && g_numKept == 1 && g_kept[0].obj == objs[1] && !rooted(0) && rooted(1));
+    // 10: hand-out with a failing Rename: unrooted, the game creates; a name taken in the new tree: back out, unrooted, created
+    t_kwant[0] = NameOf(objs[1]).index;
+    t_knwant = 1;
+    t_kcreates = 0;
+    t_kfail = true;
+    KeepLoop(self2, &arr, 1);
+    t_kfail = false;
+    check(t_kgot[0] == t_kfresh[0] && g_numKept == 0 && !rooted(1));
+    icon(1, 12, 2);
+    setupMap(self, 1);
+    put(0, 1);
+    KeepLoop(self, &arr, 1);
+    KeepAtClose(self, retMark);
+    t_kwant[0] = 12;
+    t_kcreates = 0;
+    t_ktaken = true;
+    KeepLoop(self2, &arr, 1);
+    t_ktaken = false;
+    check(g_numKept == 0 && t_kgot[0] == t_kfresh[0] && !rooted(1) && PtrField(objs[1], kObjOuter) == holder);
+    // 12: bit 4 (5): the close holds the Slate of icon 0 (shared 1 -> 2, the clear's canvas removal then 2 -> 1), not of icon 2
+    // (hovered) and not with bit 4 off; the hand-out replays the rebuild once, the canvas add takes a reference, ours goes
+    // after the build (cache hit, shared back to 1, nothing destroyed); a dropped icon's held Slate is released at the frame
+    // end (destroyed + controller deleted)
+    {
+        while (g_numKept) DropAt(g_numKept - 1);
+        const int sgc = g_gcWidgetOff;
+        const bool sready2 = g_slateReady;
+        g_gcWidgetOff = 0xA0;
+        g_slateReady = true;
+        g_testSlateWhy = &FakeWhy;
+        g_testReplay = &FakeReplay;
+        const AddFn sadd0 = g_origAdd;
+        const bool saddr0 = g_addReady;
+        g_origAdd = &FakeAdd;
+        g_addReady = true;  // the Slate is kept only with the add hook (its rebuild after the canvas add)
+        t_kdestroyed = t_kdeleted = t_kreplays = 0;
+        auto slateOf = [&](int i) {
+            t_kctrl[i] = FakeCtrl{t_kvt, 1, 1};
+            uint8_t* const sw = t_kslate[i];
+            FakeCtrl* const c = &t_kctrl[i];
+            memcpy(objs[i] + 0xA0, &sw, 8);
+            memcpy(objs[i] + 0xA8, &c, 8);
+        };
+        g_keepMode.store(5);
+        icon(0, 11, 2), icon(2, 13, 2);
+        slateOf(0), slateOf(2);
+        t_knoSlate = objs[2];
+        setupMap(self, 2);
+        put(0, 0), put(1, 2);
+        t_knwant = 0;
+        KeepLoop(self, &arr, 1);
+        const uint64_t hp = g_ks.slatePinned;
+        check(KeepAtClose(self, retMark) && g_numKept == 2 && t_kctrl[0].shared == 2 && t_kctrl[2].shared == 1 &&
+              g_ks.slatePinned == hp + 1);
+        --t_kctrl[0].shared;  // the clear took icon 0 out of its canvas
+        setupMap(self2, 0);
+        // the new map's canvas has its Slate (MyWidget = MyGCWidget - 0x10 = +0x90 valid)
+        alignas(16) static uint8_t canvas[0x100];
+        static FakeCtrl cctrl;
+        memset(canvas, 0, sizeof canvas);
+        cctrl = FakeCtrl{t_kvt, 1, 1};
+        {
+            uint8_t* const cs = t_kslate[7];
+            FakeCtrl* const cc = &cctrl;
+            memcpy(canvas + 0x90, &cs, 8);
+            memcpy(canvas + 0x98, &cc, 8);
+        }
+        auto withCanvas = [&](uint8_t* m) {
+            uint8_t* const cv = canvas;
+            memcpy(m + 0x4D0, &cv, 8);
+        };
+        withCanvas(self2);
+        t_kwant[0] = 11;
+        t_knwant = 1;
+        t_kcanvasAdd = true;
+        t_kcallAdd = true;
+        const uint64_t hits = g_ks.slateHit;
+        KeepLoop(self2, &arr, 1);
+        t_kcanvasAdd = false;
+        t_kcallAdd = false;
+        check(t_kgot[0] == objs[0] && t_kreplays == 1 && g_ks.slateHit == hits + 1 && t_kctrl[0].shared == 1 && t_kdestroyed == 0 &&
+              g_numKept == 0);
+        // icon 2 (no Slate held) was dropped as a leftover: nothing to release; now a held one dropped by a load
+        icon(0, 11, 2);
+        slateOf(0);
+        setupMap(self, 1);
+        put(0, 0);
+        KeepLoop(self, &arr, 1);
+        KeepAtClose(self, retMark);
+        --t_kctrl[0].shared;
+        ++t_kfade;
+        KeepFrameEnd();
+        check(g_numKept == 0 && g_numRel == 0 && t_kctrl[0].shared == 0 && t_kdestroyed == 1 && t_kdeleted == 1);
+        // S2-5: the new map's canvas has no Slate: the held tree goes at the hand-out (destroyed), no replay, plain reset
+        icon(0, 11, 2);
+        slateOf(0);
+        setupMap(self, 1);
+        put(0, 0);
+        KeepLoop(self, &arr, 1);
+        KeepAtClose(self, retMark);
+        --t_kctrl[0].shared;
+        setupMap(self2, 0);  // canvas pointer null
+        t_kwant[0] = 11;
+        t_knwant = 1;
+        const int r0 = t_kreplays, d0 = t_kdestroyed;
+        const uint64_t nc = g_ks.slateNoCanvas;
+        KeepLoop(self2, &arr, 1);
+        check(t_kgot[0] == objs[0] && t_kreplays == r0 && t_kdestroyed == d0 + 1 && g_ks.slateNoCanvas == nc + 1 && g_numKept == 0);
+        // bit 16 (21): the build half runs after the game's canvas add, not at the hand-out; our reference goes after the build
+        const AddFn sadd = g_origAdd;
+        const bool saddr = g_addReady;
+        g_origAdd = &FakeAdd;
+        g_addReady = true;
+        g_keepMode.store(21);
+        icon(0, 11, 2);
+        slateOf(0);
+        setupMap(self, 1);
+        put(0, 0);
+        KeepLoop(self, &arr, 1);
+        KeepAtClose(self, retMark);
+        --t_kctrl[0].shared;
+        setupMap(self2, 0);
+        withCanvas(self2);
+        t_kwant[0] = 11;
+        t_knwant = 1;
+        t_kadds = t_kreplayAfterAdd = 0;
+        const int r1 = t_kreplays;
+        const uint64_t aa = g_ks.slateAfterAdd;
+        t_kcanvasAdd = true;
+        t_kcallAdd = true;
+        KeepLoop(self2, &arr, 1);
+        t_kcanvasAdd = false;
+        t_kcallAdd = false;
+        check(t_kgot[0] == objs[0] && t_kreplays == r1 + 1 && t_kreplayAfterAdd == 1 && g_ks.slateAfterAdd == aa + 1 &&
+              g_numPendBuild == 0 && t_kctrl[0].shared == 1);
+        g_origAdd = sadd;
+        g_addReady = saddr;
+        g_keepMode.store(5);
+        // bit 4 off (1): nothing held
+        g_keepMode.store(1);
+        icon(0, 11, 2);
+        slateOf(0);
+        setupMap(self, 1);
+        put(0, 0);
+        KeepLoop(self, &arr, 1);
+        check(KeepAtClose(self, retMark) && g_numKept == 1 && t_kctrl[0].shared == 1 && g_kept[0].pin.ctrl == nullptr);
+        while (g_numKept) DropAt(g_numKept - 1);
+        ReleaseQueued(kMaxRel);
+        // the add hook missing: nothing held at the close (the Slate tree is not kept without its rebuild after the add)
+        g_addReady = false;
+        g_keepMode.store(21);
+        icon(0, 11, 2);
+        slateOf(0);
+        setupMap(self, 1);
+        put(0, 0);
+        KeepLoop(self, &arr, 1);
+        check(KeepAtClose(self, retMark) && g_numKept == 1 && t_kctrl[0].shared == 1 && g_kept[0].pin.ctrl == nullptr);
+        while (g_numKept) DropAt(g_numKept - 1);
+        g_addReady = true;
+        // 13: the key switched off (SetMapIconKeep) takes effect only at the frame end: a build before it still hands out; the
+        // frame end then drops the kept icons (renamed, unrooted, up to 12 a frame) and queues their Slate (released in slices)
+        g_keepMode.store(21);
+        icon(0, 11, 2), icon(2, 13, 2);
+        slateOf(0), slateOf(2);
+        t_knoSlate = objs[2];  // icon 2 holds no Slate here (it is the build's leftover below)
+        setupMap(self, 2);
+        put(0, 0), put(1, 2);
+        t_knwant = 0;
+        KeepLoop(self, &arr, 1);
+        KeepAtClose(self, retMark);
+        --t_kctrl[0].shared;
+        t_knoSlate = nullptr;
+        const int keptOff = g_numKept;
+        g_keepWant.store(0);
+        setupMap(self2, 0);
+        withCanvas(self2);
+        t_kwant[0] = 11;
+        t_knwant = 1;
+        t_kcanvasAdd = t_kcallAdd = true;
+        KeepLoop(self2, &arr, 1);  // the list of kind 1 hands icon 0 out and drops its leftovers; nothing else is dropped
+        t_kcanvasAdd = t_kcallAdd = false;
+        const bool handedOff = t_kgot[0] == objs[0] && KeepOn(g_keepMode.load());
+        icon(2, 13, 2);
+        slateOf(2);
+        setupMap(self, 1);
+        put(0, 2);
+        t_knwant = 0;
+        KeepLoop(self, &arr, 0);
+        KeepAtClose(self, retMark);  // kind 0: kept beside nothing else
+        --t_kctrl[2].shared;
+        const int keptKind0 = g_numKept;
+        const int rn0 = t_krenames;
+        const int rel0 = g_numRel;
+        t_kdestroyed = 0;
+        KeepFrameEnd();
+        check(keptOff == 2 && handedOff && keptKind0 == 1 && g_numKept == 0 && t_krenames == rn0 + 1 && !rooted(2) &&
+              g_keepMode.load() == 0 && g_keepWant.load() == -1 && rel0 == 0 && t_kdestroyed == 1 && t_kctrl[2].shared == 0);
+        // 13b: off with an icon still kept (its slice not yet run): a build drops nothing; the frame end does
+        g_keepMode.store(21);
+        icon(2, 13, 2);
+        slateOf(2);
+        setupMap(self, 1);
+        put(0, 2);
+        t_knwant = 0;
+        KeepLoop(self, &arr, 0);
+        KeepAtClose(self, retMark);
+        --t_kctrl[2].shared;
+        g_keepMode.store(0);
+        KeepLoop(self2, &arr, 0);
+        const int keptInBuild = g_numKept;
+        KeepFrameEnd();
+        check(keptInBuild == 1 && g_numKept == 0);
+        g_keepWant.store(-1);
+        ReleaseQueued(kMaxRel);
+        t_kfade = 0;
+        g_origAdd = sadd0;
+        g_addReady = saddr0;
+        g_gcWidgetOff = sgc;
+        g_slateReady = sready2;
+        g_testSlateWhy = nullptr;
+        g_testReplay = nullptr;
+        t_knoSlate = nullptr;
+    }
+    // 7: key off: no keep at close
+    g_keepMode.store(0);
+    icon(0, 11, 2);
+    check(!KeepAtClose(self, retMark));
+    while (g_numKept) DropAt(g_numKept - 1);
+    g_origClear = scl, g_realLoop = srl, g_rename = srn, g_origCreate = scr, g_objArray = sarr, g_destructRet = sret;
+    g_keepReady = sready, g_fadeCalls = sfade;
+    g_keepMode.store(smode);
+    g_keepWant.store(swant);
+    g_testPopupOff = g_testVisOff = g_testTreeOff = 0;
+    g_testHolderOk = false;
+    g_numFresh = sNumFresh;
+    g_testDelegOff[0] = g_testDelegOff[1] = g_testDelegOff[2] = 0;
+    memset(g_selfFlag, 0, sizeof g_selfFlag);
+    g_ks = KeepStats{};
+    g_testGt = false;
     return fail;
 }
 

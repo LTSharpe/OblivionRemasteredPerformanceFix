@@ -1949,6 +1949,27 @@ ledger, keys switched live in A-B-B-A order.
   lookups with repeats, clears, outside appends and reallocations; the test build compared every lookup in game:
   0 differences in ~300,000.
 
+<a id="savedatabulk"></a>
+
+### `SaveDataBulk`
+
+[Explanation](how-it-works.md#savedatabulk).
+
+- **Found (2026-12-10, savetimers):** game-thread stack samples during saves of two long-game saves (2.8 and 5.9 MB)
+  in a held scene: about two thirds of the save frame under `exe+0x48AB840`, the loop that writes each object of
+  `VAltarSaveSystem.AltarSaveDataArray` into the new `VAltarSaveGame` through an `FObjectAndNameAsStringProxyArchive`
+  over an `FMemoryWriter`: allocator (15-18 %), the FString writer (9-12 %), the writer's memcpy (9-12 %), FName to
+  string (4-6 %). A probe counted the objects: `VPhysicsSaveData.PhysicsControllablesStates` 8,155 / 15,249 entries,
+  the rest tens or fewer.
+- **Result** (live key, ABBA, n=4 each, small profile): save frame 199.1-217.5 (median 203.4) -> 137.4-142.7 (median
+  139.5) ms with the 5.9 MB save, 110.5-113.9 (median 111.3) -> 76.5-82.0 (median 81.9, n=3) ms with the 2.8 MB save.
+  The old engine's `SaveGame` and the main thread's wait for it unchanged.
+- **Identity:** verify mode (each object written with the fix, then the game's way, compared, the game's bytes kept):
+  27 of 27 objects identical; self-test on fakes with the game's layouts (8 saves, repeated, numbered and UTF-16 names,
+  raw bytes, sizes up and down; mode 0, a filled array, a writer not at 0, another thread, a non-plain writer, a
+  loading proxy, a foreign proxy, a name after a seek back, a name over 4096 bytes, a change of the writer's flags;
+  verify catching a planted difference).
+
 <a id="autosavefollowsmenu"></a>
 
 ### Autosaves with every autosave option off (`AutosaveFollowsMenu`, game bug)

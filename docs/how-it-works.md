@@ -66,9 +66,11 @@ Ultra with Shadows High. Individual measurements below state any changes to thos
 
 *Analogy:* repainting a wall every morning because someone asked "is the wall still white?" and the answer was yes.
 
-**What we did.** We take a snapshot of each object before the setting is applied. If nothing changed, we skip the "rebuild" request. If anything did change, the request goes through as before. Unreal's own setters already work this way: they ask for a rebuild only when the value actually changes.
+**What we did.** We skip the weather's "rebuild" request only when two things hold: the weather's write changed nothing (the test up to 2.0.0), and the object's settings still equal a copy we keep of them as they were at its last rebuild. If either fails, the request goes through as before (or, for a light's brightness and colour, the engine's own quick light update carries the new values) and the copy is updated. The settings compared are the object's own declared properties (Unreal lists them for every class): what the weather and other mods can change through the engine's property system. Left out are the engine's bookkeeping for the rebuild itself and the object's place in the world, which reaches the picture through the engine's own transform update. Unreal's own setters already work this way: they ask for a rebuild only when the value actually changes.
 
-**Why the image can't change.** The rebuild we skip would have produced exactly the light, fog and sky that are already on screen. Every real change still triggers a rebuild.
+Up to 2.0.0 the filter used only the first test. A setting changed in another way (by another mod, for example) then stayed unseen until the weather changed something on that object itself, which while time stands still may not happen. The second test catches such a change at the next request, whoever made it. Because both tests must pass, we never skip a rebuild that 2.0.0 would have made.
+
+**Why the image can't change.** We skip only when the weather's write changed nothing and the object still has the settings it had at its last rebuild, so the skipped rebuild would have produced the same light, fog and sky as the last rebuild; we never skip one that 2.0.0 made. Every real change still triggers a rebuild. Anything we can't be sure of (an object we have no copy of yet, a copy not used for half a second) lets the request through, so a doubt costs an extra rebuild. A class whose property list can't be read safely (after a game update, say) is compared as in 2.0.0, so it is never slower than 2.0.0.
 
 **Effect.** Rebuild requests dropped from ~3,700/s to ~10/s, and the sun stopped being rebuilt every frame. The render thread became about 13-20 percentage points less busy.
 
@@ -147,6 +149,8 @@ With `ViewRenameGuard` on, the guard closes the view race and a frame fence orde
 **What we did.** We hold the finished chunks back briefly (never longer than 1 ms) and hand them over in groups of up to 32. Unreal's own existing merge then sends each group as one package. The order is always kept: a group is sent before anything else reaches the GPU, and anything that can't be merged safely goes out on its own, exactly as before.
 
 **Why the image can't change.** Same commands, same order, just in fewer packages. The GPU does identical work.
+
+**On a Mac (`RdgSubmitBatchMacOff`).** One Nexus user on CrossOver (Wine on macOS, which translates DirectX 12 to Apple's Metal) saw full-screen violet, white and rainbow flashes in some places, and `RdgSubmitBatch=0` stopped them. Our grouping is legal DirectX 12 (same commands, same order, same barriers), and Windows drivers have no problem with it. Our best guess is that the translation layer keeps the GPU's steps apart at every hand-over to the GPU, but not always inside one group. We have no Mac to test on. With `RdgSubmitBatchMacOff=1` the DLL asks Wine which system it runs on and, on macOS (or when Wine does not say), does not install the grouping at all, so the game sends the pieces one at a time as it always did. Windows and Linux (Proton, Steam Deck) are not touched. The key is read when the game starts. Set it to 0 if you want to try grouping on a Mac.
 
 **Effect.** About 25 submissions per frame instead of ~115, and GPU time per frame dropped ~3 ms (canal noon 15.7 → 12.2-12.6 ms). Parallel translation no longer costs anything on a busy GPU, and in a GPU-limited test (render scale 200) it was even faster than with parallel translation off (38.5 vs 34.0 fps, one run each).
 
@@ -529,7 +533,7 @@ These three are new in 1.2.3. They came from one spot: the horse corral at Brind
 
 **What changes (not bit for bit).** Frames of up to 20 ms, nearly every frame at a 60 fps cap, are simulated exactly as before. In a frame of 20-30 ms a falling object, a corpse or a ragdoll is moved in one step of the frame's length instead of two half steps (in a frame of 40-60 ms in two steps instead of three): the same motion, integrated in coarser steps. Steps of this length are the engine's own norm (without substepping its default is one step of up to 1/30 s). Walking and riding are not affected (characters and horses move with their own movement code); characters' physically simulated parts (ragdolls, physical hit reactions) are stepped like loose objects.
 
-**Measured** (4K, FSR Performance, frame generation, Ryzen 7 5800X + RX 9070 XT; two rides each, order A B B A, a first measurement taken with steps of up to 33 ms): on the east road past riders and creatures, frames over 28 ms 25 and 29 in the stock rides, 11 and 14 with the longer step; frames of the main thread over 25 ms 30 and 39 -> 6 and 11. On our Imperial City flight we could measure no difference either way. Default off until the next release. Switching it on live works when its hook was installed at start-up (this key, `StreamRegisterGranularity` or `StreamInBudget` on; the last two are on by default).
+**Measured** (4K, FSR Performance, frame generation, Ryzen 7 5800X + RX 9070 XT; two rides each, order A B B A, a first measurement taken with steps of up to 33 ms): on the east road past riders and creatures, frames over 28 ms 25 and 29 in the stock rides, 11 and 14 with the longer step; frames of the main thread over 25 ms 30 and 39 -> 6 and 11. On our Imperial City flight we could measure no difference either way. On by default. Switching it on live works when its hook was installed at start-up (this key, `StreamRegisterGranularity` or `StreamInBudget` on; the last two are on by default).
 
 ## Travelling: memory and threads
 
@@ -712,6 +716,14 @@ time slow frames cost. `InstanceBufferFloor=0` turns it off (at start-up).
 **What we did.** While a loading screen is up, a page the engine makes is made in system memory (CPU-cached, read by the graphics card over PCIe) instead. After the screen those pages are kept out of the engine's page choice while a video-memory page is free and the list is above its usual size, and given back first; the pages play needs are made in video memory ahead of time on our background thread (`UploadPagePreGrow`, when video memory is not tight). Where upload memory already is system memory (no Smart Access Memory / Resizable BAR) nothing changes.
 
 **Why the image can't change.** The bytes written to a page and copied out of it are the same; only where the page lives differs. 0 = as before.
+
+### LoadStagingRam's pages go back also when video memory is tight (`LoadStagingRamGiveBack`, our bug in 2.0.0)
+
+**The problem.** `LoadStagingRam`'s pages are meant to go back in the first seconds after the screen, replaced by video-memory pages that `UploadPagePreGrow` makes ahead. When video memory is nearly full (an 8 GB card after most loads, or an emulated 8 GB budget in our tests), the engine keeps only its usual 24 pages and we make none ahead, so about 22 of the system-memory pages stayed for the rest of the session and served most of play's uploads over PCIe. On our PCIe 4.0 x16 card this made no measurable difference in GPU time (two runs each way with an 8 GB card's limit simulated); on a card with a narrower link it may cost GPU time, which we have not measured. Where upload memory is system memory anyway (no Smart Access Memory / Resizable BAR) it makes no difference.
+
+**What we did.** In that case only (after a loading screen, video memory tight, some of those pages still there), our background thread makes the video-memory pages play needs, up to the 24 the engine keeps without `LoadStagingRam` (counted from a list that can be up to 2 pages stale, so briefly up to 2 pages more, trimmed again by the clean-up), and until there are enough of them the system-memory pages are placed behind the video-memory pages, so the engine picks a free video-memory page first. The engine's own clean-up then gives the system-memory pages back, one a frame. During a loading screen, and whenever video memory has room, nothing changes, so the lower peak during loads stays (all but the ~0.1 GB of pages the game keeps anyway: later loads start with 24 video-memory pages instead of about 2, which can put their peak up to about 88 MB above what it is without this key). While tight the replacement pages are made when an 8 GB card is already at or over its video-memory budget; on a real card that may make Windows demote other resources, which we could not test because our simulated budget has no such demotion.
+
+**Why the image can't change.** As for `LoadStagingRam`: the bytes written to a page and copied out of it are the same; only which page is used and where it lives differ. 0 = as in 2.0.0.
 
 ### The ray-traced scene's list grows behind the loading screen (`RtSceneBufferGrowToPeak`, on)
 
@@ -3122,6 +3134,18 @@ way (the contributor checked it on their monitor: pull request #35). Other aspec
 letterboxed by the display or the graphics driver. `MonitorNativeFromWindows` is on by default;
 `FullscreenAllResolutions` is off by default since the first fixes the reported bug and the second only adds choices.
 Both take a restart.
+**Its cost, and the answer kept (`MonitorNativeCache`).** Asking Windows for a monitor's preferred mode takes about
+6.5 ms on our test PC, and the game re-reads its monitors about 12 times while it starts, four times the first time the
+Graphics page is built, and after display changes (for example the safe-zone setting), so this fix added that much per
+monitor each time (our cost, since 1.2.4). With `MonitorNativeCache=1` the answer is kept per display target, together
+with everything we can read that it depends on: the display path as Windows reports it (the adapter's id, which a
+driver restart changes, the connector, the current resolution and refresh rate), the monitor's name record (its device
+path and EDID ids), the resolution list the game just built for it, and every monitor's registry data, including the
+EDID and any EDID override. Reading those takes about 0.15 ms. When any of them differs, or one cannot be read whole,
+Windows is asked again, as before. Measured on our test PC: a monitor re-read went from 12.1 to 5.7 ms (start-up about
+145 to 69 ms), and the two frames of a safe-zone change from 52-56 to 21-28 ms. A test mode of the lab build asks
+Windows every time and compares: no difference in our runs.
+
 <a id="menufilecache"></a>
 
 ### Menu layout files read once (`MenuFileCache`, identical)
@@ -3141,6 +3165,35 @@ What the old engine builds a menu from depends only on the bytes of the file (we
 over those bytes alone), so it gets the same text, builds the same menu and frees the same blocks. Nothing about the menu
 itself is kept: it opens fresh every time, on its first page, as before. Only if a menu file is changed on disk while the
 game runs, the change is seen after a restart. On by default (`MenuFileCache=0` switches it off; start-up, then live).
+
+<a id="menufileprefetch"></a>
+### Menu layout files read once at start-up (`MenuFilePrefetch`, game behaviour, identical)
+
+**The problem.** The first time a menu from the original game opens in a session (in our logs most often the first
+conversation), the old engine reads its layout files from disk while the frame waits for it (`MenuFileCache` keeps a
+file only once two reads of it agreed, so the first open always reads). Usually that takes well under a millisecond per
+file. But right after Windows has updated its virus definitions (a few times a day) the virus scanner checks every file
+again the next time it is opened, and after a restart the files are no longer in Windows' file cache: then each first
+read took 3.4-5.0 ms in our start-ups (0.3-0.6 ms otherwise). A conversation reads two files at its first open; in one
+play session that started a minute after such an update, the first conversation's frame was 34 ms, about 17 ms longer
+than the next one, and the time went to the thread that reads those files.
+
+**What we did.** Right after the game starts, a helper thread at the lowest priority reads every file in the game's
+`Data\Menus` folder (about 80 files, 1.1 MB) once from start to end and then ends. Windows keeps what was read in its file
+cache, and the scanner remembers that the unchanged files were checked, so the old engine's first reads should find them
+ready. The helper uses one 256 KB buffer, asks Windows for low disk priority, skips files deployed as symbolic links and
+never blocks the game from opening a file. The folder is the game's own (`Content\Dev\ObvData\Data\Menus` of the game's
+install, from the path the game itself uses); a menu mod's extra files there are read too, unless deployed as symbolic
+links (at most 4096 files, 64 MB).
+
+**Why the game can't change.** It only reads the files; the game reads and builds every menu itself from the same bytes,
+from memory instead of the disk. In our runs the read took 6-8 ms when the files were already cached (109 ms once, when
+one file had never been read), about 9 s after the start, before the game's own first menu reads; start-ups were not
+slower. All our test runs had the files already cached, so the gain in a slow start-up is not yet measured: it should
+help, not proven. It covers a virus-definition update before the game starts, not one during a session. Tested on an NVMe
+disk only; on a hard disk the extra sequential read could compete with the game's own start-up reads, so if start-ups get
+slower, set `MenuFilePrefetch=0`. When the files are already cached it changes nothing, which is the usual case.
+`MenuFilePrefetch=0` is off (start-up only).
 
 <a id="hdrmenurows"></a>
 
@@ -3419,6 +3472,49 @@ widget's list of functions, every one of them gets the step again (the safe way 
 hooks on these functions still run (tested with our own test mod hooking 17 of them); a mod that checks or patches the
 same functions' first bytes may not work beside it. `MapPopupSpread=0` plus a restart installs nothing of it.
 
+**Once per open (`MapPopupSpread` + 16, on by default: 21).** Two frames after the map opens,
+the game rebuilds every marker once more, usually from a list equal to the one it just built. The markers were not kept because, right after opening, the map
+checks which marker is under the mouse pointer and reads your position, and the pointer event that follows names no
+marker; the fix counted each of these as a possible change, and a change on the page's small local map counted for the
+world map too. With 16, the pointer check and the two position readers (each read in the game's code: they write no
+marker data), and a pointer event that names no marker (its Blueprint code stops at once when there is no marker), no
+longer count, and a change on one map widget counts only for that widget; marker, filter and every other map function
+still do; so does every call on a map whose own list the fix still holds (that list is built first). If a game update
+changes the pointer events' Blueprint, they count as changes again (checked at start-up, with a log line). When the
+list is equal, the rebuild can then keep the markers with the new list's data, as the reuse above. Ours, a lab menu test
+(the map opened by a lab script in Cheydinhal and on a real save, small window): that frame 174-198 ms -> 23-39 ms in
+every one of 10 opens; the opening frame itself is unchanged (about 190-200 ms); every marker's look, place and text, and
+each filter button's effect, were the same as without it.
+
+### Map markers kept for the next open (`MapIconKeep`, equivalent, default off)
+
+**The problem.** Closing the map, the game throws away every map marker (about 360 small widgets on the world map) and
+the next open makes each of them anew: the widget object, its parts, and its picture parts (Slate). That is most of the
+opening frame (about 190 ms in our lab test) and the drawn-parts teardown is much of the closing frame (about 50 ms).
+
+**What we did.** At the close the game's own "remove all markers" runs as before; the markers it removed are then kept
+instead of being left for the next memory clean-up, with their picture parts, the way Unreal's own widget pool keeps a
+widget for reuse (`FUserWidgetPool`, Epic, UE 5.3). The next open asks for its markers by name; a kept marker of that
+name and map is handed back instead of a new one. Before the game sees it, it is set back to how a new marker starts
+(its fields as on a marker the game just made, its old click and hover links emptied), and the steps a marker's picture
+parts run when they are taken down and built are run on it, in the game's order, right after the game adds it to the
+map. Then the game sets it up exactly as it does a new marker (its data, picture, colour, size). Markers you pointed at
+during that visit are not kept; a marker that is focused, pressed or listens to input is kept but gets new picture
+parts. Markers the next open does not ask for are let go, and all kept markers are let go when a loading screen shows
+(all at once, behind it) or has ended, or when you switch the key off (then a few per frame, never while a map is being
+built); their picture parts are taken down a few per frame. Switching the key changes nothing in the middle of a frame:
+it takes effect between two frames.
+
+**Why it is equivalent.** A kept marker goes through every step a new one does, with the same data and in the same
+order; only making the object and its parts again is skipped. In a lab check every marker of an open built from kept
+markers was compared field by field, its size box included (and its picture parts' visible and hovered state), with the
+same open built fresh: no difference in 14 of 14 opens (plain, zoomed, filtered, turned and hovered maps); screenshots
+and frame grabs of the open map were the same in an earlier check. Ours, a lab menu test (the
+world map opened by a lab script in Cheydinhal, small window, with `MapPopupSpread`): the opening frame 190 -> 111 ms,
+the closing frame 50 -> 32 ms; about 15 MB more video memory while the map is closed. If a game update moves one of the
+places it needs, it logs a line and keeps the markers without their picture parts, or installs nothing.
+`MapIconKeep=0` turns it off (live); it needs `MapPopupSpread`.
+
 ### The menu's background made on the graphics card (`GpuMenuShot`)
 
 **The problem.** The picture behind an open menu is a filtered copy of the screen. Even with the three fixes above, the
@@ -3477,6 +3573,53 @@ asked every time.
 key, finds the table and its entry the same way and shows the same words; switching the language works as before,
 because the remembered answer is a file name, not a text. The maintainers' test build can compare every remembered answer
 with the game's own (a lab-only value 2; the public build reads 2 as 1).
+
+<a id="itemsortmemo"></a>
+
+### Container lists: each item's condition worked out once (`ItemSortMemo`)
+
+**The problem.** Opening a chest, a body or a shop's container makes the old engine build the menu's item list: the
+container's items and everything the player carries, sorted. It sorts by putting each item into an already sorted list,
+comparing it with the items there one after the other, and for every comparison it works out both items' condition (in
+percent) again, which is a chain of type checks on the item. With about 170 items that is about 15,000 condition checks
+per open, with about 320 items 45,000: in the maintainers' tests about 7 ms of the open's pause, 24 ms with 200 more
+items carried, on every open, while the game waits for the list.
+
+**What we did.** While one list is being built, the condition of each item is worked out once, the first time the sort
+asks, and remembered for the rest of that list; the memory is emptied when the list build starts and when it ends.
+
+**Why the game can't change.** An item that the sort compares stays in the list until the list is finished, and nothing
+changes an item's condition while the list is built, so the remembered answer is exactly what the game would work out: the sort
+makes the same decisions, and the list, its order and every item shown are the same. The maintainers' test build can ask
+the game on every remembered answer and compare (a lab-only value 2; the public build reads 2 as 1): 0 differences in
+163,966 answers.
+
+<a id="itemtilefast"></a>
+
+### Container lists: the rows made without two searches through every earlier row (`ItemTileFast`)
+
+**The problem.** After sorting, the old engine makes the container menu's rows, one per item, from the menu's row
+template. Two steps of that work look through every row made so far. Before making an item's row, the game looks through
+the existing rows for one left over from the previous time the list was built, to re-use it; but a container's menu is new
+each time it opens, so when it opens there are no left-over rows, and the look through the rows made so far can never find
+one. And each new row links some of its parts to the list's scroll bar, which it finds by name: the name search goes
+through the menu's parts in an order where all the rows made so far come before the scroll bar. Both grow with the square
+of the number of items: with a few hundred items they visit hundreds of thousands to over a million row parts per open.
+
+**What we did.** The look for a re-usable row is skipped when the list started empty, by starting it at an empty list,
+which is what the game itself does for an empty list. Builds that start with rows (refreshing the list after taking or
+giving an item) look as before. While one list is built, the result of a name search that lies outside the list's rows
+(the scroll bar) is remembered for the rest of that list.
+
+**Why the game can't change.** The look for a re-usable row only reads, and only a row marked as left over (a mark the
+game puts on old rows at the start, and no new row has) can be taken: with no row at the start, it can only end without a
+match, which is the path the game then takes. While the list is built, the menu changes only inside the list: new rows,
+and each new row renamed to its item's name. A remembered search result can only change if one of those has a name the
+search looks for, so before every row and on every remembered answer the newest row's parts are searched with the game's
+own search, and on a match the game's full search runs, as before (this keeps even an item the player named like the
+scroll bar exact). If anything else changes the list while it is built, remembering stops for that list. The rows, their
+order, what they show and how they behave are the same. The maintainers' test build can run the game's search next to
+every remembered answer and compare (a lab-only value 2; the public build reads 2 as 1).
 
 ## Saving
 
@@ -3636,6 +3779,24 @@ starts, then switches live.
 **Why the game can't change.** The index returns the first place, which is what reading from the start returns, so the save holds the same numbers. The self-test compares the two on over a million random lookups; the maintainers' test build compared every lookup in the game (no difference in about 300,000). Installed while the game starts, only when the key is on.
 
 **Effect (all three together).** Quicksaves in a held, save-free scene at 4K with frame generation and a 60 fps cap: the save's frame went from 90-113 ms (median 110) plus a second frame of 30-43 ms to 25-32 ms (median 28), with no second slow frame; at 480p from 70-77 ms (median 75) to 27-30 ms.
+
+---
+
+<a id="savedatabulk"></a>
+
+### The save's own data written with the same bytes and less work (`SaveDataBulk`)
+
+[Evidence](research.md#savedatabulk).
+
+**The problem.** A save holds the game for one frame. About two thirds of that frame is the game's save system writing its own save-data objects (about 7-20 of them) into the new save, on the game's main thread. One of them dominates: the physics state of every movable object in the world (8,155 entries in a 2.8 MB save, 15,249 in a 5.9 MB one). It is written in a form in which every name is converted to text, copied and written again each time it appears (about 2.8 million name writes in five saves, of 564 different names), into an array that grows step by step.
+
+*Analogy:* writing out the same few hundred words by hand millions of times instead of using a stamp per word.
+
+**What we did.** Each object's array is made as large as that object's data was at the previous save, once, before it is written. While an object is written, the first time a name appears its written bytes are kept; the next time the same name appears, those bytes are appended again instead of converting the name once more. The kept names are dropped at each new save, and whenever the writer's text settings differ. Anything other than this one writing step (another thread, another kind of archive, a writer not at its end) goes the game's way.
+
+**Why the game can't change.** The bytes kept for a name are exactly the bytes the game wrote for it, in the same save, with the same settings; the array's size only changes its capacity. The self-test compares both ways on fakes with the game's layouts, including the cases that must go the game's way; the maintainers' test build wrote each object both ways in the game and compared them byte for byte: 27 of 27 identical. Installed while the game starts, only when the key is on.
+
+**Effect.** In a held save-free scene with two players' saves loaded (small window): the save's frame went from 199-218 ms (median 203) to 137-143 ms (median 140) with the 5.9 MB save, and from 110-114 ms (median 111) to 77-82 ms (median 82) with the 2.8 MB one. The save still costs a slow frame; the old engine's own part of it is unchanged.
 
 ---
 
@@ -4157,26 +4318,60 @@ takes such a note off when none of that kind is on its way.
 ### The persuasion reaction line shown once (`PersuasionSubtitleFix`, game bug)
 
 [Issue #57](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/57), reported by Hexaae, thank you. On by
-default (`PersuasionSubtitleFix=0` switches it off; installed when the game starts, then live).
+default (`PersuasionSubtitleFix=0` switches it off; installed when the game starts, then live; it needs `NpcCreationPacing`,
+which is on by default).
 
 **The problem.** A display bug in the game, not a slowdown. While the persuasion wheel is open, the person's reaction
 line appears twice, two copies on top of each other. The game's old engine hands the line to the subtitle used when people
 talk outside a conversation whenever the dialogue window is hidden behind another menu, as it is behind the wheel; in the
 original 2006 game that subtitle was the only text on screen. The remaster's persuasion screen added its own line under
-the person's name, fed from the same subtitle, so both show it, and the outside subtitle sits partly behind the name. The
-reaction also ignored the "Dialogue Subtitles" option, which the 2006 game obeyed. It also happens without OblivionPerfFix.
+the person's name, fed from the same subtitle, so both show it, and the outside subtitle sits partly behind the name. It
+also happens without OblivionPerfFix.
 
 *Analogy:* one announcement played on two loudspeakers at once, one of them half covered.
 
-**What we did.** With Dialogue Subtitles on, the outside subtitle is told "hide" instead of "show" while the persuasion
-wheel is open; the persuasion screen's own line, laid out with the name, stays. With Dialogue Subtitles off, the old
-engine is told the dialogue window is visible while the wheel is open, which is what it sees in every other moment of a
-conversation, so it hides the subtitle and neither copy shows; the voice plays as before. Barter, training, repair and
-spell menus are not touched.
+**What we did.** While the persuasion wheel is open and the game's own Subtitle Visibility option (Settings > Interface) is
+on, the outside subtitle is told "hide" instead of "show"; the persuasion screen's own line, laid out with the name, stays.
+With the option off the game already shows no subtitles, the persuasion screen included, and the DLL does nothing. Barter,
+training, repair and spell menus are not touched.
 
 **Why nothing else changes.** The line's text, timing and fade are the game's own, and the subtitle queue runs exactly as
-before. The only differences are the hidden second copy and, with the option off, no reaction text; then, while the
-wheel is open, other people's remarks are not written either, as during the rest of a conversation.
+before. The only difference is the hidden second copy.
+
+**Our bug in 2.0.0.** 2.0.0 asked the wrong setting whether subtitles were on: an old-engine value in `Oblivion.ini`
+(`bDialogueSubtitles`) that no options page of the remaster shows, instead of the Subtitle Visibility option. That hidden
+line can be 0 or 1; where it was 0, 2.0.0 hid the reaction line, and its
+`DialogueSubtitlesSettingFix` hid every dialogue line, even with subtitles on. The key now reads the in-game option, and
+`DialogueSubtitlesSettingFix` is removed (its own section below).
+
+---
+
+### The persuasion wheel ready for every round (`PersuasionWheelResetFix`, game bug)
+
+The bug is described on the [UESP wiki's Persuasion page](https://en.uesp.net/wiki/Oblivion:Persuasion) (Bugs), thank
+you. On by default (`PersuasionWheelResetFix=0` switches it off; installed when the game starts, then live).
+
+**The problem.** A display and control bug in the game, not a slowdown. In the persuasion minigame the four cones
+(Admire, Boast, Coerce, Joke) sometimes stop turning and all show the same grey, with no likes or dislikes shown, although
+it is not your first persuasion with that person. Picking each cone once still finishes the round, and leaving and
+reopening the persuasion screen clears it until it happens again. It also happens without OblivionPerfFix. The cause:
+after each round the game sends the wheel the data for the next one (the cones' shares and the most a pick can change the
+disposition, which follows the current disposition), and the wheel is readied for a new round only when that data
+changed. After a round that ends with the disposition where it started, or so close that the data comes out the same, nothing is
+sent and the wheel stays as the finished round left it. This is common at high disposition, where a round moves the
+disposition by very little, and at 0.
+
+*Analogy:* a scoreboard that is only reset when the score changed, so after a drawn game it still shows the last match.
+
+**What we did.** When the data for the next round is the same as the last, the game's own "it changed" path is taken
+anyway, so the wheel is readied exactly as after any round that moved the disposition. When the data differs, nothing is
+done.
+
+**Why nothing else changes.** The data, the disposition, the rewards and the order of the cones are the game's own; the
+only difference is that a round which left the disposition unchanged is followed by a normal wheel. Tested in two games
+with the key switched live: with 0, rounds with unchanged data left the wheel stuck at low, middle and high disposition
+(around 75-79) and at the lowest value our test character reached; with 1 every such round was followed by a normal
+wheel, and ordinary rounds and reopened persuasion screens looked and played the same with 0 and 1.
 
 ---
 
@@ -4218,6 +4413,62 @@ counted in the log (`[pairedref]`, one number per place).
 it gone from the record, the game would have crashed; with the fix the "unloaded" object keeps its mark, as after the
 game's own releases of a loaded object (which we saw the game do on its own in our tests), and the other steps do nothing,
 which is what the game's other notes and actions do when they find the record empty or the object's Unreal side missing.
+
+
+---
+
+### No crash when a command arrives for a character that is gone (`GoneObjectCommandGuard`; game bug)
+
+[Issue #67](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/67) and
+[issue #83](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/83), reported by Gobzyara with four crash
+reports, thank you. On by default (`GoneObjectCommandGuard=0` switches it off; installed when the game starts).
+
+**The problem.** A crash, not a slowdown: the game closed in the open world, twice within a quarter of an hour. The old
+engine (the 2006 game's rules) sends the Unreal side (what you see) short commands about a character, for example "load
+this character's files ahead of time, it is this far from you". Such a command waits in a queue and runs a moment later.
+If the character's Unreal object is gone by then (it was unloaded or removed in between), the command's code turns the
+missing object into an empty pointer and then asks that empty pointer which world it belongs to, without checking it
+first: the game closes. The code already handles a character that has no world (it then does nothing); it only lacks the
+check for no character at all. That missing check is the game's. Our character pacing (`NpcCreationPacing`,
+`CreatePreload`) lets some of the old engine's work wait a little while the Unreal side goes on, which may make that moment
+more frequent; we have not seen the crash ourselves.
+
+*Analogy:* a note to call someone back, found after they have moved away, and the caller dials the empty line anyway.
+
+A search of the game's code for the same pattern found fourteen more commands about characters with the same missing
+check: handing back a character's cached inventory items, removing a magic hit effect, hiding a subtitle, and eleven that
+use the missing object at once (a drawn weapon, the quiver, ammo, the current spell, actor values, movement figures, a
+knock-down explosion, a texture effect, curing diseases after a load, a reset after a load, and the list of characters
+fighting you). Two more (the fall timer and body parts) check for a missing object but would crash the same way for an
+object of an unexpected type. A second pass followed every remaining command of this kind along each of its paths and
+found 24 more that use the missing object on every path, a little later in their work (a shield bash, two kinds of trap,
+attack reach, the source of a knock-down explosion, actor values, the ground's material, vampirism, closing a
+spell-effect menu, an arrow, animation changes, a ghost state, emotions, where a character looks, a character's life
+state, a door teleport and its follow-up, stopping a spell, answers to a shield bash and to a spell cast, a reversed idle,
+clairvoyance, and one more without a name), and one more of the unexpected-type kind (disabling controls). The door
+teleport uses the character only in its last step, the teleport itself (one path hands that step to the follow-up, which
+first lets the old engine go on again and afterwards removes itself), so both are checked only right before that step.
+No crash in any of them has been reported; the fix covers them too. Other commands about menus and a few other kinds of
+objects have not been checked yet; we add them as they are checked.
+
+**What we did.** In three of the commands (and in the reported one), the one call that would read through the empty
+pointer goes to a few bytes of ours first. If the object is there, they continue straight into the game's own code, exactly
+as before. If it is not, they answer "no world" (for the subtitle: "not shown") without reading anything, and the command
+takes the exit it already takes in that case, so it does nothing. In the others, the few instructions right after
+the check of the object's type move into a few bytes of ours: if the object is there, those same instructions run and the
+command goes on in the game's own code; if it is not, the command returns at once to where it was called from, restoring
+everything it had saved on entry (worked out from the game's own records of how each command sets up its work space). At
+that point the command has only looked up its object, so returning does nothing else. (In a few, those instructions
+refer to a place by its distance from themselves, a call or a short jump; ours refer to the same place from their new
+spot. Where the instructions right after the check cannot move, the few bytes sit a little later, at a point every way
+to the crash passes; there the command has not used the object yet. In the door teleport and its follow-up the check
+sits right before the teleport itself; the follow-up then goes on with the rest of its own work, letting the old engine
+go on and removing itself, as it does after a teleport.) Each such skip is counted in the log
+(`[gonecmd]`, one number per command). Found by byte pattern; a command whose code differs (after a game update, or another
+mod's hook there) is left as it is and named in the log, and the others are still covered.
+
+**Why nothing else changes.** For a character that exists, every command runs exactly as before. For one that is gone, the
+game would have crashed; with the fix the command does nothing.
 
 
 ---
@@ -4285,23 +4536,15 @@ left to the library's own Bluetooth support for it. The log says which controlle
 
 <a id="dialogue-subtitles-setting"></a>
 
-### The "Dialogue Subtitles" option works in the dialogue window (`DialogueSubtitlesSettingFix`, game bug)
+### `DialogueSubtitlesSettingFix` removed (our bug in 2.0.0)
 
-Found while fixing [issue #57](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/57). On by default
-(`DialogueSubtitlesSettingFix=0` switches it off; installed when the game starts, then live).
-
-**The problem.** A game bug: with "Dialogue Subtitles" off, the dialogue window still writes every line. The option is
-stored in the game's old engine, which still applies it to its own subtitle in the dialogue window as in 2006, but the
-remaster no longer draws that one; its new dialogue window is told to show each line regardless. It also happens without
-OblivionPerfFix.
-
-**What we did.** At every line the new dialogue window asks one question before it writes the text, "are
-subtitles on?", and the game answers from a setting nothing ever changes. The DLL answers yes only when that setting and
-Dialogue Subtitles are both on, the same rule the old engine applies. With the option off the line is spoken but not written; the name, the topics
-and the answers stay. With the option on nothing changes.
-
-**Why nothing else changes.** The voice, the lip movement, the line's timing, the skip button and when the topics appear
-are not involved: only whether the line's text is drawn.
+2.0.0 had a key that was meant to make the dialogue window follow the "Dialogue Subtitles" option. The premise was wrong:
+the remaster's subtitle option is Settings > Interface > Subtitle Visibility, and the game already follows it everywhere
+(the dialogue window, the persuasion screen, the subtitle outside conversations). The key read a different, hidden value
+(`bDialogueSubtitles` in the old engine's `Oblivion.ini`, on no options page), and where that value was 0 it hid every
+dialogue line even with subtitles on ([issue #57](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/57),
+reported by Hexaae, thank you). The key is gone: an `.ini` that still has `DialogueSubtitlesSettingFix` gets one `[dlgsub]`
+line in the log saying it is ignored, and nothing is installed.
 
 ---
 
@@ -4343,7 +4586,96 @@ sounds around it (for the NPC torch also its own 20 m fade). The files on disk a
 
 **What changes.** An NPC lighting a torch is heard from where the torch is and fades out within 20 m; the footsteps and
 traps come from their side and fade as before. Nothing else: every other sound, voices and your own sounds are as in the
-game. On by default since 1.6.0; in the ini's "Game bug fixes" as `WorldSoundPositionFix` (takes a restart).
+game. On by default since 1.6.0; in the ini's "Game bug fixes" as `WorldSoundPositionFix` (takes a restart). Reported by
+Hexaae (issue #52), thank you.
+
+---
+
+<a id="swimsoundpositionfix"></a>
+
+### Other swimming characters heard from where they are (`SwimSoundPositionFix`, game bug)
+
+**The problem.** A bug in the game's own sound data, found while looking into issue #64 (the animal splash reported there is
+not reproduced yet and stays open). When another character swims, you hear their strokes in
+both ears at the same loudness wherever they are: a guard swimming 50 or 100 m away sounds as if he swam beside you. The
+swim sound has two versions in the game's data: yours (played "in your head", like your own breathing) and a
+third-person one that comes from the swimmer and fades out over 40 m. Which one plays is chosen by a setting the game
+gives only to you (first or third person, with the camera). Everyone else has no such setting, so the sound engine takes
+the fall-back, and for this one sound the fall-back is your version. The six other sounds that make the same choice
+(torches, footsteps) fall back to the third-person version.
+
+*Analogy:* a radio set to "headphones" unless told otherwise, and only you ever tell it.
+
+**What we did.** In the same place as `WorldSoundPositionFix` (just before the sound engine reads a sound file), the DLL
+finds the four entries of the swim sound that make this choice and, only if each one is exactly as the game ships it,
+changes its fall-back to the third-person version. The files on disk are not changed.
+
+**What changes.** Other swimming characters are heard from where they are and fade out over 40 m (in our test: as loud as before at
+3 m, a fifth or less at 25 m, silent at 50 and 100 m, where the game played them at full loudness). Your own swimming sounds as
+before in first and third person, also right after loading a save made in third person (the game tells the sound engine
+which version is yours; checked in our tests); no other sound changes. On by default; in the ini's "Game bug fixes" as `SwimSoundPositionFix` (takes a restart). Thanks to Hexaae, who reported the
+sounds in your ears (issue #52), and to luisAzcuaga for the sound-bank investigation of #64.
+
+---
+
+<a id="watervolumedrygroundfix"></a>
+
+### No swimming on grass, no splash on a dry road (`WaterVolumeDryGroundFix`, game bug)
+
+This fix comes from pull request #75 by luisAzcuaga (the cause, the survey of Tamriel's water boxes, the design and the
+code of the first rule), adopted with changes after our reviews and our own repro; Hexaae found the Skingrad place
+(issue #64). We added a second rule for a place at sea level.
+
+**The problem.** The remaster keeps two separate things for water. What you see is drawn by water actors (a lake, a
+river, the sea), each with its own collision shape. What the gameplay uses is an invisible box, a "water volume". Every
+movement step the game measures how deep the character's body reaches into the water box it is in; above zero it posts
+a water splash when the character moves fast enough, and deeper it switches to swimming. In most places the box is
+fitted to the drawn water. In a few it is not:
+- By the lake east of the Imperial City the box reaches far south of the lake, over a meadow about 100 units lower than
+  the lake's surface. After a fall onto it the character swims on the grass there.
+- North-west of Skingrad the pond's box covers its whole map cell, and the road beside the town wall and the one east
+  of the pond lie a little lower than the pond's surface. Nobody swims there, but a jump ends with the player's own
+  water splash, and a ridden horse splashes on the dry road.
+- On the shore road from Water's Edge towards the Wayshrine of Stendarr the sea's box (its top is the sea's level) lies
+  a few units above the ground on a stretch of about 75 units where no water is drawn. A galloping horse's body dips
+  into it by a hair, and each such frame posts a splash.
+
+All three happen without OblivionPerfFix.
+
+*Analogy:* a "wet floor" sign that covers the whole hall, not just the puddle.
+
+**What the fix does.** When a character moves, the engine asks each water box it touches "is this character inside
+you?" through one function that all box types share, and the answer decides which box's water the character is in. The
+fix puts a check behind the game's answer, for characters only (the player, people, creatures, horses). A "yes" becomes
+a "no" when one of two things holds:
+1. the box belongs to a pond or lake above sea level and nothing the character touches belongs to drawn water (in a real
+   lake the character's body overlaps the lake's own collision shape; on the meadow and the road only the box);
+2. the box is the sea's (its top is at sea level: the sea, Lake Rumare and the rivers), the character is walking on firm
+   ground, and the lowest point of its body is less than 2 units (about 2 cm) under the box's top. This is the depth the
+   game itself measures for the splash. On the grass by Water's Edge and on the road to the wayshrine a horse's body
+   dipped up to 1.9 units into the box with no water drawn there; at the Sideways Cave shore, where water is drawn, the
+   splashes came at 2.2 units and more. A test for the drawn water's collision, as in 1., does not tell these apart
+   there: the river's collision shape reaches over the dry bank too.
+Then the character is not in water: it walks, and no splash is posted. The game's other water reading, the distance
+down to the nearest water box, is not changed: in this version of the game only Water Walking and the master acrobat's
+jump off water read it.
+
+**What else changes, and what does not.** The game's own code still runs first, and every case the check does not
+recognise keeps the game's answer: a swimming, diving, jumping or falling character, a walking character deeper than 2
+units in the sea's box or on the shore of an inland lake, anything
+that is not a character (arrows, spells, objects), volumes that are not water, and every other world (towns behind
+walls, interiors, the planes of Oblivion, the Shivering Isles). In our tests the player swam and dived to the bottom of
+the deepest inland lake and of the lake by the Imperial City, fell into that lake, and rode and walked from the meadow
+into it and out; a horse, a mud crab, slaughterfish and a swimming NPC in that lake, the ford at Water's Edge, jumps on
+the road there and gallops along the shores at Water's Edge, Leyawiin, the Imperial City Waterfront, Sideways Cave and
+Anvil's bay gave the same splashes and swimming as without the fix where the horse was in the water. Water Walking was
+not tested in the game (our runs could not switch it on, with or without the fix); from the code it reads the
+character's "in water" state, which the fix leaves as the game's over real water. Not identical to the stock game on
+purpose: in the places where a box covers dry ground, and at the very edge of sea-level water, where less than 2 units
+of a walking character's body are in it (no splash there; it comes a step further in). The log counts the changed
+answers per rule (`[drywater]`). In the ini's "Game bug fixes" as `WaterVolumeDryGroundFix` (installed when the game
+starts if on, then switchable live); with 0 the game's answers are passed on again. Thanks to luisAzcuaga for the
+analysis and the pull request, and to Hexaae for the report.
 
 ---
 
@@ -4372,6 +4704,102 @@ on it, the bow's plays as in the game, so a hit is never silent. Sword hits, spe
 distance from the hit, not from the shooter. Your own arrows are unchanged (you keep hearing your hits as the game makes
 them). On by default since 1.6.0; in the ini's "Game bug fixes" as `ArrowHitSoundFix` (installed at start-up,
 then switchable live).
+
+---
+<a id="sceneclockcarry"></a>
+
+### Doors, gates and levers keep working on a very long save (`SceneClockCarry`, game bug)
+
+**The problem.** A bug in the game's own old engine (issue #66, reported by Shevvv; it also happens without this mod).
+On a character with a very long life in the world (roughly 210 to 500 hours of play), a door opens or closes once and then
+ignores every further activation until the next loading screen. Gates, levers, traps and other moving parts of the world
+that the old engine runs stop responding the same way. Capping the frame rate at 30 hides it, because longer frames still
+move the clock (see below).
+
+**Why.** The old engine keeps one world clock, a number with only about seven digits of precision (a 32-bit float) that is
+saved with the game and keeps counting up. The Unreal side animates the door, but the old engine times those animations
+on this clock: it decides when an opening or closing counts as finished and so when the next activation is accepted. Once
+the clock has passed about 146 hours (a long life of play), the step between two neighbouring numbers is larger than what
+one short frame adds, so the addition rounds to nothing and the clock stands still at any frame rate above about 32 fps; a
+door's animation then never finishes, and the game refuses the next activation while it is "still opening". From about
+73 hours of clock on the clock already runs a quarter too fast.
+
+*Analogy:* a stopwatch that shows the time in a few digits: once it reads a very large number, a fraction of a second no
+longer changes the last digit, so it seems to stop.
+
+**What we did.** From 36 hours of clock on, the DLL keeps the clock in a second, more precise number beside the game's
+and adds each frame's time to that, then hands the game the nearest value it can store. Below 36 hours of clock (roughly the first
+50 to 125 hours of play) the game's own addition runs, unchanged, bit for bit. The clock is saved and loaded in the same format as
+before, so the save format is unchanged (a save made with the fix loads normally without it), and the key can be switched off at any time. Found by byte pattern
+(two places that add to one clock, which the game's save and load code must also touch); if the code differs after a
+game update it stays off and says so in the log.
+
+**What changes.** On a very long save the clock moves again at the speed the game means, and doors, gates, levers and
+traps respond again. Nothing changes below 36 hours of clock. The game stores the clock as a 32-bit number, so on the
+very longest characters it still moves in steps (an eighth of a second from about 291 hours of clock, a quarter second
+from about 583): a door or trap sequence may then be recognised as finished up to one step late, where without the fix
+it never finishes. The door's motion on screen is drawn by the Unreal side and is not affected. In the ini's "Game bug
+fixes" as `SceneClockCarry` (installed when the game starts, then switchable live).
+
+---
+### Chameleon and Invisibility together no longer leave you invisible (`SwitchLookRestoreFix`, game bug)
+
+**The problem.** A bug in the game's own effect code (issue #48, reported with a save-free repro by luisAzcuaga; it also
+happens without this mod). When a Chameleon and an Invisibility effect overlap on a character (in either order, for
+example a Chameleon potion while an Invisibility spell is still on) and both have ended, the character keeps the
+Chameleon look, nearly invisible, until the next load. A smaller relative, not visible in our tests: after any single
+Chameleon or Invisibility the clean-up gives a few meshes the materials of their first-person copy (or the reverse),
+because it keeps one list of "what was there before" per mesh name, and the first- and third-person meshes share a name.
+
+**Why.** These two effects replace every material of the character's meshes and keep what was there before so they can
+put it back at the end. The second effect, starting while the first is still on, takes its own "before" picture of a
+character that already wears the first effect's look, and that is what the last clean-up puts back.
+
+*Analogy:* two decorators each photograph the room before covering it; the second photographs the first one's dust
+sheets, and at the end puts the dust sheets back as "the original".
+
+**What we did.** The DLL watches the game's own calls that put such a material on a mesh slot and take it off again
+(found by name, checked by their code; only calls from the game's status-effect component). For each slot it remembers
+what was there before that component's first change. When a clean-up is about to put back a material one of these
+effects itself put on, or another mesh's material of the same slot, the remembered material of that slot is put back
+instead: the same single call the game makes when the effects do not overlap. A material the game made for one character
+(not one from the game's files) is kept from Unreal's memory clean-up until it has been put back, since the game's own list
+no longer holds it after the second effect starts (at most 256 at once; released as soon as it is back, the slot shows
+something else, the fix is switched off, or the character, its area or the whole world is being unloaded: checked every
+16 frames and again just before each of Unreal's clean-ups, so that a held material does not keep an area being unloaded
+in memory past the clean-up meant to free it; the game itself keeps its world at the main menu, and what is held stays with
+it there).
+
+**What changes.** The leftover look after an overlap. One effect alone, a re-cast of the same spell and effects that do
+not overlap end as before, with one exception: a piece worn in first and third person now gets its own material back
+instead of the other copy's (the smaller relative above; no visible change in our tests). The shimmer while an effect is
+on and its fade are the game's own. Per frame only a check while a material is held.
+
+The same clean-up also gets three render settings of the meshes wrong after every such effect, even a single one: it
+makes every solid piece visible to ray tracing (so the first-person weapon and shield, which the game keeps out of ray
+tracing, show up in it afterwards), and it leaves custom depth and dithering on, because the effect switches those on
+before it notes what they were. The DLL also watches the game's own calls that set these three (again by name and code,
+only from the status-effect component): when an effect starts on a piece that shows no effect yet, it notes the three
+settings as they were, and when the clean-up writes them back it puts those values back instead. After an effect's own
+start, custom depth and dithering get their earlier value (the game's clean-up would write the effect's own value over
+anything set meanwhile anyway); a repeat clean-up (the same spell cast again, whose start does not set them) and ray
+tracing put the earlier value back only while the piece still shows what the clean-up or the effect last set, and ray
+tracing only while it is seen from the same view and attached to the same mesh (the game moves a held weapon between the
+first- and third-person body itself); otherwise the game's own value is written, and when the view changed between two
+overlapping effects all three are left to the game. The game also switches dithering on some third-person pieces by itself (not part of the effect),
+so after overlapping effects a few pieces can still show dithering at a given moment; that is the game's own state.
+After an Invisibility the game itself also leaves a "custom depth" flag (and dithering) switched on the character's pieces; the fix clears that custom-depth leftover as well, while a few pieces can still show the game's own dithering.
+
+Quitting to the main menu (then starting a new game, which keeps the character) or loading a save while a Chameleon or
+Invisibility is on ends the effect without its clean-up: in our tests 17 of the player's 38 material slots kept the
+effect's materials (still so a minute later), with custom depth and dithering on a few pieces. The DLL looks every 16
+frames at each status-effect component it holds remembered materials or settings for; once the component is neither
+starting nor fading an effect and the character lists no running effect of these kinds, three looks in a row and for at
+least a second, it puts back the remembered materials on slots
+that still show the instance that effect put there, and the remembered settings that still show the effect's value:
+what the component's own clean-up would have written. Anything that changed since is left as the game has it. In the
+ini's "Game bug fixes" as `SwitchLookRestoreFix` (installed when the game starts, then switchable live; needs
+`NpcCreationPacing`).
 
 ---
 ### A spell's look no longer stays on your weapons (`StuckEffectLookFix`, game bug)
@@ -4500,8 +4928,7 @@ Crash data shared by Necroseed in issue #53.
 
 **What changes.** Only the moment when the game would otherwise read freed memory: it then takes the path it already
 takes whenever the number of items changes. The cost is one short walk along the list after each item script, about
-what the game's own recount after each script already does. Off by default until the
-release; in the ini's "Game bug fixes" as `InventoryScriptWalkFix` (start-up, then live).
+what the game's own recount after each script already does. On by default; in the ini's "Game bug fixes" as `InventoryScriptWalkFix` (start-up, then live).
 
 ---
 
@@ -4541,6 +4968,27 @@ A handler is only removed after its save has its picture.
 **Why the game can't change.** The handler has done its one job when it is removed; what it would have done later only
 wrote menu pictures into a buffer nothing reads before the next save resets it. Saves, thumbnails and gameplay stay the
 same. `SaveThumbLeftoverFix=0` keeps the game's way (installed at start-up, then live).
+
+### The menus' screenshot request let go when the game asks again (`MenuShotRebindFix`, game bug)
+
+**The problem.** A game bug, also without the mod. When a menu opens, its background asks the game's screenshot service
+for a picture of the world; the service signs up for the next screenshot and signs off when it has the picture. Opening
+a container (a chest, a body, a shelf) asks twice, and between the two requests the game switches its input mode, which
+marks the first request as done without signing it off. The second request signs up again, and the first sign-up is
+never removed. From then on, until you quit, every screenshot (each menu's background, each save's thumbnail) runs the
+service once more per container you have opened: the whole picture copied again (about 3 ms at 4K on the main thread).
+`GpuMenuShot` and `SaveThumbnailAsync` only take over a screenshot whose receivers they know, so after the first container
+of a session they stepped aside and every later menu waited for the game's own picture (about 45 ms more per opening at
+4K; in our test an inventory opened in 107-128 ms instead of 66-75 ms).
+
+**What we did.** One call in the service's request goes through a small wrapper (found by its code and checked): just
+before the service signs up again, the sign-up it is about to lose track of is removed, with the game's own removal, the
+same one the service uses when its picture arrives. Nothing is removed while the screenshot is being handed out.
+
+**Why the game can't change.** A forgotten sign-up can only run the service a second time for a screenshot the current
+one already receives: the same picture into the same place, the same size, and the menus' own receivers have already
+signed off by then. Pictures, saves and gameplay stay the same. `MenuShotRebindFix=0` keeps the game's way (installed at
+start-up, then live).
 
 ### A pairing buffer handed back once (`PairReleaseOnce`, game bug that our NPC pacing exposes)
 
@@ -4681,11 +5129,14 @@ to the new world leaves the horse behind), or the game removing the horse under 
 controls with the horse, and a few seconds later the camera, which needs them, crashes the game. Once that first crash is gone,
 a second weakness in the game's own code shows: the horse left behind in the old world later gets a "no longer in combat
 with you" note, and the game's handler looks for your controls through the horse's world without checking that it still
-exists.
+exists. A third one shows when that horse's health, fatigue or another value changes after the move: the game passes the
+new value (and then the horse's carried weight) to the horse's value store on the Unreal side, which was cleaned away with
+the old world, without checking that it is still there.
 
 **The fix.** At exactly those two moments, and only for the horse you ride, the fix starts the game's own dismount (the
 same step the game's "get off the horse" message makes), so your controls are back on your character before the horse
-goes, as after a normal dismount, and such a note for a horse without a world is handled with the world you are in. If
+goes, as after a normal dismount, and such a note for a horse without a world is handled with the world you are in. A
+value or carried-weight update for a horse whose value store is gone is dropped (it has nowhere to go; the game would have crashed). If
 that cannot be done when the horse is removed under you, your controls are at least
 not thrown away at that moment; if it cannot be done when you are moved to another world, the game goes on as it would
 without the fix. Either way a WARNING line goes to the log. A fast travel within the same world, or travelling on foot,
@@ -4714,6 +5165,24 @@ answered "done" without reaching AMD: the "off" stays, as the render thread mean
 every time (one "on" dropped each time). On the way through doors the overlap never occurred in our test runs. With AMD's newer
 FSR DLLs on a Radeon (frame generation run by Adrenalin's driver) the same overlap happened at the main menu but did not freeze
 the game in our tries; the fix drops it there too.
+
+**The case 2.0.0 missed (`FrameGenOffRaceFix=2`).** A player on 2.0.0 still froze when leaving a building, and their log showed
+no "on" overlapping the "off". The thread that hands frames to the graphics card runs the game's "on" calls for frames the
+render thread built earlier; when it runs further behind than the "off" takes inside AMD's library (a few to 20 milliseconds),
+an "on" the game sent before its "off" arrives just after the "off" has finished. It is not overlapping, so 1 lets it through,
+and AMD ends up switched on again exactly as before. With 2, at every "off" the render thread sends, the DLL also places a
+marker (an engine fence, `RHIThreadFence`) in the queue of work for that thread. Every "on" the game queued before the "off"
+reaches AMD before the marker has been passed; every "on" of a later frame after it. An "on" that arrives while the marker has
+not been passed is therefore one the game had already overruled with its "off", and it is answered "done" without reaching AMD.
+This follows the order of the game's own queue, so it does not depend on how fast the graphics card or the game's threads are.
+In our tests with the game's own FSR 3.1.0 DLL, making that late "on" happen (at the main menu, and at doors with a slowed
+hand-over thread) froze the game 5 of 5 times with 1 and never with 2 (0 of 5); frame generation came back after each loading
+screen as usual. With 1 the log still counts these late "on"s, and the hang record lists the last 16 switches, so a report shows
+which case it was. The marker goes into the engine's own work queue, found where the engine itself places such markers (at
+least two of those places must agree), and that queue is checked to be one before the first marker; if anything does not
+match, no marker is ever placed, one `[fgrace]` line says so and 2 acts as 1. Without a separate thread for that work (the
+game started with `-norhithread`) there is nothing to mark and nothing arrives late; a stale "on" the render thread itself
+runs after its "off" in that set-up is caught by neither 1 nor 2 (not seen, and the game does not start that way by default).
 
 **Why the image can't change.** The fix acts only at the moment the game switches generation off, and then at most the last
 generated frame before the "off" is not made. If the game still wants frame generation after that, it sends "on" again with

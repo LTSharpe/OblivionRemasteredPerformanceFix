@@ -243,15 +243,20 @@ void PercMerge(PercAcc& a, const PercAcc& b)
 
 // Validates once per kind that FTickFunction + 0x28 points to a UObject: its class's class is the UClass metaclass
 // (whose class is itself). Kinds with another target (e.g. a manager struct) get no class.
+// S-103 (2026-12-09): each read is checked readable first (ReadableRange), so a target that is not a UObject (a manager
+// struct, a small integer, a freed object) answers 2 without an access violation; before, that was one handled fault per
+// kind per launch. The __try stays as the backstop for a page that goes away between the check and the read.
 int ProbeKind(void* tf)
 {
     __try {
         const uint8_t* const obj = *reinterpret_cast<uint8_t* const*>(static_cast<uint8_t*>(tf) + kTargetOffset);
         if (!obj) return 0;
+        if (!ReadableRange(obj + 0x10, 8)) return 2;
         // the object's class, its class (UClass, or UBlueprintGeneratedClass for a Blueprint class), ...: within three
         // steps a class whose class is itself (UClass)
         const uint8_t* c = *reinterpret_cast<uint8_t* const*>(obj + 0x10);
         for (int i = 0; i < 4 && c; ++i) {
+            if (!ReadableRange(c + 0x10, 8)) return 2;
             const uint8_t* const next = *reinterpret_cast<uint8_t* const*>(c + 0x10);
             if (next == c) return 1;
             c = next;
@@ -271,8 +276,14 @@ const void* ClassOf(void* tf, const void* fn)
             if (!k.fn) k.fn = fn;
             if (!k.state) k.state = ProbeKind(tf);
             if (k.state != 1) return nullptr;
-            const uint8_t* const obj = *reinterpret_cast<uint8_t* const*>(static_cast<uint8_t*>(tf) + kTargetOffset);
-            return obj ? *reinterpret_cast<const void* const*>(obj + 0x10) : nullptr;
+            // per tick: no ReadableRange (a VirtualQuery each) here; the kind was validated by ProbeKind, and the __try keeps a
+            // later instance with a bad target (not seen) from faulting the game thread
+            __try {
+                const uint8_t* const obj = *reinterpret_cast<uint8_t* const*>(static_cast<uint8_t*>(tf) + kTargetOffset);
+                return obj ? *reinterpret_cast<const void* const*>(obj + 0x10) : nullptr;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                return nullptr;
+            }
         }
     }
     return nullptr;

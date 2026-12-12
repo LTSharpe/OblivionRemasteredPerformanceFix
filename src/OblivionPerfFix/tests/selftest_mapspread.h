@@ -81,4 +81,29 @@ static void MapSpreadRun(const GameModule& game)
     const int fail = MapSpreadTestLogic();
     Check(fail == 0, "MapPopupSpread: keep / drop / flush / reuse logic with fakes (incl. M-S1 map kind; MS-S1: the filter's displayed-icon count is no guard)");
     if (fail) printf("    failed checks (bits): 0x%X\n", fail);
+    // MapIconKeep (maponce; public, default off)
+    Check(MapIconKeepMode(0) == 0 && MapIconKeepMode(1) == 21 && MapIconKeepMode(2) == 21 && MapIconKeepMode(-1) == 21,
+          "MapIconKeep: ini value -> mode (0 off, any other = 21: keep + Slate + rebuild after the canvas add)");
+    uint8_t *kr = nullptr, *ks = nullptr, *kd = nullptr;
+    const char* const kmiss = MapIconKeepTestFind(game, &kr, &ks, &kd);
+    Check(kmiss == nullptr, "MapIconKeep: Rename, UpdateOrCreateMapIcon's CreateWidget call and the close's clear call found");
+    if (kmiss) printf("    not found: %s\n", kmiss);
+    if (!kmiss && game.timeDateStamp == 0xF19077A4u)
+        Check(kr - game.base == 0x10935F0 && ks - game.base == 0x493F4AF && kd - game.base == 0x49235B7,
+              "MapIconKeep: build 19115871's sites (Rename exe+0x10935F0, call exe+0x493F4AF, close return exe+0x49235B7)");
+    int sgc = 0, ssy = 0, srb = 0, sde = 0, swo = 0;
+    const char* const smiss = MapIconKeepTestSlateFind(game, &sgc, &ssy, &srb, &sde, &swo);
+    Check(smiss == nullptr, "MapIconKeep Slate: GetCachedWidget, TakeWidget_Private's tail and ResetWidget found");
+    if (smiss) printf("    not found: %s\n", smiss);
+    if (!smiss && game.timeDateStamp == 0xF19077A4u)
+        Check(sgc == 0x110 && ssy == 0x2F0 && srb == 0x308 && sde == 0x368 && swo == 0x298,
+              "MapIconKeep Slate: build 19115871's MyGCWidget +0x110, vtable SynchronizeProperties +0x2F0, OnWidgetRebuilt +0x308, NativeDestruct +0x368, SObjectWidget::WidgetObject +0x298");
+    int sco = 0;
+    uint8_t* const sadd = kmiss ? nullptr : MapIconKeepTestAddFind(game, ks, &sco);
+    Check(sadd != nullptr, "MapIconKeep canvas add: UpdateOrCreateMapIcon's AddChildToCanvas call found after the CreateWidget call");
+    if (sadd && game.timeDateStamp == 0xF19077A4u)
+        Check(sadd - game.base == 0x493F4F2 && sco == 0x4D0, "MapIconKeep canvas add: build 19115871's add call exe+0x493F4F2, canvas +0x4D0");
+    const int kfail = MapIconKeepTestLogic();
+    Check(kfail == 0, "MapIconKeep: keep at close / hand-out by name and kind / leftovers and loads dropped / held Slate / S2-5 no canvas Slate / build after the add / no Slate without the add hook / key off only at the frame end, with fakes");
+    if (kfail) printf("    failed checks (bits): 0x%X\n", kfail);
 }

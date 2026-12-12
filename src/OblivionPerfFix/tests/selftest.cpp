@@ -14,6 +14,7 @@
 #pragma comment(lib, "ole32.lib")
 
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -419,11 +420,18 @@ static FakeEvent g_fakeEvents[16];
 static int g_fakeFences = 0, g_fakeRecycled = 0;
 static void* g_fakeLastRecycled = nullptr;
 static bool g_fakeFenceLock = false, g_fakeFenceAfterCommand = false;
+static bool g_fakeFenceNull = false;  // no separate RHI thread: RHIThreadFence returns no event
+static int g_fakeNullFences = 0;
 static const uint8_t* g_fakeCommandVtable = nullptr;
 static uint8_t g_fakeStack[4096];
 static void** FakeThreadFence(void* cmdList, void** out, bool setLockFence)
 {
     (void)cmdList;
+    if (g_fakeFenceNull) {
+        ++g_fakeNullFences;
+        *out = nullptr;
+        return out;
+    }
     FakeEvent& e = g_fakeEvents[g_fakeFences++ % 16];
     e.head = 0;
     e.ref = 1;
@@ -574,6 +582,7 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_waterline.h"   // WaterLineGate's sites and the gate with fake objects
 #include "selftest_savebytes.h"     // SaveBytesBulk's sites and the game's array serialization vs the hook; SaveThumbnailAsync
 #include "selftest_saverefid.h"     // SaveRefIdIndex's sites and the helper vs the linear search
+#include "selftest_savedata.h"      // SaveDataBulk's sites and the thunk / FName writer vs the game's way
 #include "selftest_rigsetup.h"      // RigVmHashMemo / RigLogicMapCache: sites, memo and map replay with fakes
 #include "selftest_rigtmpl.h"       // RigImportTemplate: discovery, offsets, the RemoveElement guard, cap and table with fakes
 #include "selftest_farpawn.h"       // FarPawnMoveHalfRate / FarHorseMove: discovery, cadence, root motion, input mean, fakes
@@ -610,6 +619,7 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_barfinish.h"    // StartupBarFinish: the loops' step calls on the mapped exe, the hook in the game's loop with a fake step
 #include "selftest_s058cut.h"      // FormCastCache / OwnerScanHint: the game's own casts / walk from the mapped exe against the hooks
 #include "selftest_gapfix.h"       // TopicSort (the game's own sort vs ours on the mapped exe) and PluginPrefetch (path, list parse)
+#include "selftest_menuprefetch.h"  // MenuFilePrefetch (menu folder from the exe path, the read walk on a temp folder)
 #include "selftest_gchold.h"       // GcPassAfterBusy: sites on the mapped exe, the hold with a fake engine frame by frame
 #include "selftest_gcprep.h"       // GcPrepAhead: sites on the mapped exe, the step with a fake pending list through GcPassAfterBusy's hook
 #include "selftest_gcmark.h"       // GcMarkPriority: sites on the mapped exe, refusals and the patch on fake code, the raise with fake thunks
@@ -627,8 +637,11 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_loadkeep.h"        // MenuLoadKeep: TryLoad by pattern on the mapped exe, the root / cluster / cap logic with a fake array
 #include "selftest_waterskip.h"       // WaterRebuildSkip: the water patterns on the mapped exe, the decision logic on fakes
 #include "selftest_stmemo.h"          // StringTableMemo: GetAssetReference by pattern on the mapped exe, the memo logic with a fake
+#include "selftest_nativecache.h"     // MonitorNativeCache: the preferred-mode keep / ask-again rules with fakes, the real look-up
+#include "selftest_oldmenufix.h"        // ItemSortMemo: the container list build sites by pattern on the mapped exe, logic with a fake
 #include "selftest_gpushot.h"         // GpuMenuShot: sites by pattern on the mapped exe, the shader arithmetic, the shader on this GPU
 #include "selftest_thumbleft.h"        // SaveThumbLeftoverFix: sites by pattern, the removal decision, the bound-entry search
+#include "selftest_shotrebind.h"       // MenuShotRebindFix: sites by pattern, the hook with fakes
 #include "selftest_repath.h"        // RepathParallel: discovery on the mapped exe, the key, the nav-edit counter, the link marker
 #include "selftest_installorder.h"  // start-up install order: keys whose Install* reads another fix's install state come after it
 #include "selftest_bufferfloor.h"   // InstanceBufferFloor: gate, the reserve (lab SceneBufferFloorMiB: sites, stub, hook, patches)
@@ -644,8 +657,12 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_horsefade.h"     // HorseFadeCrashGuard: discovery, fail-closed copies, install, the guard with a fake destructor
 #include "selftest_starlight.h"     // StarlightWorldChangeFix: discovery, fail-closed copies, install, the hook with fakes
 #include "selftest_starlightload.h" // StarlightLoadFix: discovery, fail-closed copies, install, the hooks with fakes (#58)
-#include "selftest_persub.h"        // PersuasionSubtitleFix: discovery, fail closed, install, the hook with fakes
+#include "selftest_persub.h"        // PersuasionSubtitleFix: discovery, fail closed, install, the override with fakes
+#include "selftest_perswheel.h"      // PersuasionWheelResetFix: discovery, fail closed, install, the hook with fakes (S-130)
+#include "selftest_gpuwarm.h"        // MenuGpuWarm: discovery, the counting stubs on fakes, the state machine with a fake cvar (S-108)
+#include "selftest_drywater.h"      // WaterVolumeDryGroundFix: discovery, pins, fail closed, install, the hook with fakes (S-122 / #64)
 #include "selftest_pairedref.h"     // PairedRefLoadedGuard: discovery, fail closed, install, the stub
+#include "selftest_gonecmd.h"       // GoneObjectCommandGuard: discovery, the #67 crash, fail closed, install, the stub
 #include "selftest_taskguard.h"     // TaskMapReadGuard: discovery, fail closed, install, the game's iterator on fakes
 #include "selftest_padbt.h"         // PadBluetoothFix: discovery, translations, install, the hooks with fake devices
 #include "selftest_riddenhorse.h"   // RiddenHorseRemovalFix: discovery, install, the hook with fake objects (S-066)
@@ -654,8 +671,11 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_gateparent.h"   // GateParentStateFix: discovery, fail closed, install, the hooks on fake gate chains (S-113)
 #include <limits>
 #include "selftest_armswim.h"      // ArmsAfterSwimFix: discovery, install, the stub on fakes
+#include "selftest_sceneclock.h"   // SceneClockCarry: discovery, fail closed, install, the stub on a test clock (S-116)
 #include "selftest_compass.h"      // CompassMountedHeadingFix: discovery, the maths, install
 #include "selftest_horseturn.h"     // HorseTurnDeadBand: discovery, the decision on stick sequences, install
+#include "selftest_switchlook.h"    // SwitchLookRestoreFix: the rules on fakes through the hook, discovery, install (S-120)
+#include "selftest_swimsound.h"     // SwimSoundPositionFix: the bank walk, refusals, the hook with a fake original (S-123)
 #include "selftest_animpar.h"      // AnimTeardownParallel's shapes and the helper queue with fakes
 #include "selftest_cellbuf.h"      // CellBufferPacedEvict's shapes, the clamp stub and the buffer LRU with and without the fix
 #include "selftest_rowpreload.h"   // RowPreload: sites (CellBufferPacedEvict's too) and the preload logic with fakes
@@ -1265,6 +1285,11 @@ int wmain(int argc, wchar_t** argv)
         Check(Config().physicsSubstepCap == 1 && LoadConfig(ini).physicsSubstepCap == 1, "PhysicsSubstepCap: 1 by default and when missing (1.6.0)");
         put(ini, "[Fixes]\r\nPhysicsSubstepCap=0\r\n");
         Check(LoadConfig(ini).physicsSubstepCap == 0, "PhysicsSubstepCap=0 is read");
+        // DialogueSubtitlesSettingFix (removed after 2.0.0, #57): -1 when missing, an old ini's value is kept only for its log line
+        Check(Config().dialogueSubtitlesSettingFixObsolete == -1 && LoadConfig(ini).dialogueSubtitlesSettingFixObsolete == -1,
+              "DialogueSubtitlesSettingFix (removed): -1 by default and when missing");
+        put(ini, "[Fixes]\r\nDialogueSubtitlesSettingFix=1\r\n");
+        Check(LoadConfig(ini).dialogueSubtitlesSettingFixObsolete == 1, "DialogueSubtitlesSettingFix=1 in an old ini is read (one log line only)");
         put(ini, "[Fixes]\r\nDrawBehindLoadingScreen=0\r\n");
         {
             char why[160] = "";
@@ -1964,6 +1989,219 @@ int wmain(int argc, wchar_t** argv)
         }
     }
 
+    // AtmosphereDirtyFilter (S-118, after 2.0.0; review fixes s118fix-b): a PostSet is skipped only when its Set changed
+    // nothing AND the object's reflected properties equal those of the last rebuild through us. A fake class (this build's
+    // UE 5.3 UStruct / FField / FProperty / FBoolProperty layout) and object.
+    {
+        AtmosphereSentInfoOut si{};
+        AtmosphereSentTestInfo(&si);
+        printf("  property tables: RelativeLocation %zu, RelativeRotation %zu, RelativeScale3D %zu offset(s)\n", si.tables[0].size(),
+               si.tables[1].size(), si.tables[2].size());
+        Check(!si.tables[0].empty() && !si.tables[1].empty() && !si.tables[2].empty(),
+              "compare: the relative transform properties found in the property tables");
+        const uint64_t relNames[3] = {0x1111, 0x2222, 0x3333};  // fake FNames of RelativeLocation / Rotation / Scale3D
+        AtmosphereSentTestRelative(relNames);
+        const uint32_t otherOffs[3] = {0x61, 0x79, 0x91}, fakeOffs[3] = {0x60, 0x78, 0x90};
+        AtmosphereSentTestRelativeOffsets(otherOffs);  // tables that do not match the fake class: no layout check by them
+        AtmosphereSentTestLayout(false);
+        AtmosphereSentTestSetThread(GetCurrentThreadId());
+        alignas(16) static uint8_t propClass[0x40], boolClass[0x40];
+        *reinterpret_cast<uint64_t*>(propClass + 0x10) = 0x8000;            // CASTCLASS_FProperty
+        *reinterpret_cast<uint64_t*>(boolClass + 0x10) = 0x8000 | 0x20000;  // + CASTCLASS_FBoolProperty
+        alignas(16) static uint8_t fakeFields[12][0x80];
+        int nf = 0;
+        auto prop = [&](uint8_t* fc, int32_t off, int32_t elem, uint8_t* next, uint64_t name = 0x7777) {
+            uint8_t* f = fakeFields[nf++];
+            *reinterpret_cast<uint64_t*>(f + 0x20) = name;  // FField::NamePrivate
+            *reinterpret_cast<uint8_t**>(f + 0x08) = fc;
+            *reinterpret_cast<uint8_t**>(f + 0x18) = next;  // FField::Next (FFieldVariant is one pointer in this build)
+            *reinterpret_cast<int32_t*>(f + 0x30) = 1;      // FProperty::ArrayDim
+            *reinterpret_cast<int32_t*>(f + 0x34) = elem;   // ElementSize
+            *reinterpret_cast<int32_t*>(f + 0x44) = off;    // Offset_Internal
+            return f;
+        };
+        // base (a scene component): RelativeLocation 0x60, RelativeRotation 0x78, RelativeScale3D 0x90, a float at 0xA8
+        uint8_t* b4 = prop(propClass, 0xA8, 4, nullptr);
+        uint8_t* b3 = prop(propClass, 0x90, 0x18, b4, 0x3333);
+        uint8_t* b2 = prop(propClass, 0x78, 0x18, b3, 0x2222);
+        uint8_t* b1 = prop(propClass, 0x60, 0x18, b2, 0x1111);
+        // derived: floats 0x40 / 0x44, a bitfield bool (0x48, bit 0x02), a native bool (0x49), a vector at 0x50
+        uint8_t* d5 = prop(propClass, 0x50, 0x10, nullptr);
+        uint8_t* d4 = prop(boolClass, 0x49, 1, d5);
+        d4[0x70] = 1; d4[0x71] = 0; d4[0x72] = 0xFF; d4[0x73] = 0xFF;  // FBoolProperty FieldSize / ByteOffset / ByteMask / FieldMask
+        uint8_t* d3 = prop(boolClass, 0x48, 1, d4);
+        d3[0x70] = 1; d3[0x71] = 0; d3[0x72] = 0x02; d3[0x73] = 0x02;
+        uint8_t* d2 = prop(propClass, 0x44, 4, d3);
+        uint8_t* d1 = prop(propClass, 0x40, 4, d2);
+        alignas(16) static uint8_t base[0x100], derived[0x100], bad[0x100];
+        *reinterpret_cast<uint8_t**>(base + 0x50) = b1;
+        *reinterpret_cast<int32_t*>(base + 0x58) = 0x100;
+        *reinterpret_cast<uint8_t**>(derived + 0x40) = base;
+        *reinterpret_cast<uint8_t**>(derived + 0x50) = d1;
+        *reinterpret_cast<int32_t*>(derived + 0x58) = 0x100;
+        uint8_t* bp = prop(propClass, 0x400, 4, nullptr);  // an offset outside the object: the list is not usable
+        *reinterpret_cast<uint8_t**>(bad + 0x50) = bp;
+        *reinterpret_cast<int32_t*>(bad + 0x58) = 0xF8;
+        alignas(16) static uint8_t obj[0x100], pre[0x100], obj2[0xF8], pre2[0xF8];
+        *reinterpret_cast<uint8_t**>(obj + 0x10) = derived;
+        *reinterpret_cast<uint8_t**>(obj2 + 0x10) = bad;
+        auto set = [&](uint8_t* o, uint8_t* p, size_t n) { return AtmosphereSentTestSet(o, p) && memcmp(o, p, n) == 0; };
+        // the game's PostSet: the render-state dirty flag (0xB8 bit 0x04) and the end-of-frame list index (0xBC), neither a property
+        auto postSet = [](void* o) { static_cast<uint8_t*>(o)[0xB8] |= 0x04; *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(o) + 0xBC) = 7; };
+        auto endOfFrame = [](uint8_t* o, uintptr_t proxy) {  // the rebuild: flag and index back, a new render proxy pointer
+            o[0xB8] &= ~0x04; *reinterpret_cast<int32_t*>(o + 0xBC) = -1; *reinterpret_cast<uintptr_t*>(o + 0xB0) = proxy;
+        };
+        *reinterpret_cast<float*>(obj + 0x40) = 1.0f;
+        memcpy(pre, obj, sizeof obj);
+        Check(set(obj, pre, sizeof obj), "compare: layout not verified yet: compared as in 2.0.0, an unchanged Set is skipped (review S-A b)");
+        AtmosphereSentTestInfo(&si);
+        Check(!si.reflected && !si.layoutVerified && si.oldTest == 1, "compare: layout not verified: the class is not read as reflected (review S3)");
+        AtmosphereSentTestLayout(true);
+        Check(!set(obj, pre, sizeof obj), "compare: once verified, the class is read again; its first Set goes through (no copy yet)");
+        AtmosphereSentTestInfo(&si);
+        Check(si.reflected && si.properties == 6, "compare: 6 properties read (relative transform left out by name)");
+        AtmosphereSentTestPostSet(obj, postSet);
+        Check(set(obj, obj, sizeof obj), "compare: an unchanged Set in the same frame (dirty flag set) is skipped");
+        endOfFrame(obj, 0x1234560);
+        memcpy(pre, obj, sizeof obj);
+        Check(set(obj, pre, sizeof obj), "compare: after the rebuild (new proxy pointer, flags back) an unchanged Set is skipped");
+        *reinterpret_cast<float*>(obj + 0x7C) = 33.0f;  // RelativeRotation moved by Unreal's transform path
+        memcpy(pre, obj, sizeof obj);
+        Check(set(obj, pre, sizeof obj), "compare: a relative transform change is not compared (sent by Unreal itself)");
+        obj[0x48] |= 0x01;  // a bit next to the bitfield bool, not a property
+        memcpy(pre, obj, sizeof obj);
+        Check(set(obj, pre, sizeof obj), "compare: a bit beside a bitfield bool is not compared");
+        *reinterpret_cast<float*>(obj + 0x44) = 0.5f;  // a write by someone else, between two Sets
+        memcpy(pre, obj, sizeof obj);
+        Check(!AtmosphereSentTestSet(obj, pre), "compare: a change made outside the Sets goes through at the next Set");
+        AtmosphereSentTestInfo(&si);
+        Check(si.outside == 1, "compare: counted as a PostSet the old comparison skipped");
+        Check(!AtmosphereSentTestSet(obj, pre), "compare: and again at every Set until the rebuild");
+        AtmosphereSentTestPostSet(obj, postSet);
+        endOfFrame(obj, 0x2345670);
+        memcpy(pre, obj, sizeof obj);
+        Check(set(obj, pre, sizeof obj), "compare: once rebuilt, skipped again");
+        obj[0x48] |= 0x02;
+        memcpy(pre, obj, sizeof obj);
+        Check(!AtmosphereSentTestSet(obj, pre), "compare: the bitfield bool's bit is compared");
+        AtmosphereSentTestPostSet(obj, postSet);
+        endOfFrame(obj, 0x3456780);
+        obj[0x49] = 1;
+        memcpy(pre, obj, sizeof obj);
+        Check(!AtmosphereSentTestSet(obj, pre), "compare: a native bool's byte is compared");
+        obj[0x49] = 0;  // a Set writes the last rebuild's value back (the proxy may hold another one: review B1)
+        Check(!AtmosphereSentTestSet(obj, pre), "compare: a Set that writes the copy's value back goes through (as in 2.0.0)");
+        AtmosphereSentTestInfo(&si);
+        Check(si.setChanged == 1, "compare: counted as a PostSet only the combined test forwards");
+        *reinterpret_cast<float*>(obj + 0xA8) = 2.0f;  // the base class's own property
+        memcpy(pre, obj, sizeof obj);
+        Check(!AtmosphereSentTestSet(obj, pre), "compare: a base class's property is compared");
+        AtmosphereSentTestPostSet(obj, postSet);
+        endOfFrame(obj, 0x4567890);
+        memcpy(pre, obj, sizeof obj);
+        Check(set(obj, pre, sizeof obj), "compare: skipped after the rebuild");
+        // B1: the sun's brightness set in place by a setter (no rebuild, copy untouched), then the weather writes it back
+        const float v1 = *reinterpret_cast<float*>(obj + 0x40);
+        *reinterpret_cast<float*>(obj + 0x40) = 7.0f;  // SetIntensity: the proxy has 7 now
+        memcpy(pre, obj, sizeof obj);
+        *reinterpret_cast<float*>(obj + 0x40) = v1;    // the weather's Set: back to the copy's value
+        Check(!AtmosphereSentTestSet(obj, pre), "compare: a value set in place by a setter, then written back by a Set: goes through (review B1)");
+        // S2: an object re-created at the same address within 0.5 s: defaults, then the weather's first Set writes the old value
+        *reinterpret_cast<float*>(obj + 0x40) = 0.0f;
+        memcpy(pre, obj, sizeof obj);
+        *reinterpret_cast<float*>(obj + 0x40) = v1;
+        Check(!AtmosphereSentTestSet(obj, pre), "compare: an object re-created at the same address: its first Set goes through (review S2)");
+        // a Set that moves only the relative transform: goes through as in 2.0.0
+        memcpy(pre, obj, sizeof obj);
+        *reinterpret_cast<float*>(obj + 0x80) = 12.0f;
+        Check(!AtmosphereSentTestSet(obj, pre), "compare: a Set that changes only the relative transform goes through (as in 2.0.0)");
+        // Set(A) changes a property, its PostSet does not come; Set(B) changes nothing: still differs from the copy
+        memcpy(pre, obj, sizeof obj);
+        *reinterpret_cast<float*>(obj + 0x44) = 0.25f;
+        Check(!AtmosphereSentTestSet(obj, pre), "compare: Set(A) changing a property goes through");
+        memcpy(pre, obj, sizeof obj);
+        Check(!AtmosphereSentTestSet(obj, pre), "compare: Set(B) after it, unchanged itself: goes through (A not rebuilt yet)");
+        // S1: a PostSet that writes a property itself: the copy is taken after it
+        auto postSetWrites = [](void* o) { *reinterpret_cast<float*>(static_cast<uint8_t*>(o) + 0x44) = 0.75f; };
+        AtmosphereSentTestPostSet(obj, postSetWrites);
+        memcpy(pre, obj, sizeof obj);
+        Check(set(obj, pre, sizeof obj), "compare: the copy is taken after the PostSet: an unchanged Set then is skipped");
+        *reinterpret_cast<float*>(obj + 0x44) = 0.5f;
+        memcpy(pre, obj, sizeof obj);
+        Check(!AtmosphereSentTestSet(obj, pre), "compare: a later outside write of that property goes through");
+        AtmosphereSentTestPostSet(obj, postSet);
+        endOfFrame(obj, 0x4567891);
+        memcpy(pre, obj, sizeof obj);
+        Check(set(obj, pre, sizeof obj), "compare: skipped after the rebuild");
+        AtmosphereSentTestAge(600000);
+        Check(!AtmosphereSentTestSet(obj, pre), "compare: a copy not used for 0.6 s is not trusted (a load: the object may be new)");
+        AtmosphereSentTestPostSet(obj, postSet);
+        endOfFrame(obj, 0x5678900);
+        bool other = true;
+        std::thread([&] { other = AtmosphereSentTestSet(obj, pre); }).join();
+        AtmosphereSentTestInfo(&si);
+        Check(!other && si.otherThread == 1, "compare: a Set on another thread always goes through");
+        memcpy(pre, obj, sizeof obj);
+        Check(set(obj, pre, sizeof obj), "compare: the game thread's copy still holds");
+        // a class whose property list fails its checks: compared as in 2.0.0 (this Set only; review S-A b)
+        memcpy(pre2, obj2, sizeof obj2);
+        Check(AtmosphereSentTestSet(obj2, pre2), "compare: unusable property list: an unchanged Set is skipped as in 2.0.0");
+        AtmosphereSentTestInfo(&si);
+        Check(!si.reflected, "compare: unusable property list detected (offset outside the object)");
+        obj2[0x30] = 9;
+        Check(!AtmosphereSentTestSet(obj2, pre2), "compare: unusable list: a Set that changes a byte goes through");
+        AtmosphereSentTestPostSet(obj2, postSet);
+        *reinterpret_cast<uintptr_t*>(obj2 + 0xB0) = 0x6789000;  // the rebuild's new proxy pointer: no copy, no extra rebuild
+        memcpy(pre2, obj2, sizeof obj2);
+        Check(AtmosphereSentTestSet(obj2, pre2), "compare: unusable list: after the rebuild an unchanged Set is skipped (never slower than 2.0.0)");
+        // S-A a: the layout verified by a scene component's relative transform at the property tables' offsets
+        alignas(16) static uint8_t derivedB[0x100], derivedC[0x100], objB[0x100], objC[0x100];
+        memcpy(derivedB, derived, sizeof derived);
+        memcpy(derivedC, derived, sizeof derived);
+        *reinterpret_cast<uint8_t**>(objB + 0x10) = derivedB;
+        *reinterpret_cast<uint8_t**>(objC + 0x10) = derivedC;
+        AtmosphereSentTestLayout(false);
+        AtmosphereSentTestRelativeOffsets(fakeOffs);
+        memcpy(pre, objB, sizeof objB);
+        Check(!AtmosphereSentTestSet(objB, pre), "compare: relative transform by name at the tables' offsets: layout verified, first Set goes through");
+        AtmosphereSentTestInfo(&si);
+        Check(si.layoutVerified && si.reflected && si.properties == 6, "compare: layout verified without a light class (review S-A a)");
+        // S-A c: no FName constructor: the relative transform left out by the tables' offsets (and the layout checked by them)
+        const uint64_t noNames[3] = {0, 0, 0};
+        AtmosphereSentTestRelative(noNames);
+        AtmosphereSentTestLayout(false);
+        memcpy(pre, objC, sizeof objC);
+        AtmosphereSentTestSet(objC, pre);
+        AtmosphereSentTestInfo(&si);
+        Check(si.layoutVerified && si.reflected && si.properties == 6, "compare: without FName's constructor the relative transform is left out by offset (review S-A c)");
+        AtmosphereSentTestRelative(relNames);
+        // S-B: a full class table reuses its least recently used entry that no fresh copy points to
+        alignas(16) static uint8_t manyCls[40][0x100], manyObj[40][0x100], manyPre[0x100];
+        AtmosphereSentTestInfo(&si);
+        const uint64_t noClass0 = si.noClass;
+        int firstNoRoom = -1;
+        for (int i = 0; i < 40; ++i) {
+            memcpy(manyCls[i], derived, sizeof derived);
+            *reinterpret_cast<uint8_t**>(manyObj[i] + 0x10) = manyCls[i];
+            memcpy(manyPre, manyObj[i], sizeof manyPre);
+            AtmosphereSentTestSet(manyObj[i], manyPre);
+            AtmosphereSentTestPostSet(manyObj[i], postSet);  // a fresh copy: the entry is in use
+            AtmosphereSentTestInfo(&si);
+            if (firstNoRoom < 0 && si.noClass > noClass0) firstNoRoom = i;
+        }
+        Check(firstNoRoom > 0, "compare: a full table whose entries all have fresh copies: a new class rebuilds (no room)");
+        AtmosphereSentTestAge(600000);
+        AtmosphereSentTestInfo(&si);
+        const uint64_t noClass1 = si.noClass, reused1 = si.reused;
+        memcpy(manyPre, manyObj[39], sizeof manyPre);
+        Check(!AtmosphereSentTestSet(manyObj[39], manyPre), "compare: after the copies went stale, the new class gets an entry (first Set: no copy)");
+        AtmosphereSentTestInfo(&si);
+        Check(si.noClass == noClass1 && si.reused == reused1 + 1, "compare: the least recently used entry reused (review S-B)");
+        AtmosphereSentTestPostSet(manyObj[39], postSet);
+        memcpy(manyPre, manyObj[39], sizeof manyPre);
+        Check(AtmosphereSentTestSet(manyObj[39], manyPre), "compare: the reused entry compares as before (an unchanged Set skipped)");
+    }
+
     // RdgParallelTranslate: the RDG translate-priority site, switched on and off.
     Check(FindRdgParallelTranslateSite(), "RDG translate-priority site found");
     Check(RdgParallelTranslateSite() == game.base + 0x26B9B08, "site at exe+0x26B9B08");
@@ -2008,6 +2246,54 @@ int wmain(int argc, wchar_t** argv)
         Check(ff.threadFence == game.base + 0x265EC40 && ff.recycle == game.base + 0xDD03A0 && ff.refCount == 0x38,
               "frame fence: RHIThreadFence exe+0x265EC40, event release +0x38 -> exe+0xDD03A0");
         Check(ff.completeShift == 26, "frame fence: graph event complete bit 26");
+        // FrameGenOffRaceFix 2 (fgrace3, S-076): the immediate command list, where the engine calls RHIThreadFence on it
+        Check(FindImmediateCommandList() && ImmediateCommandListForTest() == game.base + 0x9206608,
+              "FrameGenOffRaceFix late \"on\" check: the immediate command list exe+0x9206608 (lea rcx; call RHIThreadFence)");
+        Check(ImmediateCommandListSitesForTest() == 4, "FrameGenOffRaceFix late \"on\" check: 4 engine calls of RHIThreadFence agree on it");
+        {
+            uint32_t topOff = 0, endOff = 0;
+            ImmediateCommandListOffsetsForTest(&topOff, &endOff);
+            Check(topOff == 0x98 && endOff == 0xA0, "FrameGenOffRaceFix late \"on\" check: the list's memory stack top / end +0x98 / +0xA0 (BeginFrame's)");
+            // >= 2 calls must agree, none may name another list
+            uint8_t a = 0, b = 0;
+            uint8_t* const two[] = {&a, &a};
+            uint8_t* const one[] = {&a};
+            uint8_t* const differ[] = {&a, &a, &b};
+            size_t agree = 0;
+            const char* why = nullptr;
+            const bool pickTwo = PickImmediateCommandList(two, 2, &agree, &why) == &a && agree == 2;
+            const bool pickOne = !PickImmediateCommandList(one, 1, &agree, &why) && why && strstr(why, "only one");
+            const bool pickNone = !PickImmediateCommandList(one, 0, &agree, &why) && why && strstr(why, "not found");
+            const bool pickDiffer = !PickImmediateCommandList(differ, 3, &agree, &why) && why && strstr(why, "two different");
+            Check(pickTwo && pickOne && pickNone && pickDiffer,
+                  "FrameGenOffRaceFix late \"on\" check: the list needs >= 2 agreeing engine calls (1 or 0 or a different one: unavailable)");
+            // the list's memory stack: a heap chunk (top <= end) is one; empty is not yet; anything else is not one
+            uint8_t* const chunk = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            uint8_t* const reserved = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x10000, MEM_RESERVE, PAGE_NOACCESS));
+            alignas(16) uint8_t fl[0x100] = {};
+            const auto set = [&](const void* top, const void* end) { memcpy(fl + 0x98, &top, 8); memcpy(fl + 0xA0, &end, 8); };
+            set(chunk + 0x100, chunk + 0x10000);
+            const bool plOk = ImmediateCommandListPlausible(fl, 0x98, 0xA0, &why) == 1;
+            set(chunk + 0x10000, chunk + 0x10000);
+            const bool plFull = ImmediateCommandListPlausible(fl, 0x98, 0xA0, &why) == 1;
+            set(nullptr, nullptr);
+            const bool plEmpty = ImmediateCommandListPlausible(fl, 0x98, 0xA0, &why) == 0;
+            set(chunk + 0x200, chunk + 0x100);
+            const bool plReversed = ImmediateCommandListPlausible(fl, 0x98, 0xA0, &why) == -1;
+            set(chunk, nullptr);
+            const bool plHalf = ImmediateCommandListPlausible(fl, 0x98, 0xA0, &why) == -1;
+            set(reserved, reserved + 0x1000);
+            const bool plUnmapped = ImmediateCommandListPlausible(fl, 0x98, 0xA0, &why) == -1;
+            set(game.text.begin, game.text.begin + 0x100);
+            const bool plImage = ImmediateCommandListPlausible(fl, 0x98, 0xA0, &why) == -1;
+            set(chunk, chunk + 0x100);
+            const bool plOffsets = ImmediateCommandListPlausible(fl, 0x98, 0xA8, &why) == -1;
+            Check(plOk && plFull && plEmpty, "FrameGenOffRaceFix late \"on\" check: a heap memory stack is a command list's; an empty one is not proof yet");
+            Check(plReversed && plHalf && plUnmapped && plImage && plOffsets,
+                  "FrameGenOffRaceFix late \"on\" check: top > end, one null, unmapped, inside the exe or other offsets: not a command list");
+            VirtualFree(chunk, 0, MEM_RELEASE);
+            VirtualFree(reserved, 0, MEM_RELEASE);
+        }
         Check(ff.rhiThreadFlag != nullptr, "frame fence: the RHI-thread flag BeginFrame reads");
         // The real BeginFrame runs below (through the detour and the trampoline) on a fake immediate command list: it
         // allocates its 16-byte command from the list's memory stack (+0x98 top, +0xA0 end), links it (+0x08) and, with
@@ -2033,6 +2319,8 @@ int wmain(int argc, wchar_t** argv)
         beginFrame(list);
         Check(link == g_fakeStack && *reinterpret_cast<uint8_t**>(g_fakeStack) == ff.commandVtable && g_fakeFences == 0,
               "fence off: BeginFrame queues its command as the game does (trampoline), no fence");
+        Check(ImmediateFenceUnavailable(),
+              "FrameGenOffRaceFix late \"on\" check: BeginFrame on a list other than the one found turns the check off (no fence ever)");
         SetFrameFence(true);
         reset();
         beginFrame(list);
@@ -2208,6 +2496,269 @@ int wmain(int argc, wchar_t** argv)
         submit(13);
         calls = TakeCalls();
         Check(calls.size() == 1 && is(calls[0], {13}, false), "off again: straight through");
+    }
+
+    // RdgSubmitBatchMacOff (S-128): the rule against faked Wine host facts (fake ntdll exports; no byte pattern, no game code).
+    {
+        struct F {
+            static const char* __cdecl Ver() { return "9.0-fake"; }
+            static void __cdecl HostDarwin(const char** s, const char** r) { *s = "Darwin"; *r = "24.1.0"; }
+            static void __cdecl HostLinux(const char** s, const char** r) { *s = "Linux"; *r = "6.8.0-deck"; }
+            static void __cdecl HostBsd(const char** s, const char** r) { *s = "FreeBSD"; *r = "14.1"; }
+            static void __cdecl HostEmpty(const char** s, const char** r) { *s = ""; *r = nullptr; }
+            static const char* __cdecl VerOdd() { return "9.\r\x01-x"; }
+            static void __cdecl HostOdd(const char** s, const char** r) { *s = "Linux"; *r = "6.8\n0-\xC3"; }
+        };
+        const void* ver = reinterpret_cast<const void*>(&F::Ver);
+        const WineHostInfo win = ReadWineHost(nullptr, nullptr);
+        const WineHostInfo mac = ReadWineHost(ver, reinterpret_cast<const void*>(&F::HostDarwin));
+        const WineHostInfo lin = ReadWineHost(ver, reinterpret_cast<const void*>(&F::HostLinux));
+        const WineHostInfo bsd = ReadWineHost(ver, reinterpret_cast<const void*>(&F::HostBsd));
+        const WineHostInfo missing = ReadWineHost(ver, nullptr);
+        const WineHostInfo empty = ReadWineHost(ver, reinterpret_cast<const void*>(&F::HostEmpty));
+        Check(!win.wine && !win.hostKnown && mac.wine && mac.hostKnown && !strcmp(mac.sysname, "Darwin") && !strcmp(mac.release, "24.1.0") &&
+                  !strcmp(mac.version, "9.0-fake") && lin.hostKnown && !strcmp(lin.sysname, "Linux") && missing.wine && !missing.hostKnown &&
+                  empty.wine && !empty.hostKnown,
+              "RdgSubmitBatchMacOff: the Wine host read (no Wine; Darwin; Linux; export missing; empty answer)");
+        const int B = 32;
+        Check(RdgSubmitBatchEffective(B, RdgSubmitBatchOffOnHost(1, win)) == B, "RdgSubmitBatchMacOff=1 on Windows (no Wine): batch stays 32");
+        Check(RdgSubmitBatchEffective(B, RdgSubmitBatchOffOnHost(1, mac)) == 0, "RdgSubmitBatchMacOff=1 under Wine on Darwin: batch 0");
+        Check(RdgSubmitBatchEffective(B, RdgSubmitBatchOffOnHost(1, lin)) == B, "RdgSubmitBatchMacOff=1 under Wine on Linux (Proton): batch stays 32");
+        Check(RdgSubmitBatchEffective(B, RdgSubmitBatchOffOnHost(1, bsd)) == B, "RdgSubmitBatchMacOff=1 under Wine on another known host: batch stays 32");
+        Check(RdgSubmitBatchEffective(B, RdgSubmitBatchOffOnHost(1, missing)) == 0 && RdgSubmitBatchEffective(B, RdgSubmitBatchOffOnHost(1, empty)) == 0,
+              "RdgSubmitBatchMacOff=1 under Wine with an unknown host (export missing or empty): batch 0");
+        Check(RdgSubmitBatchEffective(B, RdgSubmitBatchOffOnHost(0, mac)) == B && RdgSubmitBatchEffective(B, RdgSubmitBatchOffOnHost(0, missing)) == B,
+              "RdgSubmitBatchMacOff=0 (never): batch stays 32 on a Mac and on an unknown host");
+        Check(RdgSubmitBatchEffective(0, RdgSubmitBatchOffOnHost(0, win)) == 0 && RdgSubmitBatchEffective(16, false) == 16,
+              "RdgSubmitBatch keeps its meaning: 0 stays 0, other values pass through");
+        // The [host] line: names only, never a path.
+        char t[64];
+        HostNameTail("/home/bob/.steam/steam/compatibilitytools.d/GE-Proton9-20", t, sizeof t);
+        Check(!strcmp(t, "GE-Proton9-20"), "HostNameTail: a unix path gives the last name only");
+        HostNameTail("Z:\\home\\bob\\steamapps\\common\\Proton 9.0 (Beta)\\", t, sizeof t);
+        Check(!strcmp(t, "Proton 9.0 (Beta)"), "HostNameTail: a Windows-style path with a trailing slash gives the last name only");
+        HostNameTail("/home/bob/tool;rm -rf", t, sizeof t);
+        Check(!t[0], "HostNameTail: odd characters in the name give nothing");
+        HostNameTail("", t, sizeof t);
+        Check(!t[0], "HostNameTail: empty gives nothing");
+        HostNameTail("/", t, sizeof t);
+        Check(!t[0], "HostNameTail: a bare slash gives nothing");
+        char tiny[6];
+        HostNameTail("/a/Proton-9.0", tiny, sizeof tiny);
+        Check(!tiny[0], "HostNameTail: a name too long for the buffer gives nothing");
+        // ReadHostEnv with process-local variables (the only place a user path enters the log); every variable is put back after.
+        {
+            static const wchar_t* const kVars[] = {L"STEAM_COMPAT_TOOL_PATHS", L"STEAM_COMPAT_DATA_PATH", L"PROTON_VERSION", L"CX_ROOT", L"CX_BOTTLE", L"SteamDeck"};
+            constexpr int kN = 6;
+            std::wstring saved[kN];
+            bool had[kN];
+            for (int i = 0; i < kN; ++i) {
+                wchar_t b[2048];
+                const DWORD n = GetEnvironmentVariableW(kVars[i], b, 2048);
+                had[i] = n != 0;  // (a value over 2047 characters is not ours: none of these is set that long by the harness)
+                if (n && n < 2048) saved[i] = b;
+                SetEnvironmentVariableW(kVars[i], nullptr);
+            }
+            const auto set = [](const wchar_t* name, const wchar_t* v) { SetEnvironmentVariableW(name, v); };
+            const auto clear = [&] { for (int i = 0; i < kN; ++i) SetEnvironmentVariableW(kVars[i], nullptr); };
+            const auto lower = [](const char* t) { std::string s(t); for (char& c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c))); return s; };
+            char line[400];
+            const WineHostInfo wlin = lin;
+            const WineHostInfo wmac = mac;
+
+            clear();
+            HostEnv e = ReadHostEnv();
+            Check(!e.proton && !e.crossover && !e.steamDeck && !e.protonName[0], "ReadHostEnv: nothing set gives nothing");
+            FormatHostLine(wlin, 10, 0, 19045, e, line, sizeof line);
+            Check(strstr(line, "via plain Wine"), "[host] line from an empty environment: plain Wine");
+
+            set(L"STEAM_COMPAT_TOOL_PATHS", L"/home/bob/.steam/root/compatibilitytools.d/GE-Proton9-20:/home/bob/.steam/root/steamapps/common/SteamLinuxRuntime_sniper");
+            e = ReadHostEnv();
+            Check(e.proton && !strcmp(e.protonName, "GE-Proton9-20") && !e.crossover, "ReadHostEnv: a colon-separated unix tool list gives the first entry's name");
+            FormatHostLine(wlin, 10, 0, 19045, e, line, sizeof line);
+            Check(strstr(line, "via Proton (GE-Proton9-20)") && !strstr(lower(line).c_str(), "bob") && !strchr(line, '/'), "[host] line from the tool list: the name, no user name, no path");
+            set(L"STEAM_COMPAT_TOOL_PATHS", L"/home/bob/.steam/root/compatibilitytools.d/GE-Proton9-20/");
+            e = ReadHostEnv();
+            Check(e.proton && !strcmp(e.protonName, "GE-Proton9-20"), "ReadHostEnv: a trailing slash is ignored");
+            set(L"STEAM_COMPAT_TOOL_PATHS", L"\\home\\bob\\steamapps\\common\\Proton 9.0 (Beta)");
+            e = ReadHostEnv();
+            Check(e.proton && !strcmp(e.protonName, "Proton 9.0 (Beta)"), "ReadHostEnv: backslashes work as slashes");
+            set(L"STEAM_COMPAT_TOOL_PATHS", L"Z:\\home\\bob\\compatibilitytools.d\\Proton-9.0:Z:\\x\\runtime");
+            e = ReadHostEnv();
+            Check(e.proton && !strcmp(e.protonName, "Proton-9.0"), "ReadHostEnv: a drive letter's colon is not the list separator");
+            set(L"STEAM_COMPAT_TOOL_PATHS", L"Z:/home/bob/Proton-9.0");
+            e = ReadHostEnv();
+            Check(e.proton && !strcmp(e.protonName, "Proton-9.0"), "ReadHostEnv: a drive letter with forward slashes");
+            set(L"STEAM_COMPAT_TOOL_PATHS", L"\\\\bobs-pc\\share\\tools\\Proton-9.0");
+            e = ReadHostEnv();
+            Check(e.proton && !strcmp(e.protonName, "Proton-9.0"), "ReadHostEnv: a UNC path gives the last name only (no server, no share)");
+            set(L"STEAM_COMPAT_TOOL_PATHS", L"\\\\bobs-pc\\share");
+            e = ReadHostEnv();
+            FormatHostLine(wlin, 10, 0, 19045, e, line, sizeof line);
+            Check(e.proton && !strstr(lower(line).c_str(), "bob"), "ReadHostEnv: a UNC path with only a share never shows the server");
+            set(L"STEAM_COMPAT_TOOL_PATHS", L"/home/bob/Pr\u00f6ton");
+            e = ReadHostEnv();
+            Check(e.proton && !e.protonName[0], "ReadHostEnv: a non-ASCII name is not logged (Proton is still seen)");
+            set(L"STEAM_COMPAT_TOOL_PATHS", L"/home/\u0431\u043e\u0431/Proton 9.0");
+            e = ReadHostEnv();
+            Check(e.proton && !strcmp(e.protonName, "Proton 9.0"), "ReadHostEnv: non-ASCII folders above the name are dropped with the path");
+            {
+                std::wstring longPath = L"/home/bob/";
+                longPath.append(2000, L'x');
+                set(L"STEAM_COMPAT_TOOL_PATHS", longPath.c_str());
+                e = ReadHostEnv();
+                Check(e.proton && !e.protonName[0], "ReadHostEnv: a 2000-character value is still seen as Proton, its name is not logged");
+                FormatHostLine(wlin, 10, 0, 19045, e, line, sizeof line);
+                Check(strstr(line, "via Proton;") && !strstr(line, "plain Wine") && !strstr(lower(line).c_str(), "bob"), "[host] line for an over-long value: Proton, no name, not plain Wine");
+            }
+
+            // PROTON_VERSION overrides the name from the tool list, but only when it is a plain name.
+            set(L"STEAM_COMPAT_TOOL_PATHS", L"/home/bob/tools/GE-Proton9-20");
+            set(L"PROTON_VERSION", L"9.0-3");
+            e = ReadHostEnv();
+            Check(e.proton && !strcmp(e.protonName, "9.0-3"), "ReadHostEnv: PROTON_VERSION takes precedence over the tool list");
+            set(L"PROTON_VERSION", L"/home/bob/x;y");
+            e = ReadHostEnv();
+            Check(e.proton && !strcmp(e.protonName, "GE-Proton9-20"), "ReadHostEnv: an odd PROTON_VERSION leaves the name from the tool list");
+            {
+                std::wstring longVer(2000, L'9');
+                set(L"PROTON_VERSION", longVer.c_str());
+                e = ReadHostEnv();
+                Check(e.proton && !strcmp(e.protonName, "GE-Proton9-20"), "ReadHostEnv: an over-long PROTON_VERSION leaves the name unchanged");
+            }
+            clear();
+            set(L"PROTON_VERSION", L"9.0-3");
+            e = ReadHostEnv();
+            Check(e.proton && !strcmp(e.protonName, "9.0-3"), "ReadHostEnv: PROTON_VERSION alone");
+            clear();
+            set(L"STEAM_COMPAT_DATA_PATH", L"/home/bob/.steam/steam/steamapps/compatdata/2623190");
+            e = ReadHostEnv();
+            FormatHostLine(wlin, 10, 0, 19045, e, line, sizeof line);
+            Check(e.proton && !e.protonName[0] && strstr(line, "via Proton;") && !strstr(lower(line).c_str(), "bob") && !strstr(line, "2623190"),
+                  "ReadHostEnv: STEAM_COMPAT_DATA_PATH alone means Proton and is never printed");
+
+            // CrossOver: presence only; the bottle's name (user text) is never printed; it wins over Proton variables in the label.
+            clear();
+            set(L"CX_BOTTLE", L"Bob's Bottle");
+            e = ReadHostEnv();
+            FormatHostLine(wmac, 10, 0, 19045, e, line, sizeof line);
+            Check(e.crossover && !e.proton && strstr(line, "via CrossOver") && !strstr(lower(line).c_str(), "bob"), "ReadHostEnv: CX_BOTTLE means CrossOver, the bottle name is not logged");
+            clear();
+            set(L"CX_ROOT", L"/Applications/CrossOver.app/Contents/SharedSupport/CrossOver");
+            e = ReadHostEnv();
+            FormatHostLine(wmac, 10, 0, 19045, e, line, sizeof line);
+            Check(e.crossover && strstr(line, "via CrossOver") && !strchr(line, '/'), "ReadHostEnv: CX_ROOT means CrossOver, no path");
+            set(L"STEAM_COMPAT_TOOL_PATHS", L"/home/bob/tools/GE-Proton9-20");
+            e = ReadHostEnv();
+            FormatHostLine(wmac, 10, 0, 19045, e, line, sizeof line);
+            Check(e.crossover && e.proton && strstr(line, "via CrossOver") && !strstr(line, "Proton ("), "route precedence: CrossOver variables beat Proton variables");
+            {
+                std::wstring longRoot(2000, L'r');
+                clear();
+                set(L"CX_ROOT", longRoot.c_str());
+                e = ReadHostEnv();
+                Check(e.crossover, "ReadHostEnv: an over-long CX_ROOT still means CrossOver");
+            }
+            clear();
+            set(L"SteamDeck", L"1");
+            e = ReadHostEnv();
+            Check(e.steamDeck && !e.proton, "ReadHostEnv: SteamDeck=1");
+            set(L"SteamDeck", L"0");
+            e = ReadHostEnv();
+            Check(!e.steamDeck, "ReadHostEnv: SteamDeck=0 is not a Steam Deck");
+
+            clear();
+            for (int i = 0; i < kN; ++i)
+                if (had[i]) SetEnvironmentVariableW(kVars[i], saved[i].c_str());
+            // (a value over 2047 characters would not have been saved; the harness sets none of these)
+        }
+        // Wine's own strings: plain printable text only.
+        {
+            char pt[16];
+            HostPlainText("5.0-bob-laptop", pt, sizeof pt);
+            Check(!strcmp(pt, "5.0-bob-laptop"), "HostPlainText: plain text unchanged");
+            HostPlainText("a\r\nb\tc\x01\xC3\xA9\x7F", pt, sizeof pt);
+            Check(!strcmp(pt, "a??b?c????"), "HostPlainText: control characters and high bytes become '?'");
+            HostPlainText("0123456789ABCDEFGHIJ", pt, sizeof pt);
+            Check(strlen(pt) == 15 && !strncmp(pt, "0123456789ABCDE", 15), "HostPlainText: cut to the buffer size");
+            HostPlainText(nullptr, pt, sizeof pt);
+            Check(!pt[0], "HostPlainText: null gives nothing");
+            const WineHostInfo bad = ReadWineHost(reinterpret_cast<const void*>(&F::VerOdd), reinterpret_cast<const void*>(&F::HostOdd));
+            char line[400];
+            FormatHostLine(bad, 10, 0, 19045, HostEnv(), line, sizeof line);
+            bool clean = true;
+            for (const char* p = line; *p; ++p)
+                if (static_cast<unsigned char>(*p) < 0x20 || static_cast<unsigned char>(*p) > 0x7E) clean = false;
+            Check(clean && strstr(line, "Wine 9.?\?-x on Linux 6.8?0-?"), "[host] line: control characters from Wine are shown as '?'");
+        }
+        // The longest possible lines stay inside the 400-character buffer of the start-up code (sprintf_s overflow ends the process).
+        {
+            WineHostInfo big;
+            big.wine = true;
+            big.hostKnown = true;
+            memset(big.version, 'v', sizeof big.version - 1);
+            memset(big.sysname, 'S', sizeof big.sysname - 1);
+            memset(big.release, 'r', sizeof big.release - 1);
+            HostEnv pe;
+            pe.proton = true;
+            pe.steamDeck = true;
+            memset(pe.protonName, 'p', sizeof pe.protonName - 1);
+            char line[400];
+            memset(line, 'x', sizeof line);
+            FormatHostLine(big, 4294967295u, 4294967295u, 4294967295u, pe, line, sizeof line);
+            Check(memchr(line, 0, sizeof line) && strlen(line) < 360 && strstr(line, "4294967295.4294967295.4294967295"), "[host] line: Proton, every field at its maximum, fits with margin");
+            HostEnv ce;
+            ce.crossover = true;
+            ce.steamDeck = true;
+            FormatHostLine(big, 4294967295u, 4294967295u, 4294967295u, ce, line, sizeof line);
+            Check(strlen(line) < 360, "[host] line: CrossOver, every field at its maximum, fits");
+            FormatHostLine(big, 4294967295u, 4294967295u, 4294967295u, HostEnv(), line, sizeof line);
+            Check(strlen(line) < 360, "[host] line: plain Wine, every field at its maximum, fits");
+            big.hostKnown = false;
+            FormatHostLine(big, 4294967295u, 4294967295u, 4294967295u, pe, line, sizeof line);
+            Check(strlen(line) < 360, "[host] line: unknown host, every field at its maximum, fits");
+            WineHostInfo win2;
+            FormatHostLine(win2, 4294967295u, 4294967295u, 4294967295u, pe, line, sizeof line);
+            Check(strlen(line) < 360 && strstr(line, "not under Wine"), "[host] line: Windows, numbers at their maximum, fits");
+        }
+        {
+            HostEnv pe;
+            pe.proton = true;
+            strcpy_s(pe.protonName, "GE-Proton9-20");
+            pe.steamDeck = true;
+            char line[400];
+            FormatHostLine(lin, 10, 0, 19045, pe, line, sizeof line);
+            Check(strstr(line, "Wine 9.0-fake on Linux 6.8.0-deck via Proton (GE-Proton9-20) on a Steam Deck") && strstr(line, "10.0.19045") &&
+                      !strchr(line, '/') && !strchr(line, '\\'),
+                  "[host] line, Proton on a Steam Deck: names the route and version, no path");
+            HostEnv ce;
+            ce.crossover = true;
+            FormatHostLine(mac, 10, 0, 19045, ce, line, sizeof line);
+            Check(strstr(line, "on Darwin 24.1.0 via CrossOver"), "[host] line, CrossOver on a Mac");
+            FormatHostLine(mac, 10, 0, 19045, HostEnv(), line, sizeof line);
+            Check(strstr(line, "via Wine on macOS"), "[host] line, Wine on a Mac without CrossOver variables");
+            FormatHostLine(lin, 10, 0, 19045, HostEnv(), line, sizeof line);
+            Check(strstr(line, "via plain Wine"), "[host] line, Wine on Linux without Proton variables");
+            FormatHostLine(missing, 10, 0, 19045, HostEnv(), line, sizeof line);
+            Check(strstr(line, "unknown host OS"), "[host] line, host not known");
+            FormatHostLine(win, 10, 0, 26300, HostEnv(), line, sizeof line);
+            Check(strstr(line, "Windows 11 (10.0.26300)") && strstr(line, "not under Wine"), "[host] line, Windows 11");
+            FormatHostLine(win, 10, 0, 19045, HostEnv(), line, sizeof line);
+            Check(strstr(line, "Windows 10 (10.0.19045)") != nullptr, "[host] line, Windows 10 build");
+        }
+        const WineHostInfo real = WineHostFacts();
+        Check(!real.wine && !RdgSubmitBatchOffOnHost(1, real), "this PC is Windows itself: the key does nothing");
+        wchar_t tmp[MAX_PATH], path[MAX_PATH];
+        GetTempPathW(MAX_PATH, tmp);
+        swprintf_s(path, L"%sopf_macoff_test.ini", tmp);
+        DeleteFileW(path);
+        Check(Config().rdgSubmitBatchMacOff == 1 && LoadConfig(path).rdgSubmitBatchMacOff == 1 && LoadConfig(path).rdgSubmitBatch == 32,
+              "RdgSubmitBatchMacOff: the public default is 1 since 2.0.1 (missing key), RdgSubmitBatch still 32");
+        WritePrivateProfileStringW(L"Fixes", L"RdgSubmitBatchMacOff", L"0", path);
+        Check(LoadConfig(path).rdgSubmitBatchMacOff == 0, "RdgSubmitBatchMacOff=0 is read");
+        WritePrivateProfileStringW(L"Fixes", L"RdgSubmitBatchMacOff", L"1", path);
+        Check(LoadConfig(path).rdgSubmitBatchMacOff == 1, "RdgSubmitBatchMacOff=1 is read");
+        DeleteFileW(path);
     }
 
     // ClothConfigCache: the cloth config copy in FClothSimulationProxy::Tick_GameThread's InitializeConfigs loop.
@@ -2743,8 +3294,14 @@ int wmain(int argc, wchar_t** argv)
     // StarlightLoadFix (selftest_starlightload.h): discovery, fail-closed copies, install, the hooks with fakes (#58).
     starlightload::Run(game);
 
-    // PersuasionSubtitleFix (selftest_persub.h): discovery, fail closed, install, the hook with fakes (#57).
+    // PersuasionSubtitleFix (selftest_persub.h): the subtitle option, discovery, fail closed, install, the override with fakes (#57).
     persub::Run(game);
+    // PersuasionWheelResetFix (selftest_perswheel.h): S-130, the persuasion wheel readied after a net-zero round.
+    perswheel::Run(game);
+    // MenuGpuWarm (selftest_gpuwarm.h): S-108, the card kept busy while a player menu closes.
+    gpuwarm::Run(game);
+    // WaterVolumeDryGroundFix (selftest_drywater.h): S-122 / issue #64, PR #75.
+    drywater::Run(game);
     // PairedRefLoadedGuard (selftest_pairedref.h): issue #65.
     pairedref::Run(game);
     // TaskMapReadGuard (selftest_taskguard.h): S-109.
@@ -2753,6 +3310,9 @@ int wmain(int argc, wchar_t** argv)
     padbt::Run(game);
     // RiddenHorseRemovalFix (selftest_riddenhorse.h): S-066.
     riddenhorse::Run(game);
+    // GoneObjectCommandGuard (selftest_gonecmd.h): issue #67; after RiddenHorseRemovalFix, as in the DLL (the combat-set
+    // handler: its pattern spans our merge window there).
+    gonecmd::Run(game);
     // EffectShaderAfterLoadFix (selftest_fxload.h): S-111.
     fxload::Run(game);
 
@@ -3229,6 +3789,8 @@ int wmain(int argc, wchar_t** argv)
             SetWorldSoundPositionFix(false);
         }
     }
+    // SwimSoundPositionFix (selftest_swimsound.h): S-123 (found with #64), char_fol_swim's switch defaults through the same bank-loader hooks.
+    swimsound::Run();
 
     // ArrowHitSoundFix (GitHub #52): an NPC's arrow hit's thud is posted once, on the arrow: the shooter's weapon's posts are
     // left out when the hit's thud is already on the arrow, else moved to the arrow; the arrow's own post is not repeated after
@@ -3744,6 +4306,8 @@ int wmain(int argc, wchar_t** argv)
     BarFinishRun(game);
     // TopicSort / PluginPrefetch (selftest_gapfix.h): the game's sort run from the mapped exe against ours; the prefetch's path and list rules.
     GapFixRun(game);
+    // MenuFilePrefetch (selftest_menuprefetch.h): the menu folder from the exe path; the read walk on a temporary folder.
+    MenuPrefetchRun();
     // FormCastCache / OwnerScanHint (selftest_s058cut.h): the game's casts and walk run from the mapped exe against the hooks.
     S058CutRun(game);
     // GcPassAfterBusy (selftest_gchold.h): discovery on the mapped exe (nothing patched), the hold with a fake engine.
@@ -3802,10 +4366,14 @@ int wmain(int argc, wchar_t** argv)
     gateparent::Run(game);
     // ArmsAfterSwimFix (selftest_armswim.h): the arm pitch's after-swim blend, then the stub on fakes.
     aswim::Run(game);
+    // SceneClockCarry (selftest_sceneclock.h): S-116 / #66, the old engine's scene-clock adds, then the stub on a test clock.
+    sceneclock::Run(game);
     // CompassMountedHeadingFix (selftest_compass.h): the compass setter, bridge, offset function and HUD heading; maths; install.
     cmps::Run(game);
     // HorseTurnDeadBand (selftest_horseturn.h): PhysicsRotation, the horse's turn target and its vtable slot; decision; install.
     hturn::Run(game);
+    // SwitchLookRestoreFix (selftest_switchlook.h): S-120 / #48, the switch-restore rules on fakes, SetMaterial / GetMaterial, install.
+    switchlook::Run(game);
     // CellBufferPacedEvict (lab prototype): spare cell buffer slots, overflow torn down one cell per OT frame (selftest_cellbuf.h); after
     // the ledger's test, which detours the same grid-change entry. RowPreload first: it reads CellBufferPacedEvict's real
     // sites, which the cell buffer test replaces with fakes.
@@ -4851,6 +5419,33 @@ int wmain(int argc, wchar_t** argv)
                 uint64_t cn3, cr3, cs3x;
                 PerceptionLosTestCrossCounts(&cn3, &cr3, &cs3x);
                 Check(cr3 == cr2, "perclos cross-round: a new frame does not take an older frame's batch");
+                PerceptionLosTestSetCross(false, nullptr);
+            }
+            // the round-period table is PerceptionLosCrossRound's only (loscrossgate, 2026-12-10; lead from Necroseed, #63): with
+            // the key off no round is recorded; with it on the table stays bounded; a live switch on starts from an empty table
+            {
+                static uint64_t fr2 = 1;
+                auto frameFn2 = []() -> uint64_t { return fr2; };
+                PerceptionLosTestSetCross(false, static_cast<uint64_t (*)()>(frameFn2));
+                for (uintptr_t i = 1; i <= 3000; ++i) PerceptionLosTestPrefetch(reinterpret_cast<uint8_t*>(i << 6), nullptr, nullptr);
+                const int offCount = PerceptionLosTestSchedCount();
+                Check(offCount == 0, "perclos cross-round off: 3000 rounds of distinct NPCs record nothing (table stays empty)");
+                PerceptionLosTestFlipCross(true);
+                int maxOn = 0;
+                for (uintptr_t i = 1; i <= 3000; ++i) {
+                    fr2 = i;
+                    PerceptionLosTestPrefetch(reinterpret_cast<uint8_t*>(i << 6), nullptr, nullptr);
+                    maxOn = (std::max)(maxOn, PerceptionLosTestSchedCount());
+                }
+                const int endOn = PerceptionLosTestSchedCount();
+                PerceptionLosTestFlipCross(false);
+                PerceptionLosTestPrefetch(reinterpret_cast<uint8_t*>(64), nullptr, nullptr);
+                const int afterOff = PerceptionLosTestSchedCount();
+                PerceptionLosTestFlipCross(true);
+                PerceptionLosTestPrefetch(reinterpret_cast<uint8_t*>(64), nullptr, nullptr);
+                const int afterOn = PerceptionLosTestSchedCount();
+                Check(maxOn > 0 && maxOn <= 768 && afterOff == endOn && afterOn == 1,
+                      "perclos cross-round on: 3000 distinct NPCs keep the table at <= 768 of 1024 slots; a live switch on starts empty");
                 PerceptionLosTestSetCross(false, nullptr);
             }
             PerceptionLosTestSetOverlap(false);
@@ -7559,6 +8154,7 @@ int wmain(int argc, wchar_t** argv)
     wlg::WaterLineSelfTest(game);   // WaterLineGate
     svb::SaveBytesSelfTest(game);   // SaveBytesBulk / SaveThumbnailAsync
     srid::SaveRefIdSelfTest(game);  // SaveRefIdIndex
+    sdb::SaveDataBulkSelfTest(game);  // SaveDataBulk
     rsu::RigSetupSelfTest(game);    // RigVmHashMemo / RigLogicMapCache
     rtm::RigTmplSelfTest(game);     // RigImportTemplate
     fpm::FarPawnSelfTest(game);     // FarPawnMoveHalfRate / FarHorseMove
@@ -7583,8 +8179,11 @@ int wmain(int argc, wchar_t** argv)
     LoadKeepRun(game);              // MenuLoadKeep (selftest_loadkeep.h): TryLoad by pattern (nothing installed), logic with fakes
     WaterRebuildSkipRun(game);      // WaterRebuildSkip (selftest_waterskip.h): discovery only (nothing installed), logic on fakes
     StringTableMemoRun(game);       // StringTableMemo (selftest_stmemo.h): discovery only (nothing installed), logic with a fake
+    nmc::Run();                     // MonitorNativeCache (selftest_nativecache.h)
+    OldMenuFixRun(game);            // ItemSortMemo (selftest_oldmenufix.h): discovery only, logic with a fake
     GpuShotRun(game);               // GpuMenuShot (selftest_gpushot.h): discovery only, the shader's arithmetic, the shader on this GPU
     ThumbLeftoverRun(game);         // SaveThumbLeftoverFix (selftest_thumbleft.h)
+    ShotRebindRun(game);            // MenuShotRebindFix (selftest_shotrebind.h)
     fpc::FpsCapSelfTest(game);      // FrameRateLimitAtStart
     nlf::NavLinkSelfTest(game);     // NavLinkFast
     objrep::ObjectReplaceSelfTest(game);  // ObjectReplaceCrashGuard
@@ -8219,6 +8818,130 @@ int wmain(int argc, wchar_t** argv)
         Check(fixedOverlap, "FrameGenOffRaceFix on: that \"on\" waits its turn and returns OK without reaching AMD; the \"off\" stays");
         Check(sequential, "FrameGenOffRaceFix on: an \"off\" then an \"on\" in turn, and \"on\" after \"on\", all reach AMD");
         Check(insideOk && insideOn == 0, "FrameGenOffRaceFix: the thread inside AMD's configure, its start, call site and on/off are known for the hang record");
+
+        // FrameGenOffRaceFix 2 (fgrace3, S-076): an "off" from the render thread queues an RHI thread fence (fake events: incomplete
+        // until their bit 26 is set); an "on" that comes while it has not run was queued before the "off": mode 1 counts it and
+        // passes it, mode 2 returns OK without passing it; once the fence has run "on"s pass. "Off"s from other threads queue none.
+        {
+            struct RtOff {
+                static DWORD WINAPI Run(void*) {
+                    using SetDescFn = HRESULT(WINAPI*)(HANDLE, PCWSTR);
+                    if (const auto set = reinterpret_cast<SetDescFn>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription")))
+                        set(GetCurrentThread(), L"RenderThread 9");
+                    alignas(8) uint8_t d[144] = {};
+                    const uint64_t t = 0x00020002;
+                    memcpy(d, &t, 8);
+                    d[57] = 1;
+                    return FrameGenOrderTestCall(true, d);
+                }
+            };
+            const auto rtOff = [] {
+                HANDLE h = CreateThread(nullptr, 0, &RtOff::Run, nullptr, 0, nullptr);
+                WaitForSingleObject(h, 5000);
+                CloseHandle(h);
+            };
+            FrameFenceTestFakes(reinterpret_cast<void*>(&FakeThreadFence), reinterpret_cast<void*>(&FakeRecycle));
+            PrepareFrameGenLateOnCheck();
+            // a fake immediate list with a heap memory stack (the image's own list is not live in the self-test)
+            alignas(16) static uint8_t fakeList[0x100];
+            static uint8_t fakeChunk[0x1000];
+            const auto setStack = [&](const void* top, const void* end) { memcpy(fakeList + 0x98, &top, 8); memcpy(fakeList + 0xA0, &end, 8); };
+            setStack(fakeChunk, fakeChunk + sizeof fakeChunk);
+            ImmediateCommandListTestSet(fakeList);
+            FrameGenRaceTestReset();
+            SetFrameGenOffRaceFix(1);
+            rOns = 0; rOffs = 0;
+            const int fences0 = g_fakeFences, recycled0 = g_fakeRecycled;
+            rtOff();
+            FakeEvent* const ev1 = &g_fakeEvents[(g_fakeFences - 1) % 16];
+            rc = FrameGenRaceTestCounters();
+            const bool fenced = g_fakeFences == fences0 + 1 && rc.fences == 1 && rOffs == 1 && !g_fakeFenceLock;
+            cfg[56] = 1; cfg[57] = 1; C(70);  // mode 1: late, passed and counted
+            rc = FrameGenRaceTestCounters();
+            const bool lateCounted = rOns == 1 && rc.late == 1 && rc.lateDropped == 0 && rc.dropped == 0;
+            SetFrameGenOffRaceFix(2);
+            C(71);  // mode 2: late, not passed
+            rc = FrameGenRaceTestCounters();
+            const bool lateDropped = rOns == 1 && rc.late == 2 && rc.lateDropped == 1;
+            char ringC[1024] = "", ringF[2560] = "";
+            LARGE_INTEGER nq; QueryPerformanceCounter(&nq); const uint64_t nowQ = static_cast<uint64_t>(nq.QuadPart);
+            FrameGenConfigureRingText(ringC, sizeof ringC, nowQ, true);
+            FrameGenConfigureRingText(ringF, sizeof ringF, nowQ, false);
+            Log("[selftest] fgrace3 ring (summary): %s", ringC);
+            const bool ringOk = strstr(ringC, "off render thread") && strstr(ringC, "not passed (late: queued before the \"off\")") &&
+                                strstr(ringC, "passed late") && strstr(ringF, "frameID 71") && strstr(ringF, "render thread");
+            ev1->head |= 1ull << 26;  // the RHI thread ran the fence
+            C(72);
+            rc = FrameGenRaceTestCounters();
+            const bool afterFence = rOns == 2 && rc.late == 2 && rc.lateDropped == 1;
+            cfg[56] = 0; C(73);  // an "off" from a thread that is not the render thread: no fence
+            rc = FrameGenRaceTestCounters();
+            const bool otherOff = rc.fences == 1 && g_fakeFences == fences0 + 1;
+            rtOff();  // a second fence replaces the first (its reference released: recycled)
+            rc = FrameGenRaceTestCounters();
+            const bool replaced = rc.fences == 2 && g_fakeRecycled == recycled0 + 1 && g_fakeLastRecycled == ev1;
+            cfg[56] = 1; C(74);
+            rc = FrameGenRaceTestCounters();
+            const bool secondLate = rOns == 2 && rc.lateDropped == 2;
+            SetFrameGenOffRaceFix(0);
+            C(75);  // mode 0: no late check
+            rc = FrameGenRaceTestCounters();
+            const bool mode0 = rOns == 3 && rc.late == 3 && rc.lateDropped == 2;
+            Check(fenced, "FrameGenOffRaceFix 2: an \"off\" from the render thread queues an RHI thread fence (RHIThreadFence(false), no lock fence)");
+            Check(lateCounted, "FrameGenOffRaceFix 1: an \"on\" while that fence has not run is counted as late and passed to AMD");
+            Check(lateDropped, "FrameGenOffRaceFix 2: that late \"on\" returns OK without reaching AMD");
+            Check(afterFence && secondLate, "FrameGenOffRaceFix 2: \"on\"s pass once the fence has run; a new \"off\"'s fence counts again");
+            Check(otherOff && replaced, "FrameGenOffRaceFix 2: \"off\"s from other threads queue no fence; a new fence releases the previous event");
+            Check(mode0, "FrameGenOffRaceFix 0: no late check, \"on\"s pass");
+            Check(ringOk, "hang record: the last frame generation configures (on/off, thread, inside AMD, passed / not passed / late)");
+
+            // no separate RHI thread (-norhithread): RHIThreadFence returns no event; nothing is late, "on"s pass in mode 2
+            SetFrameGenOffRaceFix(2);
+            FrameGenRaceTestReset();
+            rOns = 0; rOffs = 0;
+            g_fakeFenceNull = true;
+            const int null0 = g_fakeNullFences;
+            rtOff();
+            cfg[56] = 1; C(76);
+            rc = FrameGenRaceTestCounters();
+            g_fakeFenceNull = false;
+            Check(g_fakeNullFences == null0 + 1 && rc.fences == 0 && rc.late == 0 && rc.lateDropped == 0 && rOns == 1 && rOffs == 1,
+                  "FrameGenOffRaceFix 2 without an RHI thread: no fence event, nothing late, the \"on\" passes");
+
+            // an empty memory stack at the "off": no fence yet (nothing late), the next "off" with a non-empty one fences
+            ImmediateCommandListTestSet(fakeList);
+            setStack(nullptr, nullptr);
+            FrameGenRaceTestReset();
+            rOns = 0; rOffs = 0;
+            const int fencesE = g_fakeFences;
+            rtOff();
+            cfg[56] = 1; C(77);
+            rc = FrameGenRaceTestCounters();
+            const bool emptyNoFence = g_fakeFences == fencesE && rc.fences == 0 && rc.late == 0 && rOns == 1 && !ImmediateFenceUnavailable();
+            setStack(fakeChunk, fakeChunk + sizeof fakeChunk);
+            rtOff();
+            rc = FrameGenRaceTestCounters();
+            const bool thenFence = g_fakeFences == fencesE + 1 && rc.fences == 1;
+            g_fakeEvents[(g_fakeFences - 1) % 16].head |= 1ull << 26;
+            Check(emptyNoFence && thenFence, "FrameGenOffRaceFix 2: an empty memory stack at an \"off\" queues no fence yet; the next \"off\" does");
+
+            // the late check unavailable (the list failed its check): no fence ever, mode 2 acts as 1, the hang record says so
+            ImmediateCommandListTestSet(fakeList);
+            setStack(fakeChunk + 0x200, fakeChunk + 0x100);  // top > end: not a command list
+            FrameGenRaceTestReset();
+            rOns = 0; rOffs = 0;
+            const int fencesU = g_fakeFences;
+            rtOff();
+            cfg[56] = 1; C(78);
+            rc = FrameGenRaceTestCounters();
+            Check(ImmediateFenceUnavailable() && !FrameGenLateOnCheckAvailable() && g_fakeFences == fencesU && rc.fences == 0 &&
+                      rc.late == 0 && rc.lateDropped == 0 && rOns == 1 && rOffs == 1 && FrameGenOffRaceFixMode() == 2,
+                  "FrameGenOffRaceFix 2 with the late check unavailable: no fence, the \"on\" passes (acts as 1)");
+            setStack(fakeChunk, fakeChunk + sizeof fakeChunk);
+            ImmediateCommandListTestSet(nullptr);
+            SetFrameGenOffRaceFix(0);
+            cfg[57] = 0;
+        }
         SetFrameGenOffRaceFix(false);
         FrameGenRaceTestReset();
         FrameGenQuietTestReset(false);

@@ -89,7 +89,7 @@ thread_local Tl t_tl;
 using ExecFn = uint64_t (*)(void*, void*, void*, void*);
 ExecFn g_exec = nullptr;
 std::atomic<int> g_reuse{0};   // unit 0: 0 off, 1 reuse, 2 verify (run the trace anyway and compare)
-std::atomic<uint64_t> s_entries{0}, s_reused{0}, s_outside{0}, s_execs{0}, s_verified{0}, s_verifyDiff{0};
+std::atomic<uint64_t> s_reused{0}, s_outside{0}, s_execs{0}, s_verified{0}, s_verifyDiff{0};
 // per unit (0, 1): calls, calls that found an identical earlier trace of the same run (counted in every mode), reused,
 // verified and verified-with-a-different-result
 std::atomic<uint64_t> s_uCalls[2]{}, s_uRepeats[2]{}, s_uReused[2]{}, s_uVerified[2]{}, s_uDiff[2]{};
@@ -111,7 +111,6 @@ template <class Call>
 void TraceCore(int u, uint8_t* ctx, const double* start, const double* end, uint8_t ch, float radius, uint8_t* hit, double* loc,
                double* nrm, Call call)
 {
-    if (u == 0) s_entries.fetch_add(1, std::memory_order_relaxed);
     s_uCalls[u].fetch_add(1, std::memory_order_relaxed);
     Tl& t = t_tl;
     const bool inExec = t.depth > 0;
@@ -312,7 +311,6 @@ void LogRigTraceReuseStats()
     const double frames = static_cast<double>(frame - g_statFrame);
     g_statFrame = frame;
     const uint64_t ex = s_execs.exchange(0), outside = s_outside.exchange(0);
-    s_entries.exchange(0);
     uint64_t uc[2], ur[2], uu[2], uv[2], ud[2];
     for (int k = 0; k < 2; ++k) {
         uc[k] = s_uCalls[k].exchange(0); ur[k] = s_uRepeats[k].exchange(0); uu[k] = s_uReused[k].exchange(0);

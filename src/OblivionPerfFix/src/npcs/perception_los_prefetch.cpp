@@ -240,6 +240,9 @@ struct Sched {
 };
 constexpr int kSched = 1024;  // open addressing on the NPC pointer
 Sched g_sched[kSched];
+int g_schedCount = 0;    // filled slots; the table starts over at kSchedMax (bounded probes, no stale NPCs kept for ever)
+constexpr int kSchedMax = kSched * 3 / 4;
+bool g_crossWas = false;  // the cross-round state at the last round (game thread): a switch on starts an empty table
 double g_frameUs = 16667.0, g_frameStartUs = 0;
 uint64_t g_seenFrame = ~0ull;
 uint64_t (*g_frameFn)() = &NpcPacingFrame;  // self-test: a stand-in counter
@@ -488,6 +491,13 @@ void Join()
 }
 
 // ---- each NPC's round period (cross-round prediction; game thread) ----
+void ClearSched()
+{
+    memset(g_sched, 0, sizeof g_sched);
+    g_schedCount = 0;
+    g_seenFrame = ~0ull;
+    g_frameStartUs = 0;
+}
 Sched* SchedFor(uint8_t* npc, bool insert)
 {
     size_t h = (reinterpret_cast<uintptr_t>(npc) >> 4) * 0x9E3779B97F4A7C15ull;
@@ -496,6 +506,12 @@ Sched* SchedFor(uint8_t* npc, bool insert)
         if (s.npc == npc) return &s;
         if (!s.npc) {
             if (!insert) return nullptr;
+            if (g_schedCount >= kSchedMax) {  // start over: periods are learnt again within two rounds per NPC
+                memset(g_sched, 0, sizeof g_sched);
+                g_schedCount = 0;
+                return SchedFor(npc, true);
+            }
+            ++g_schedCount;
             s.npc = npc;
             s.lastUs = 0;
             s.periodUs = 0;
@@ -625,7 +641,15 @@ void Prefetch(uint8_t* self, const uint8_t* list, const uint8_t* settings)
     Inc(g_s.rounds);
     const double now = QpcUs();
     const uint64_t frame = g_frameFn();
-    if (self) NoteRound(self, now, frame);
+    // each NPC's round period is learnt only for PerceptionLosCrossRound (lab key; the shipped prefetch never reads it). Until
+    // 2026-12-10 every round was recorded with the key off too, in a table never cleared in play: once full, each new NPC's
+    // round scanned all of it (lead from Necroseed, #63). A switch on starts from an empty table.
+    const bool crossOn = g_cross.load(std::memory_order_relaxed);
+    if (crossOn != g_crossWas) {
+        g_crossWas = crossOn;
+        if (crossOn) ClearSched();
+    }
+    if (self && crossOn) NoteRound(self, now, frame);
     // the frame counter must be running (NpcCreationPacing's frame hook): a counter that has not moved for 100 ms would let a
     // frame batch serve rounds of later frames
     const bool cross = g_cross.load(std::memory_order_relaxed) && frame != 0 && now - g_frameStartUs < 100000.0;
@@ -1120,11 +1144,12 @@ void PerceptionLosTestSetCross(bool on, uint64_t (*frameFn)())
 {
     g_cross = on;
     g_frameFn = frameFn ? frameFn : &NpcPacingFrame;
-    memset(g_sched, 0, sizeof g_sched);
-    g_seenFrame = ~0ull;
-    g_frameStartUs = 0;
+    ClearSched();
+    g_crossWas = on;
     g_frameUs = 16667.0;
 }
+int PerceptionLosTestSchedCount() { return g_schedCount; }
+void PerceptionLosTestFlipCross(bool on) { g_cross = on; }  // as the monitor thread's live switch (no clear)
 void PerceptionLosTestCrossCounts(uint64_t* npcs, uint64_t* rounds, uint64_t* served)
 {
     *npcs = g_s.crossNpcs.load();

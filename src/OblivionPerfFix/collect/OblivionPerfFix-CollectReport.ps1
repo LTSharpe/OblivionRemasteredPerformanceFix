@@ -45,7 +45,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$ScriptVersion = '3'
+$ScriptVersion = '4'
 $script:TextCap = 4MB    # per text file: the start (up to 64 KB) and the newest part are kept above this (smaller when the zip is too big)
 $HeadBytes = 64KB
 $MaxEvents = 60
@@ -189,6 +189,50 @@ function Find-GameExe([string]$dir) {
     }
     return $null
 }
+function Get-Mo2Info([string[]]$dirs) {
+    # Mod Organizer 2 (a mod folder <base>\mods\<name>\...): the game writes the mod's log and crash report into MO2's
+    # overwrite folder (or a profile's folder), not into the mod's own folder. Read only: the folders under <base>\overwrite
+    # and <base>\profiles (5 levels at most) that hold OblivionPerfFix files, and the game folder from <base>\ModOrganizer.ini.
+    $bases = New-Object System.Collections.Generic.List[string]
+    $logDirs = New-Object System.Collections.Generic.List[string]
+    $gamePaths = New-Object System.Collections.Generic.List[string]
+    foreach ($m in $dirs) {
+        $d = $m
+        for ($i = 0; $i -lt 8 -and $d; $i++) {
+            $p = Split-Path -Parent $d
+            if (-not $p) { break }
+            if ((Split-Path -Leaf $d) -ieq 'mods' -and (Test-Path -LiteralPath (Join-Path $p 'overwrite') -PathType Container)) { Add-Unique $bases $p; break }
+            $d = $p
+        }
+    }
+    foreach ($b in $bases) {
+        foreach ($sub in 'overwrite', 'profiles') {
+            $root = Join-Path $b $sub
+            if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
+            $cands = @($root) + @(Get-ChildItem -LiteralPath $root -Directory -Recurse -Depth 4 -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+            foreach ($c in $cands) { if (Test-ModFolder $c) { Add-Unique $logDirs $c } }
+        }
+        $ini = Join-Path $b 'ModOrganizer.ini'
+        if (Test-Path -LiteralPath $ini -PathType Leaf) {
+            try {
+                $gm = [regex]::Match((Get-Content -LiteralPath $ini -Raw), '(?m)^gamePath=(?:@ByteArray\()?([^\r\n)]+)\)?\s*$')
+                if ($gm.Success) { Add-Unique $gamePaths (($gm.Groups[1].Value -replace '\\\\', '\') -replace '/', '\') }
+            } catch { }
+        }
+    }
+    return @{ Bases = @($bases); LogDirs = @($logDirs); GamePaths = @($gamePaths) }
+}
+function Find-GameExeElsewhere([string[]]$gamePaths) {
+    # the exe not next to the mod folder (MO2, a mod folder elsewhere): MO2's game folder, then the usual install folders
+    foreach ($g in @($gamePaths) + @(Get-GameRoots)) {
+        if (-not $g) { continue }
+        foreach ($sub in 'OblivionRemastered\Binaries\Win64', 'OblivionRemastered\Binaries\WinGDK', 'Content\OblivionRemastered\Binaries\WinGDK') {
+            $e = Find-GameExe (Join-Path $g $sub)
+            if ($e) { return $e }
+        }
+    }
+    return $null
+}
 function Get-SavedFolders {
     $docs = New-Object System.Collections.Generic.List[string]
     if ($DocumentsRoot) { foreach ($d in $DocumentsRoot) { $docs.Add($d) } }
@@ -225,7 +269,12 @@ $script:zipFs = $null
 function Get-FileTime([string]$path) {
     try { return (Get-Item -LiteralPath $path -ErrorAction Stop).LastWriteTime } catch { return $null }
 }
+function Protect-Entry([string]$entry) {
+    # zip entry names (and so the manifest's file list) are scrubbed like the text; '<user>' becomes '_user_'
+    return ((Protect-Text $entry) -replace '[<>:"|?*]', '_')
+}
 function Add-Text([string]$entry, [string]$text, [string]$source, $time = $null) {
+    $entry = Protect-Entry $entry
     $b = (New-Object Text.UTF8Encoding $false).GetBytes($text)
     $e = $script:zip.CreateEntry($entry, [IO.Compression.CompressionLevel]::Optimal)
     $st = $e.Open()
@@ -263,6 +312,7 @@ function Add-TailFile([string]$entry, [string]$path, [int64]$cap) {
     Add-Text $entry $t (Split-Path -Leaf $path) (Get-FileTime $path)
 }
 function Add-BinaryFile([string]$entry, [string]$path) {
+    $entry = Protect-Entry $entry
     $fs = $null
     try { $fs = Open-Shared $path } catch { Note "could not read $entry ($($_.Exception.Message))"; return }
     try {
@@ -523,6 +573,9 @@ Write-Host $sep
 
 if ($GameDir) { $startDir = $GameDir } else { $startDir = $here }
 $modDirs = @(Get-ModFolders $startDir)
+$mo2 = Get-Mo2Info $modDirs
+$mo2LogDirs = @($mo2.LogDirs | Where-Object { $d = $_; -not @($modDirs | Where-Object { $_ -ieq $d }).Count })
+$logDirs = @($modDirs) + @($mo2LogDirs)
 $savedDirs = @(Get-SavedFolders)
 
 # a tool started from the wrong folder makes a zip without the mod's DLL or ini: say so first
@@ -551,8 +604,10 @@ if (-not $modDirs.Count) {
     Write-Host ' No OblivionPerfFix files found next to this script or in the usual game folders.'
     Write-Host ' Copy this script into the game folder that holds version.dll (OblivionRemastered\Binaries\Win64, or WinGDK on Game Pass).'
 }
-foreach ($m in $modDirs) { Write-Host (' Mod folder : ' + $m) }
-foreach ($s in $savedDirs) { Write-Host (' Game data  : ' + $s) }
+foreach ($m in $modDirs) { Write-Host (' Mod folder : ' + (Protect-Text $m)) }
+foreach ($m in $mo2LogDirs) { Write-Host (' MO2 files  : ' + (Protect-Text $m)) }
+foreach ($b in $mo2.Bases) { if (-not $mo2LogDirs.Count) { Note "Mod Organizer 2 folder $b : no OblivionPerfFix log or crash report found in its overwrite or profiles folder" } }
+foreach ($s in $savedDirs) { Write-Host (' Game data  : ' + (Protect-Text $s)) }
 if (-not $savedDirs.Count) { Note 'no "My Games\Oblivion Remastered\Saved" folder found (checked the profile Documents and OneDrive Documents)' }
 
 # the crash dump question comes first, so that the rest runs unattended
@@ -566,7 +621,7 @@ $crashFolders = @()
 $crashList = New-Object System.Collections.Generic.List[string]    # for manifest.txt: every crash folder found, its time and process id, and whether it is in the zip
 # the newest crash / hang record of the mod says which game session (process id, start time) to look for
 $sum = $null
-if ($modDirs.Count) { $sum = Get-NewestSummary $modDirs }
+if ($logDirs.Count) { $sum = Get-NewestSummary $logDirs }
 $haveRecord = $sum -ne $null
 if ($crashAll.Count) {
     $pick = @()
@@ -654,6 +709,11 @@ if (-not $zipPath) {
 # ---- things that are the same for every try of the zip: system text, Windows events, the game's program folder
 $exePaths = @()
 foreach ($m in $modDirs) { $exe = Find-GameExe $m; if ($exe -and ($exePaths -notcontains $exe)) { $exePaths += $exe } }
+$exeElsewhere = $false
+if (-not $exePaths.Count -and $modDirs.Count) {
+    $exe = Find-GameExeElsewhere $mo2.GamePaths
+    if ($exe) { $exePaths += $exe; $exeElsewhere = $true }
+}
 $sy = New-Object System.Text.StringBuilder
 [void]$sy.AppendLine("OblivionPerfFix-CollectReport $ScriptVersion, collected $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') (UTC offset $([TimeZoneInfo]::Local.BaseUtcOffset))")
 try {
@@ -691,6 +751,7 @@ foreach ($exe in $exePaths) {
     try { $ver = ', file version ' + $ei.VersionInfo.FileVersion } catch { }
     [void]$sy.AppendLine("Game exe: $($ei.Name), $($ei.Length) bytes, written $($ei.LastWriteTime.ToString('yyyy-MM-dd HH:mm'))$ver, $(Get-PeInfo $exe)")
 }
+if ($exeElsewhere) { [void]$sy.AppendLine("Game exe: found in the game's folder ($(Split-Path -Parent $exePaths[0])), not next to the mod folder") }
 if (-not $exePaths.Count) { [void]$sy.AppendLine('Game exe: not found next to the mod folder') }
 $sysText = Protect-Text $sy.ToString()
 
@@ -742,7 +803,7 @@ $otherFiles = @()
 if ($exeDir) { $otherFiles = Get-OtherModFiles $exeDir $docRoots }
 
 # ---- the pasteable summary (clipboard): the newest crash / hang record's, else start-up lines
-if (-not $sum) { $sum = Get-FallbackSummary $modDirs $sysText }
+if (-not $sum) { $sum = Get-FallbackSummary $logDirs $sysText }
 $summaryText = Protect-Text $sum.Text
 $preNotes = @($notes)
 
@@ -768,6 +829,20 @@ function Invoke-Collect([bool]$withDump) {
             $di = Get-Item -LiteralPath $dllP
             Note ("$label : {0} is {1} bytes, written {2}" -f $di.Name, $di.Length, $di.LastWriteTime.ToString('yyyy-MM-dd HH:mm')) -Quiet
         } else { Note "$label : no version.dll / OblivionPerfFix.dll in this folder" }
+    }
+    # Mod Organizer 2: the log and crash report the game wrote into MO2's overwrite / profile folders
+    foreach ($m in $mo2LogDirs) {
+        $rel = Split-Path -Leaf $m
+        foreach ($bs in $mo2.Bases) {
+            $pre = $bs.TrimEnd('\') + '\'
+            if ($m.StartsWith($pre, [StringComparison]::OrdinalIgnoreCase)) { $rel = $m.Substring($pre.Length) }
+        }
+        $label = 'mo2/' + (((Protect-Text $rel) -split '[\\/]' | Where-Object { $_ }) -join '-' -replace '[^A-Za-z0-9._-]', '_')
+        $files = @()
+        foreach ($p in 'OblivionPerfFix*.log', 'OblivionPerfFix-crash*.txt', 'OblivionPerfFix-gpu*.txt') {
+            $files += @(Get-ChildItem -LiteralPath $m -Filter $p -File -ErrorAction SilentlyContinue)
+        }
+        foreach ($f in @($files | Sort-Object FullName -Unique)) { Add-TextFile ("$label/" + $f.Name) $f.FullName }
     }
     # the fallback log when the normal one could not be written
     if ($env:TEMP) {
@@ -834,10 +909,10 @@ function Invoke-Collect([bool]$withDump) {
     [void]$mf.AppendLine("(file time = when the original file was last written, local time, UTC offset $([TimeZoneInfo]::Local.BaseUtcOffset))")
     foreach ($i in $zipItems) {
         if ($i.Time) { $tt = 'file time ' + $i.Time.ToString('yyyy-MM-dd HH:mm:ss') } else { $tt = 'made when collected' }
-        [void]$mf.AppendLine(('  {0}  ({1} bytes, {2})' -f $i.Entry, $i.Bytes, $tt))
+        [void]$mf.AppendLine(('  {0}  ({1} bytes, {2})' -f (Protect-Entry $i.Entry), $i.Bytes, $tt))
     }
     [void]$mf.AppendLine('  manifest.txt')
-    if ($crashList.Count) { [void]$mf.AppendLine(''); [void]$mf.AppendLine("The game's crash folders (newest first; which belong to the same game session as the newest record of the mod):"); foreach ($l in $crashList) { [void]$mf.AppendLine('  ' + $l) } }
+    if ($crashList.Count) { [void]$mf.AppendLine(''); [void]$mf.AppendLine("The game's crash folders (newest first; which belong to the same game session as the newest record of the mod):"); foreach ($l in $crashList) { [void]$mf.AppendLine('  ' + (Protect-Text $l)) } }
     if ($notes.Count) { [void]$mf.AppendLine(''); [void]$mf.AppendLine('Notes:'); foreach ($n in $notes) { [void]$mf.AppendLine('  ' + (Protect-Text $n)) } }
     Add-Text 'manifest.txt' $mf.ToString() 'manifest'
 }

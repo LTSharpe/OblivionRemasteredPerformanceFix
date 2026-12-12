@@ -172,6 +172,8 @@ next run starts in seconds; it closes by itself after 20 idle minutes.
 - It starts a **new game with the default character**: your saves are not loaded or changed. The camera is in a
   spectator mode (no HUD, nothing can die, and nobody notices the player: no character walks up to it, talks to it or
   attacks it; characters among themselves behave as usual).
+  The spectator view fills the window on any screen shape (in 2.0.0 and earlier it was a 16:9 picture with black bars on
+  screens that are not 16:9, so results there rendered fewer pixels than normal play).
 - Unless you watch, it changes the game's display settings for the run and **puts your settings, config files,
   `OblivionPerfFix.ini` and autosaves back** when the game closes.
 - **After a graphics driver update** the fix shows the game's own shader screen once at the first start (`ShaderScreenAfterDriverChange`):
@@ -191,7 +193,12 @@ next run starts in seconds; it closes by itself after 20 idle minutes.
 ## Reading the results
 Each run writes `captures\bench\<time>-<label>\`: `report.md` (tables), `result.json` (everything, including the
 settings in effect and `OblivionPerfFix.log`), frame logs, screenshots and frame-time plots.
-- **fps and 1% low** (the frame rate of the slowest 1% of frames, what you feel as stutter).
+- **fps and lows:** the 1% low is `1000 / p99_frame_ms` (in `report.md` and `result.json`); the 0.1% low,
+  `1000 / p99.9_frame_ms`, is only in `result.json`. The full runner takes the percentile as the nearest-rank frame; the
+  kit's `Bench-Report.ps1` interpolates P99, so its number can differ slightly from the runner's. These percentile
+  reciprocals are not the reciprocal of the mean time of the slowest 1% or 0.1% of frames, which other tools often
+  report: compare lows only between tools that use the same definition, and keep shown-frame, rendered-frame and
+  game-thread numbers apart.
 - **Game / Render / RHI ms**: CPU time per frame of the three main engine threads; the busiest one limits the frame
   rate when the GPU doesn't. These move less with noise than fps does.
 - **Doors:** the worst frame after arriving (the hitch as the picture comes back), the longest gap without a frame, and
@@ -229,7 +236,7 @@ tools\Sample-Timeline.ps1 -OutPrefix captures\t1 -Seconds 10          # the samp
 | a run was stopped half-way, or the game is still running hidden | `tools\Run-Benchmark.ps1 -Close`: closes it and restores settings, saves and UE4SS |
 | `BENCH-RESULT partial` | some scenes failed; the report says which and why (often a crash, then the runner restarted the game) |
 | `frameCapture: cpu-only` in a result | PresentMon could not follow frames to the display; frame times are CPU-side, GPU busy is missing. The log has a `PresentMon diagnosis:` line |
-| your game or Documents folder isn't found | set `$env:OBLIVION_GAME_DIR` (the folder with `OblivionRemastered\`) or `$env:OBLIVION_SAVED_DIR` (`...\My Games\Oblivion Remastered\Saved`); `tools\GamePaths.ps1` shows what it found. A copy of the game outside Steam (no `steam_api64.dll` in the folder) is started directly |
+| your game or Documents folder isn't found | set `$env:OBLIVION_GAME_DIR` (the folder with `OblivionRemastered\`) or `$env:OBLIVION_SAVED_DIR` (`...\My Games\Oblivion Remastered\Saved`); `tools\GamePaths.ps1` shows what it found. A copy of the game outside Steam (no `steam_api64.dll` in the folder) is started directly; a copy that has `steam_api64.dll` but is not the one Steam starts needs `$env:OBLIVION_LAUNCH_METHOD = 'Direct'` as well (`Direct` needs a copy that starts without Steam; it is ignored without `OBLIVION_GAME_DIR`) |
 | UE4SS state unclear | `tools\Install-UE4SS.ps1 -Status` |
 | a warning that `Engine.ini has N setting(s) of your own` | your `...\Saved\Config\Windows\Engine.ini` holds settings the game does not write (usually an engine-tweak mod's file; it stays there after an uninstall). Every benchmark game runs with them, so the results are not the stock game's: rename the file (the game makes a fresh one) to measure without them. A read-only `Engine.ini` also stops `-IniCvars` |
 | a warning that starts `SAVED RESOLUTION:` | a run with your own settings (`-Profile own`, `user`) found the size of the benchmark's small window (854x480) saved as yours, so it runs at that size. If you did not choose it, an earlier benchmark version left it behind after a run that stopped early: set your resolution again in the game's options. |
@@ -238,6 +245,11 @@ tools\Sample-Timeline.ps1 -OutPrefix captures\t1 -Seconds 10          # the samp
 with Documents on OneDrive, the game still uses `C:\Users\<you>\Documents`). The runner's working files go to `run\`
 in the repository (git-ignored; `$env:OBLV_BENCH_RUNTIME` moves it). Run logs name only the game's and Steam's windows,
 never other programs' window titles (`$env:OBLV_BENCH_LOG_TITLES = 1` logs all of them, for debugging).
+What `report.md` and the `result-*.json` files of `Bench-Report.ps1` hold is scrubbed in one place, `Get-PathScrubs` /
+`Protect-LocalText` / `Protect-LocalJson` in `tools\GamePaths.ps1`: the game folder (`<game folder>`), the Steam library, the Saved
+folder, the kit's own folder, your profile, AppData and temp folders, any other drive or network path (`<path>`), your user name
+and PC name. JSON is scrubbed string by string (its doubled backslashes are why the old clean-up missed every folder there).
+The runner scrubs the DLL log lines its `result.json` keeps the same way. `tools\Test-PathScrub.ps1` checks it without the game.
 
 ## UE4SS: only for the benchmark
 PresentMon (by Intel) records frame times. UE4SS is a widely used Unreal modding tool; the benchmark's Lua mod

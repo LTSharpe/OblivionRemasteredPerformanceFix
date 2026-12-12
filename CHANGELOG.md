@@ -9,6 +9,244 @@ Downloads, checksums and build attestations: https://github.com/LTSharpe/Oblivio
 Bug fixes say whose bug it was: **game bug** = also happens without OblivionPerfFix (in the game, its engine or a
 driver library); **our bug** = caused by an earlier version of OblivionPerfFix.
 
+## 2.0.1
+2026-12-12. For Oblivion Remastered, Steam build 19115871 (Game Pass experimental).
+
+**In short:** faster container, map and save frames, fixes for game bugs (menus
+and saves slowing down after a container, doors that stop responding on very long saves, the Chameleon look staying
+after Invisibility, swim sounds and splashes in the wrong place, stuck persuasion cones, a crash after a move in the
+saddle and one when a command arrives for a character that is gone) and fixes for our own bugs (a black-screen freeze
+with frame generation still possible in 2.0.0, colour flashes on a Mac, upload pages kept in system memory on 8 GB
+cards, dialogue subtitles gone for some players). Everything below is on by default; each entry names the key that
+switches it off (an `.ini` from an earlier version without these keys gets the same defaults).
+
+### Performance
+- **Opening a container: shorter pause, most for players who carry a lot** (`ItemSortMemo`; a
+  performance improvement, not a bug fix): the list of a chest's, body's or shop container's items and everything you
+  carry was sorted by working out both items' condition again for every comparison. Each item's condition is now worked
+  out once per list. In our lab test the condition work went from about 7 ms to nothing per open with about 170 items and
+  from about 24 ms with about 320 items. The list is exactly the same. `ItemSortMemo=0`: as before.
+- **Opening a container: the list's rows made without two searches through every earlier row** (`ItemTileFast`;
+  a performance improvement, not a bug fix): for each item the game looked through every row made so
+  far for one to re-use (there are none when a container opens) and looked up the list's scroll bar by a name search that
+  also went through every row made so far, so both grew with the square of the number of items. The first is skipped when
+  the list starts empty, the second is remembered while one list is built (new rows' names are checked first). The rows,
+  their order and everything shown are exactly the same. `ItemTileFast=0`: as before.
+- **Shorter pause when the game saves** (`SaveDataBulk`; a performance improvement, not a bug
+  fix): the game's own save data (mostly the physics state of every movable object) is written without converting the
+  same names to text again and again and without growing its buffer step by step. In our lab test with two long games'
+  saves the save's frame went from about 203 to 140 ms (5.9 MB save) and from 111 to 82 ms (2.8 MB save). The saves are
+  byte for byte the same. `SaveDataBulk=0`: as before.
+- **Map opens and closes faster** (`MapIconKeep`; a performance improvement, not a bug fix):
+  the map's markers are kept when you close it and used again by the next open, after being set up as new ones, instead
+  of being made anew each time. In our lab test the opening frame went from about 190 to 111 ms and the closing frame from
+  about 50 to 32 ms. Same markers; every open still shows them as the game builds them. `MapIconKeep=0`: as before.
+- **Map, one marker rebuild less per open** (`MapPopupSpread` + 16, so `21`, the new default;
+  a performance improvement, not a bug fix): the second full rebuild of the map's markers two frames after opening is skipped when its
+  list equals the markers shown; that frame about 180 -> 30 ms in our lab test. Same markers; each open still starts fresh.
+- **First conversation of a session after a virus-definition update or a restart: should no longer wait on slow menu file
+  reads** (`MenuFilePrefetch`, game behaviour). The first time a menu opens, the game reads its
+  layout files from disk while the frame waits; right after Windows has updated its virus definitions (a few times a day)
+  or after a restart those first reads can be slow (3-5 ms per file in our start-ups); in one of our play sessions that
+  began right after such an update, the first conversation took about 17 ms longer than the next one. A low-priority
+  helper now reads the game's menu layout files (about 80 files, 1.1 MB) once right after the game starts, so those
+  first reads should come from memory. It covers an update before the game starts, not one during a session. It only
+  reads (files deployed as symbolic links are skipped); every menu is built as before. All our test runs had the files
+  already cached, so the gain in a slow start-up is not yet measured. Tested on an NVMe disk only. `MenuFilePrefetch=0`:
+  as before.
+- **Game start, Graphics settings page and display changes: a slow question to Windows asked once instead of every
+  time** (`MonitorNativeCache`; **our cost**, added in 1.2.4 by `MonitorNativeFromWindows`).
+  Since 1.2.4 the mod asks Windows for each monitor's preferred resolution every time the game re-reads your monitors
+  (about 12 times while the game starts, four times the first time the Graphics page is built, and after display
+  changes such as the safe-zone setting), and Windows takes about 6.5 ms to answer each time on our test PC. The answer
+  is now kept per monitor and asked again whenever anything we can read that it depends on changes (the monitor, its
+  data or EDID override, the connection, a driver restart, its resolution list, the resolution or the refresh rate), so
+  the game sees the same resolutions as before. On our test PC a monitor re-read went from 12.1 to 5.7 ms, and the two
+  frames of a safe-zone change from 52-56 to 21-28 ms. `MonitorNativeCache=0`: as before.
+
+### Game bug fixes
+- **Menus and saves no longer slow down after you open a container** (`MenuShotRebindFix`; **game bug**, also
+  without the mod). Opening a chest, a body or a shelf asks for the menu's background picture twice, and the game forgot the
+  first request in between without letting go of it. From then on, until you quit, every menu's background picture and
+  every save's thumbnail was copied once more per container you had opened (about 3 ms each at 4K), and `GpuMenuShot` and
+  `SaveThumbnailAsync` stepped aside for the rest of the session, so each later menu opened about 45 ms slower at 4K. The
+  forgotten request is now let go when the game asks again, as the game itself lets go of an answered one. Pictures,
+  saves and gameplay stay the same. `MenuShotRebindFix=0`: as before.
+- **No crash shortly after a move to another world in the saddle** (`RiddenHorseRemovalFix`, a third part; **game bug**,
+  reachable only with this fix's first two parts on (since 2.0.0): without OblivionPerfFix the game already crashes at the
+  move itself). After a script or the
+  console moved you to another world while riding, the game could still crash a moment later when the horse left behind
+  in the old world had a health, fatigue or other value change: the game sent the value (and then the horse's carried
+  weight) to the horse's Unreal-side store, which was already cleaned away. Such an update is now dropped (it has nowhere
+  to go). Nothing else changes.
+- **Persuasion: the cones no longer get stuck grey and stop turning** (`PersuasionWheelResetFix`; **game bug**, also
+  without the mod; described on the UESP wiki's Persuasion page, thank you). Sometimes the
+  four cones of the persuasion minigame stopped turning and all showed the same grey, with no likes or dislikes, although
+  it was not the first persuasion with that person; picking each cone once still finished the round, and reopening the
+  persuasion screen cleared it until the next time. The game readies the wheel for the next round only when the round's
+  data changed, and that data follows the disposition, so a round that ended with the disposition where it started (or
+  nearly, common at high disposition and at 0) left the wheel as it was. The wheel is now readied after every round, as
+  it already was after every round that moved the disposition. `PersuasionWheelResetFix=0`: as before.
+- **Doors that stop responding after about 210 to 500 hours of play: fixed** (`SceneClockCarry`; **game bug**, also without
+  the mod; issue #66, reported by Shevvv, thank you). On a character with a very long life in the world, a door opens or
+  closes once and then ignores you until the next loading screen; gates, levers and traps stop the same way. The old
+  engine times those animations on one clock saved with the game; it is stored with too few digits, so on a long save a
+  short frame no longer adds anything and the clock stands still above about 32 fps. The fix adds each frame's time to the
+  clock with full precision from 36 hours of that clock on; below that nothing changes, and the save format is unchanged (a save made with the fix loads normally without it).
+- **Nearly invisible after Chameleon and Invisibility overlap: fixed** (`SwitchLookRestoreFix`; **game bug**, also
+  without the mod; issue #48, reported with a save-free repro by luisAzcuaga, thank you). When a Chameleon and an
+  Invisibility effect overlapped on a character (either order) and both had ended, the character kept the Chameleon look
+  until the next load: the second effect saved the first one's look as "what was there before" and put it back at the
+  end. The effect's clean-up now puts back the materials the character wore before the first effect. One effect alone,
+  a re-cast and effects that do not overlap look as before; the only material difference there is that a piece worn in
+  first and third person now gets its own material back instead of the other copy's (no visible change in our tests).
+  The same clean-up, after any Chameleon or Invisibility, also made the first-person weapon and shield show up in ray
+  tracing and left custom depth and dithering on for the character; after a single effect those three now return to
+  what they were before it (after overlapping effects a few pieces can still show the game's own dithering, and when the
+  view was switched between two overlapping effects all three are left as the game sets them). Quitting to the main menu
+  (then starting a new game) or loading a save while one of these effects was on left 17 of the player's 38 material
+  slots with the effect's materials (still so a minute later in our tests); they are now put back once the game has
+  shown no such effect running for about a second.
+- **Other swimming characters heard in your ears from any distance: fixed** (`SwimSoundPositionFix`; **game bug**, also
+  without the mod; found while looking into issue #64, split from #52 reported by Hexaae, with the sound-bank investigation
+  of #64 by luisAzcuaga, thank you; the animal splash reported in #64 is not reproduced yet and stays open). Another
+  swimming character's strokes played in both ears at full loudness wherever they were. The game's sound data has a third-person
+  version of the swim sound that comes from the swimmer and fades out over 40 m, but falls back to the player's own
+  "in your head" version for everyone the game sets no camera view for, which is everyone but you. The fall-back is now
+  the third-person version, changed in memory while the game loads its sounds. Your own swimming sounds as before in
+  first and third person.
+- **Swimming on grass and a water splash on a dry road: fixed** (`WaterVolumeDryGroundFix`; **game bug**, also without
+  the mod; issue #64, pull request #75 by luisAzcuaga with the cause, the survey of the water boxes and the fix, the
+  Skingrad place found by Hexaae, thank you). The game marks water for gameplay with invisible boxes and draws the water
+  separately; in a few places a box reaches over dry ground. On a meadow by the lake east of the Imperial City you swam
+  on the grass after a fall; on the road beside Skingrad's north-west pond a jump, or your horse's step, made a water
+  splash right beside you; and on the shore road from Water's Edge towards the Wayshrine of Stendarr a galloping horse
+  splashed on a dry stretch where the sea's box lies a few units above the road (also on the grass by Water's Edge). A
+  character now counts as in such a box only where water is really around it: inside the box of a pond or lake above
+  sea level only where the lake's own collision shape is around it too; in the sea's box (the sea, Lake Rumare and the
+  rivers) a walking character whose body dips less than 2 units (about 2 cm) into it is not in water. So at the very
+  edge of sea-level water, where it is thinner than that under a walking character, there is no splash either; it comes
+  a step further in. Checked unchanged: swimming and diving in the lake by the Imperial City and in the deepest inland
+  lake, falling into that lake, a horse, a mud crab, slaughterfish and a swimming NPC in it, riding and walking from the
+  meadow into the lake and out, the ford at Water's Edge (horse splashes in the water), jumps on that road, and gallops
+  along the shores at Water's Edge, Leyawiin, the Imperial City Waterfront, Sideways Cave and Anvil's bay. Water Walking
+  was not tested in the game (argued from the code). Arrows, spells and objects are not affected.
+  `[drywater]` in the log. `WaterVolumeDryGroundFix=0`: as before.
+
+- **A crash in the open world when a command arrives for a character that is gone: fixed** (`GoneObjectCommandGuard`;
+  **game bug**, at a check the game's own code lacks; issues #67 and #83, reported with four crash reports by Gobzyara, thank you).
+  The old engine sends the Unreal side short commands about characters (for example "load this character's files ahead of
+  time"); when one ran after the character's Unreal object was gone, the game's code asked that missing object which world
+  it was in and closed. Such a command now does nothing and is counted in the log (`[gonecmd]`). 38 more commands with
+  the same missing check are covered too (among them a drawn weapon, quiver and ammo, the current spell, actor values,
+  combat targets, a magic hit effect, a subtitle, a shield bash, traps, attack reach, arrows, closing a spell-effect menu,
+  a ghost state, emotions, where a character looks, a character's life state, a door teleport, stopping a spell), and
+  three that would crash the same way for an object of an unexpected type (the fall timer, body parts, disabling
+  controls). Other commands about menus and a few other kinds of objects have not been checked yet. Characters that exist are handled exactly as
+  before. Our character pacing may make that moment more frequent; we have not seen the crash ourselves.
+  `GoneObjectCommandGuard=0`: as before.
+
+### Fixes of our own bugs
+- **Map markers: a change made while the fix still held a marker list could be missed** (`MapPopupSpread`; **our bug**,
+  latent, in every version since 1.3.0; not seen in our tests). If a map function ran on a map whose own marker list the
+  fix was still holding, the fix built the list first and then forgot that the function had run, so a later rebuild from
+  an equal list could keep markers that function had changed. The call now counts after the list is built.
+- **Sky, fog or sunlight settings changed by another mod could fail to show until the weather changed them: fixed in
+  `AtmosphereDirtyFilter`** (**our bug**, in every version since the key came in; it affects setups where something
+  other than the game's weather system writes these settings, such as weather, lighting or sky mods and script mods;
+  flicker reports from players on Nexus Mods led us here, thank you). The key skips the sun, moon, fog, sky and sky
+  light rebuilds that the weather asks for when nothing changed. Up to 2.0.0 it judged "nothing changed" by looking only
+  at the weather's own write, so a value another mod had written directly stayed off screen until the weather next
+  changed that object itself: usually within a moment while time runs (the weather keeps adjusting the sun and sky), but
+  possibly not at all while time stands still or the weather holds that object steady. It now also compares each object
+  with its settings at its last rebuild, so any change shows at the next request, whoever made it, and it skips only
+  when both checks agree, so it never skips a rebuild that 2.0.0 made; the speed gain stays the same. In our test, with
+  time stopped, a sky setting written directly by a script 39 times showed every time without the key and with the new
+  comparison (re-checked on the final build), and not once with the 2.0.0 one. Whether this is the cause of the reported
+  flicker is not known yet.
+- **Black-screen freeze when leaving a building with FSR frame generation, still possible in 2.0.0: fixed
+  (`FrameGenOffRaceFix=2`, the new default)** (**our bug**: the 2.0.0 fix, `FrameGenOffRaceFix=1`, missed a case; reported on Reddit with a
+  CollectReport zip, thank you). The game switches frame generation off from one thread and on from another; 2.0.0 stopped
+  an "on" that came in while the "off" was being applied, but an "on" the game had sent for an earlier frame could also
+  arrive just after the "off" had finished, when the thread that hands frames to the graphics card runs a little behind,
+  and the next "off" then waited for ever. Setting 2 drops such an "on" as well; the "on"s of the frames after the "off"
+  pass as before, so frame generation comes back after loading screens as usual. In our tests with the game's own FSR
+  3.1.0 DLL, when we made that late "on" happen with a test setting, the game froze 5 of 5 times with 1 and 0 of 5 times
+  with 2. The log's `[fgrace]` line now counts these late "on"s (also with 1), and a hang record lists the last 16 frame
+  generation switches.
+- **Colour flashes on a Mac (CrossOver): fixed** (`RdgSubmitBatchMacOff`, on by default; **our
+  bug**: our `RdgSubmitBatch`, on by default since 1.0.0, misbehaves under CrossOver's translation layer; reported by a
+  Nexus user, thank you). On CrossOver (Wine on macOS) some places flashed violet, white or rainbow colours over the whole
+  screen, and `RdgSubmitBatch=0` cured it. With the new key at 1 (the default), `RdgSubmitBatch` is treated as 0 when the game runs
+  under Wine on a Mac, or on a Wine whose host system can't be read; Windows and Linux (Proton, Steam Deck) are unchanged.
+  Start-up only; with the key at 0, `RdgSubmitBatch` stays as the ini says, so set it to 0 to try batching on a Mac. We have no Mac,
+  so this is built from the report and not yet confirmed there. The log's first lines now include one `[host]` line:
+  the Windows version, or under Wine the Wine version, the host system (Darwin or Linux) and the route (Proton with its
+  name, or CrossOver), so Mac and Linux reports identify themselves. It holds names and versions only, never a path.
+- **Upload copies left in system memory on 8 GB graphics cards: fixed** (`LoadStagingRamGiveBack`, on by default;
+  `LoadStagingRamGiveBack=0` keeps 2.0.0's behaviour; **our bug** in 2.0.0). `LoadStagingRam` makes the game's upload pages in system memory while a loading screen is up
+  and should give them back in the first seconds of play. When video memory was nearly full after the screen, as it usually
+  is on 8 GB cards, about 20 of them stayed in use for the rest of the session. Now video-memory pages are made
+  again ahead of time (no more than the game keeps without `LoadStagingRam`), and the system-memory pages go back within
+  about 2 seconds of every loading screen. The lower video memory peak during loads stays. On our card (PCIe 4.0 x16, with an
+  8 GB card's limit simulated) we measured no difference in GPU time. Cards with a narrower PCIe link may gain, but we have
+  not measured that. Where upload memory is system memory anyway (no Smart Access Memory / Resizable BAR), nothing changes.
+  The key can be switched off again while the game runs.
+- **Dialogue subtitles gone for some players: fixed** (`PersuasionSubtitleFix` reads the game's option;
+  `DialogueSubtitlesSettingFix` removed; **our bug** in 2.0.0; issue #57, reported by Hexaae, thank you). Our 2.0.0 keys for
+  the persuasion line and for the dialogue window followed a hidden old-engine value in `Oblivion.ini` (`bDialogueSubtitles`,
+  on no options page) instead of the game's own Subtitle Visibility option (Settings > Interface). Where that hidden value
+  was 0, dialogue subtitles disappeared completely, also with the option on. The game always followed its own option, so the
+  2.0.0 note that it ignored the "Dialogue Subtitles" option was wrong. `DialogueSubtitlesSettingFix` is removed (an `.ini`
+  that still has it gets one `[dlgsub]` line in the log; nothing else happens). `PersuasionSubtitleFix` now reads the in-game
+  option: on = the persuasion reaction shown once; off = no subtitles, as the game does everywhere. It now needs
+  `NpcCreationPacing` (on by default).
+- **Diagnostics: the tick split no longer causes one "handled" access violation per launch** (**our bug** since 1.2.3, only
+  with `HitchLedger=1` and `HitchLedgerTickSplit=1`, both off by default; nothing the player could see). When it first
+  meets a kind of game tick, the tick split checks whether the tick's target is a game object. For a few kinds the target
+  is not one, and the check read the memory, hit the error and caught it itself, so a crash record's "first-chance
+  fatal-type exceptions" count showed one "handled" entry (`OPF+0x...` in the places list) in every session with the tick
+  split on. It now checks that the memory can be read first and gives the same answer; the counter stays at 0.
+- **Sight-line helper: a bookkeeping table that filled up in long sessions** (`PerceptionLosPrefetch`; **our
+  bug**, in every version since 1.6.0-beta; nothing the player could see; found by Necroseed, #63, thank you). The key
+  noted every character's perception round in a table that only an experimental option, never part of the release, ever
+  reads. The table was never emptied in play, so once about a thousand characters had passed through a session, each
+  round of a character new to it searched the whole table: about 1 microsecond each, far below what a frame can show (not
+  measurable in play). The rounds are now noted only while that option is on, and its table no longer fills up.
+
+### Benchmark kit
+- **The 1% and 0.1% lows explained** (docs; pull request #80 by Necroseed, thank you). `docs/benchmark.md` now says
+  how the lows are computed (`1000 / p99` and `1000 / p99.9` frame time, not the mean of the slowest frames), where
+  each is reported, and why numbers from other tools may not be comparable.
+- **A game copy that Steam does not start can be measured: `$env:OBLIVION_LAUNCH_METHOD`.** With `$env:OBLIVION_GAME_DIR`
+  pointing at a copy that has `steam_api64.dll` (a second, separately modded copy next to the Steam one, for example),
+  the benchmark asked Steam to start the game, and Steam started its own copy instead. `OBLIVION_LAUNCH_METHOD=Direct`
+  starts the exe of that folder (`Steam` keeps the Steam launch); without the variable nothing changes.
+  `tools\GamePaths.ps1` shows the choice on its `launch:` line and refuses any other value; the benchmark runner stops
+  with that message instead of falling back to the Steam copy (pull request #69 by MikalaiKryvusha, thank you).
+- **The benchmark keeps the DLL's crash record of every failed attempt** (issue #70, reported by MikalaiKryvusha, thank you).
+  When a run stalled or the game crashed, the kit kept the DLL log but not `OblivionPerfFix-crash.txt`, which the next
+  game start overwrites. It now copies that file (and the OBSE-plugin copy) into the attempt's `crash-N` folder before
+  the game is ended, and notes in `problem.txt` when the record says the stalled frame finished by itself.
+- **The benchmark report's `result-*.json` files no longer carry the game folder** (our bug in the kit; issue #70, reported by
+  MikalaiKryvusha, thank you). The kit's README says the files hold no folder names, but a result kept the first lines of the
+  fix's log, and one of them (`PluginPrefetch: reading the active plugin files of ...`) names the game folder. The report's
+  clean-up also missed that folder (it only knew your profile, `AppData`, user name and PC name) and could not find any folder
+  in a `.json` file at all, because JSON writes every backslash twice. The runner now replaces folders in the log lines it keeps,
+  and `Bench-Report.ps1` replaces, string by string in the `.json` files and in `report.md`, the game folder, Steam library,
+  Saved folder, the kit's folder, your profile and any other drive or network path with placeholders such as `<game folder>`
+  and `<path>`. `tools\Test-PathScrub.ps1` tests it without the game. Files you made with 2.0.0 still hold the folder: edit
+  or regenerate them before you share them.
+- **Benchmark: the spectator camera drew a 16:9 picture on screens that are not 16:9** (**our bug** in the benchmark kit since it
+  first shipped; reported on Reddit by a player at 5120x1440). The camera the spectator mode spawns is an engine `CameraActor`,
+  which is born locked to 16:9, and the kit copied the game camera's field of view and post-process settings but not that lock.
+  On a 32:9 screen the 3D view was 2560x1440 with black bars left and right, half the pixels of the window; on 21:9 it was
+  about three quarters. Runs on such screens therefore rendered fewer pixels than normal play, so absolute fps there was too
+  high. Comparisons inside one run, and everything on 16:9 screens, are not affected. The kit now copies the game camera's
+  aspect settings, so the view fills the window; the field of view is the game's own. Re-run on a wide screen to get numbers that
+  match your play.
+
+
 ## 2.0.0
 2026-12-06. For Oblivion Remastered, Steam build 19115871 (Game Pass experimental).
 

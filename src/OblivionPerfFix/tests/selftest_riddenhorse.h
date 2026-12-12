@@ -131,6 +131,65 @@ inline void Run(const opf::GameModule& game)
               d.engine == b + 0x927E7D8,
           "riddenhorse: the combat-set handler's GetWorld call exe+0x470BF1C -> exe+0x2DC0350; GEngine exe+0x927E7D8, "
           "GetCurrentPlayWorld exe+0x37E3350 (as Destroy_Actor's handler reads them)");
+    Check(found && d.avSite == b + 0x473276C && d.avSite2 == b + 0x4731D6D && d.avSet == b + 0x48D3D20 && d.avCompOff == 0x7E8,
+          "riddenhorse: the actor-value calls exe+0x473276C (Update_OneActorValue) and exe+0x4731D6D (Update_AllActorValues) -> "
+          "the value set exe+0x48D3D20, component +0x7E8 (crash1211)");
+    Check(found && d.avSite3 == b + 0x4731D84 && d.avChanged == b + 0x48C2830 && d.avEncSite == b + 0x4731FC4 &&
+              d.avEnc == b + 0x48D59F0,
+          "riddenhorse: Update_AllActorValues' post-loop call exe+0x4731D84 -> broadcast exe+0x48C2830; Update_EquippedEncumbrance's "
+          "tail jump exe+0x4731FC4 -> encumbrance set exe+0x48D59F0 (review crash1211rev S1-1)");
+    if (found && d.avSite) {  // every load of [pawn+avCompOff] in the three handlers is right before one of our sites
+        const struct {
+            const uint8_t* start;
+            int loads;
+        } hs[] = {{d.avSite - 0x6C, 1}, {d.avSite2 - 0x6D, 2}, {d.avEncSite - 0x54, 1}};
+        bool ok = true;
+        for (const auto& h : hs) {
+            size_t end = 0;
+            while (end < 0x200 && !(h.start[end] == 0xCC && h.start[end + 1] == 0xCC)) ++end;
+            int loads = 0;
+            for (size_t i = 3; i + 4 <= end; ++i) {
+                uint32_t v = 0;
+                memcpy(&v, h.start + i, 4);
+                if (v != d.avCompOff || h.start[i - 2] != 0x8B || (h.start[i - 3] & 0xF8) != 0x48) continue;
+                ++loads;
+                const uint8_t* const next = h.start + i + 4;
+                if (next != d.avSite && next != d.avSite2 && next != d.avSite3 && next + 0xD != d.avEncSite) ok = false;
+            }
+            if (end >= 0x200 || loads != h.loads) ok = false;
+        }
+        Check(ok, "riddenhorse: the three actor-value handlers load the component 1 / 2 / 1 times, each right before a guarded "
+                  "call or the guarded jump (the encumbrance load 13 bytes before its jump: the value move and the epilogue)");
+    }
+    if (found && d.avSite) {  // GoneObjectCommandGuard's windows overwritten (its jumps): the part is still found (review S2-1)
+        uint8_t* const w[3] = {d.avSite - 0x6C + 0x50, d.avSite2 - 0x6D + 0x4A, d.avEncSite - 0x54 + 0x40};
+        const size_t len[3] = {6, 5, 7};
+        uint8_t save[3][8];
+        bool setUp = true;
+        for (int k = 0; k < 3; ++k) {
+            memcpy(save[k], w[k], len[k]);
+            uint8_t j[8] = {0xE9, 0x11, 0x22, 0x33, 0x44, 0x90, 0x90, 0x90};
+            if (!WriteCode(w[k], std::span<const uint8_t>(j, len[k]))) setUp = false;
+        }
+        RiddenHorseInfo x{};
+        const bool again = setUp && RiddenHorseRemovalDiscover(game, &x);
+        for (int k = 0; k < 3; ++k) WriteCode(w[k], std::span<const uint8_t>(save[k], len[k]));
+        Check(setUp && again && x.avSite == d.avSite && x.avSite2 == d.avSite2 && x.avSite3 == d.avSite3 && x.avEncSite == d.avEncSite &&
+                  x.avCompOff == d.avCompOff,
+              "riddenhorse: with GoneObjectCommandGuard's three windows jumped over, the actor-value part is found the same");
+    }
+    if (found && d.avSite) {  // the encumbrance handler changed: sites 1-4 still found, the actor-value part off (review S2-2)
+        uint8_t* const pop = d.avEncSite - 1;  // pop rbx before the tail jump
+        const uint8_t orig = *pop, other = 0x90;
+        const bool setUp = WriteCode(pop, std::span<const uint8_t>(&other, 1));
+        RiddenHorseInfo x{};
+        const bool again = setUp && RiddenHorseRemovalDiscover(game, &x);
+        if (setUp) WriteCode(pop, std::span<const uint8_t>(&orig, 1));
+        Check(setUp && again && x.site == d.site && x.travelSite == d.travelSite && x.combatSite == d.combatSite && !x.avSite &&
+                  !x.avSite3 && !x.avEncSite && x.avCompOff == 0 &&
+                  LogContains("[riddenhorse] the actor-value part not found (1 / 1 / 0 matches)"),
+              "riddenhorse: the encumbrance handler's pattern missing: the rest is found, the actor-value part off, one line");
+    }
     Check(found && d.ctrlOff == 0x2D0 && d.compOff == 0xF48 && d.stateOff == 0x1B0 && d.weakOff == 0x1B4,
           "riddenhorse: offsets Controller +0x2D0, docking component +0xF48, state +0x1B0, dock actor +0x1B4");
     if (!found) return;
@@ -160,6 +219,10 @@ inline void Run(const opf::GameModule& game)
     {  // the install's failure paths: the travel call not written, the first call put back (or not)
         uint8_t travel[5];
         memcpy(travel, d.travelSite, 5);
+        uint8_t* const avs[4] = {d.avSite, d.avSite2, d.avSite3, d.avEncSite};  // the actor-value sites (review S3-1)
+        uint8_t avOrig[4][5] = {};
+        for (int i = 0; i < 4; ++i)
+            if (avs[i]) memcpy(avOrig[i], avs[i], 5);
         RiddenHorseTestFailInstall(true, false);
         const bool r1 = !InstallRiddenHorseRemovalFix(true, true);
         const bool back1 = memcmp(d.handler, handler, sizeof handler) == 0 && memcmp(d.travelSite, travel, 5) == 0 &&
@@ -181,8 +244,11 @@ inline void Run(const opf::GameModule& game)
               "riddenhorse: the first call not put back either: the stub stays with the key off, AActor::Destroy as stock");
         RiddenHorseTestFailInstall(false, false);
         RiddenHorseTestUninstall();
-        Check(memcmp(d.handler, handler, sizeof handler) == 0 && memcmp(d.travelSite, travel, 5) == 0,
-              "riddenhorse: test set-up undone (both calls as the game has them)");
+        bool avBack = true;
+        for (int i = 0; i < 4; ++i)
+            if (avs[i] && memcmp(avs[i], avOrig[i], 5) != 0) avBack = false;
+        Check(memcmp(d.handler, handler, sizeof handler) == 0 && memcmp(d.travelSite, travel, 5) == 0 && avBack,
+              "riddenhorse: test set-up undone (both calls and the four actor-value sites as the game has them)");
     }
     Check(InstallRiddenHorseRemovalFix(true, true), "ridden horse removal fix installed");
     RiddenHorseInfo s{};
@@ -348,6 +414,93 @@ inline void Run(const opf::GameModule& game)
         Check(cn == 17 && cs[0] == 0x48 && cs[1] == 0x8B && cs[2] == 0xD6 && d.combatSite[0] == 0xE8 && site3 == s.stub + 64 &&
                   d.combatSite2[0] == 0xE8 && site4 == site3 && memcmp(site3, cs, 9) == 0,
               "riddenhorse: both of the combat-set handler's GetWorld calls go to one stub mov rdx,rsi; jmp [rip+0] (the add/remove flag)");
+    }
+    // the actor-value calls (crash1211): a null component skips the value set (stock: AV reading 0xF0); a component present:
+    // the game's call with the same arguments; key off: the game's call (stock)
+    {
+        static int setCalls = 0;
+        static void* setComp = nullptr;
+        static uint32_t setAv = 0;
+        static const float* setVals = nullptr;
+        struct F {
+            static uint8_t Set(void* comp, uint32_t av, const float* v)
+            {
+                ++setCalls, setComp = comp, setAv = av, setVals = v;
+                return 7;
+            }
+        };
+        static uint8_t comp[0x200];
+        static float vals[2] = {1.5f, 2.5f};
+        RiddenHorseTestAvFake(reinterpret_cast<void*>(&F::Set));
+        Reset(4), Fakes(true);
+        RiddenHorseStats a0{}, a1{};
+        RiddenHorseRemovalState(nullptr, &a0);
+        setCalls = 0;
+        const uint8_t r1 = RiddenHorseTestAvSet(comp, 0x0B, vals);
+        Check(r1 == 7 && setCalls == 1 && setComp == comp && setAv == 0x0B && setVals == vals,
+              "riddenhorse: actor-value set with a component: the game's call, same arguments and result");
+        const uint8_t r2 = RiddenHorseTestAvSet(nullptr, 0x0B, vals);
+        RiddenHorseRemovalState(nullptr, &a1);
+        Check(r2 == 0 && setCalls == 1 && a1.avSkipped == a0.avSkipped + 1 &&
+                  LogContains("[riddenhorse] actor-value update 11 for a pawn whose actor-value component is gone"),
+              "riddenhorse: actor-value set without a component: skipped, 0, counted, logged");
+        Fakes(false);
+        RiddenHorseTestAvSet(nullptr, 0x0B, vals);
+        Check(setCalls == 2 && setComp == nullptr, "riddenhorse: actor-value set with the key off: the game's call (stock)");
+        RiddenHorseTestAvFake(s.avSet);
+        const uint8_t* const t1 = d.avSite + 5 + *reinterpret_cast<const int32_t*>(d.avSite + 1);
+        const uint8_t* const t2 = d.avSite2 + 5 + *reinterpret_cast<const int32_t*>(d.avSite2 + 1);
+        const void* jumpTo = nullptr;
+        memcpy(&jumpTo, s.stub + 4 * 32 + 6, 8);
+        Check(d.avSite[0] == 0xE8 && d.avSite2[0] == 0xE8 && t1 == s.stub + 4 * 32 && t2 == t1 && s.stub[4 * 32] == 0xFF &&
+                  s.stub[4 * 32 + 1] == 0x25 && jumpTo == RiddenHorseTestAvSetAddress(),
+              "riddenhorse: both actor-value calls go to one jmp [rip+0] to the hook");
+    }
+    // the post-loop broadcast and the encumbrance set (review S1-1): the same rule
+    {
+        static int chCalls = 0, encCalls = 0;
+        static void *chComp = nullptr, *encComp = nullptr;
+        static float encVal = 0;
+        struct F {
+            static void Changed(void* comp) { ++chCalls, chComp = comp; }
+            static uint8_t Enc(void* comp, float v)
+            {
+                ++encCalls, encComp = comp, encVal = v;
+                return 1;
+            }
+        };
+        static uint8_t comp[0x200];
+        RiddenHorseTestAvFakes2(reinterpret_cast<void*>(&F::Changed), reinterpret_cast<void*>(&F::Enc));
+        Reset(4), Fakes(true);
+        RiddenHorseStats a0{}, a1{};
+        RiddenHorseRemovalState(nullptr, &a0);
+        RiddenHorseTestAvChanged(comp);
+        const uint8_t e1 = RiddenHorseTestAvEnc(comp, 12.5f);
+        Check(chCalls == 1 && chComp == comp && e1 == 1 && encCalls == 1 && encComp == comp && encVal == 12.5f,
+              "riddenhorse: broadcast and encumbrance set with a component: the game's calls, same arguments (the float in xmm1) and result");
+        RiddenHorseTestAvChanged(nullptr);
+        const uint8_t e2 = RiddenHorseTestAvEnc(nullptr, 3.0f);
+        RiddenHorseRemovalState(nullptr, &a1);
+        Check(chCalls == 1 && encCalls == 1 && e2 == 0 && a1.avSkipped == a0.avSkipped + 2 &&
+                  LogContains("[riddenhorse] actor-value change broadcast for a pawn whose actor-value component is gone") &&
+                  LogContains("[riddenhorse] encumbrance update for a pawn whose actor-value component is gone"),
+              "riddenhorse: broadcast and encumbrance set without a component: skipped (0), counted, logged");
+        Fakes(false);
+        RiddenHorseTestAvChanged(nullptr);
+        RiddenHorseTestAvEnc(nullptr, 4.0f);
+        Check(chCalls == 2 && chComp == nullptr && encCalls == 2 && encComp == nullptr && encVal == 4.0f,
+              "riddenhorse: broadcast and encumbrance set with the key off: the game's calls (stock)");
+        RiddenHorseTestAvFakes2(s.avChanged, s.avEnc);
+        const uint8_t* const t3 = d.avSite3 + 5 + *reinterpret_cast<const int32_t*>(d.avSite3 + 1);
+        const uint8_t* const t4 = d.avEncSite + 5 + *reinterpret_cast<const int32_t*>(d.avEncSite + 1);
+        const void *to3 = nullptr, *to4 = nullptr;
+        memcpy(&to3, s.stub + 5 * 32 + 6, 8);
+        memcpy(&to4, s.stub + 6 * 32 + 6, 8);
+        Check(d.avSite3[0] == 0xE8 && t3 == s.stub + 5 * 32 && s.stub[5 * 32] == 0xFF && s.stub[5 * 32 + 1] == 0x25 &&
+                  to3 == RiddenHorseTestAvChangedAddress() && d.avEncSite[0] == 0xE9 && t4 == s.stub + 6 * 32 &&
+                  s.stub[6 * 32] == 0xFF && s.stub[6 * 32 + 1] == 0x25 && to4 == RiddenHorseTestAvEncAddress(),
+              "riddenhorse: the post-loop call goes to jmp [rip+0] -> its hook (slot 5); the encumbrance tail jump stays a jmp, "
+              "to jmp [rip+0] -> its hook (slot 6)");
     }
     LogRiddenHorseRemovalStats();
     Check(LogContains("[riddenhorse] after the skipped Destroy: the player controller"),

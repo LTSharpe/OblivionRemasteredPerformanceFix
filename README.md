@@ -41,7 +41,7 @@ holds the game back (towns, crowds, travel, frame generation). [Measure it on yo
 - **Works with other mods:** as `version.dll`, or as an OBSE64 plugin with the full feature set.
 - **AMD FSR 4 frame generation** on Radeon RX 9000 and better frame pacing ([guide with a one-paste install](docs/guide.md#optional-amd-ml-frame-generation-radeon-rx-9000)).
 - **Controllers:** PS4 controller over Bluetooth, steadier horse riding on every controller.
-- **Free and open source** (MIT), with weekly releases.
+- **Free and open source** (MIT).
 
 ## Install (two minutes)
 
@@ -50,9 +50,15 @@ holds the game back (towns, crowds, travel, frame generation). [Measure it on yo
 2. In Steam: right-click *Oblivion Remastered* > *Manage* > *Browse local files*.
 3. Extract the zip into that folder. It puts `version.dll` and `OblivionPerfFix.ini` into
    `OblivionRemastered\Binaries\Win64\`.
-4. Play.
+4. Linux / Steam Deck only: add `WINEDLLOVERRIDES="version=n,b" %command%` to the game's launch options (Steam:
+   right-click *Oblivion Remastered* > *Properties* > *Launch options*).
+5. Play, then check that `OblivionPerfFix.log` appeared next to the mod's `.dll` file. If it didn't, the fix isn't loaded.
 
 **To uninstall,** delete those two files. Your saves never depend on the fix.
+
+**To update,** extract the new zip over the old files and let it replace `OblivionPerfFix.ini`. An old ini still works: keys it
+doesn't have take their defaults, and the values it has stay, including any you changed by hand. If you changed keys by
+hand, compare them with the new ini or start from the new one. With the OBSE version the files are in `OBSE\Plugins`.
 
 Using **Game Pass, OBSE64, Vortex / Mod Organizer 2, Linux / Steam Deck or a Mac?** There is a zip or one extra step for
 each: [install guide](docs/guide.md#install-two-minutes).

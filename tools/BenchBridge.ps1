@@ -27,6 +27,8 @@ $script:GameProcessName = 'OblivionRemastered-Win64-Shipping'
 # The resolved game install and the Saved folder where the game itself keeps config and saves
 # (GamePaths.ps1; $env:OBLIVION_GAME_DIR / $env:OBLIVION_SAVED_DIR override them).
 $script:GameInstall = try { Get-OblivionGame } catch {
+    # An explicit override must never fall back silently to the Steam copy (a typo would measure the wrong game).
+    if ($env:OBLIVION_GAME_DIR -or $env:OBLIVION_LAUNCH_METHOD) { throw }
     $fallback = 'C:\Program Files (x86)\Steam\steamapps\common\Oblivion Remastered'
     Write-Warning "$_ Trying the default Steam folder."
     [pscustomobject]@{ Source = 'Steam'; LaunchMethod = 'Steam'; GameDir = $fallback

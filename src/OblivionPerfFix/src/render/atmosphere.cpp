@@ -866,7 +866,8 @@ bool ClassifyChange(const uint8_t* before, const uint8_t* after, int32_t size, b
     return *fast || *cloud;
 }
 
-bool TryLightFastPath(const uint8_t* before, void* object, int32_t size)
+// held: what the light's proxy should hold now (for the cloud path's in-step counter only; default before).
+bool TryLightFastPath(const uint8_t* before, void* object, int32_t size, const uint8_t* held = nullptr)
 {
     if (!g_light.ready) return false;
     auto* obj = static_cast<uint8_t*>(object);
@@ -877,7 +878,7 @@ bool TryLightFastPath(const uint8_t* before, void* object, int32_t size)
     if (!IsLightComponent(object)) return false;
     // AreDynamicDataChangesAllowed: a static light keeps the original (rebuild) behaviour.
     if (g_light.mobility >= size || obj[g_light.mobility] == 0 /* EComponentMobility::Static */) return false;
-    if (cloud && !PostCloud(before, obj, size)) return false;
+    if (cloud && !PostCloud(held ? held : before, obj, size)) return false;
     if (fast) {
         g_light.ucab(object);
         g_fastPath.fetch_add(1, std::memory_order_relaxed);
@@ -976,6 +977,447 @@ bool FindLightFastPath(const GameModule& game, const uint8_t* postSet)
 }
 
 
+// ---- compare with the last rebuild (S-118, 2026-12-09; review fixes s118fix-b) ----
+// Until 2.0.0 the filter compared an object only across the one Set it wrapped. A write by anything else between two Sets
+// (another mod, or game code that writes a field without dirtying it) was drawn by the game's per-frame rebuild at once,
+// but with the filter only once a later Set changed that object and its PostSet went through. Now a PostSet is skipped
+// only when BOTH tests say there is nothing to rebuild: (a) the 2.0.0 test, this Set changed no byte of the object, and
+// (b) the object's settings equal those of the last time its render state was rebuilt through us (a forwarded PostSet)
+// or updated by the light fast path / cloud path: one copy per object, updated at each of those. Where the only
+// differences (of either test) are fields of the light fast path / cloud path, those paths push the object's current
+// values once and the PostSet is skipped, as in 2.0.0. So every skip is one 2.0.0 made too; (b) only adds rebuilds.
+// (a) matters because the copy is not what the render thread has: setters that update the proxy in place
+// (SetIntensity, SetLightColor, the sky light's fast update) and rebuilds by others do not touch the copy, so a Set
+// that writes the copy's value back must go through (review B1); an object re-created at the same address is caught
+// the same way. The settings of (b) are the object's reflected properties (UPROPERTY: what a mod can write through
+// Unreal's reflection, and every value the weather sets), bit by bit for bitfield booleans, read from the class's own
+// property list. Not compared in (b): members outside that list (the render proxy pointer, which every rebuild
+// replaces; the render-state flags and the end-of-frame list index; the world transform and bounds), the relative
+// transform properties found by name, or by the exe's property-table offsets without FName's constructor (RelativeLocation /
+// Rotation / Scale3D: the render proxies read the world transform, and Unreal sends its changes to them on its own path,
+// SendRenderTransform, with or without the filter). Struct properties compare all their bytes (wider: safe); containers
+// only their header, as in 2.0.0 (no proxy here reads one). Any doubt rebuilds as the game does: no copy yet, a copy
+// not used for kSentStaleUs, another thread, the filter switched. A class whose property list fails its checks, or
+// before the layout is verified (a scene component's relative transform at the property tables' offsets, or a light
+// class's fast-path fields among its properties), is compared as in 2.0.0 (this Set only), so no fallback is slower
+// than 2.0.0. The class table (32 entries) reuses its least recently used entry that no fresh copy points to.
+// UE 5.3 as this game is built (FFieldVariant is one pointer: FField 0x30 bytes, FProperty 0x70; the same layout UE4SS
+// reports for the game: FField::Next 0x18, FProperty::ArrayDim 0x30 / ElementSize 0x34 / Offset_Internal 0x44). A wrong
+// layout fails the checks in ReadPropertyList and SentClassFor, and then every byte is compared (no gain, no risk).
+constexpr size_t kChildProperties = 0x50;       // UStruct::ChildProperties (FField*)
+constexpr size_t kFieldClassPtr = 0x08;         // FField::ClassPrivate (FFieldClass*)
+constexpr size_t kFieldNextField = 0x18;        // FField::Next
+constexpr size_t kFieldName = 0x20;             // FField::NamePrivate (FName: ComparisonIndex, Number)
+constexpr size_t kFieldClassCastFlags = 0x10;   // FFieldClass::CastFlags
+constexpr size_t kPropArrayDim = 0x30, kPropElementSize = 0x34, kPropOffset = 0x44;  // FProperty
+constexpr size_t kPropertySize = 0x70;
+constexpr size_t kBoolFieldSize = 0x70, kBoolByteOffset = 0x71, kBoolByteMask = 0x72, kBoolFieldMask = 0x73;  // FBoolProperty
+constexpr uint64_t kCastProperty = 0x8000, kCastBoolProperty = 0x20000;  // CASTCLASS_FProperty / CASTCLASS_FBoolProperty
+constexpr int kSentClasses = 32, kSentObjects = 64, kMaxProperties = 4096;
+constexpr uint64_t kSentStaleUs = 500000;
+
+struct SentClass {
+    const uint8_t* cls = nullptr;
+    int32_t size = 0;
+    bool reflected = false;        // the property list passed its checks (else every byte is compared)
+    bool waiting = false;          // the list passed, but the layout was not verified yet: every byte until it is
+    const void* firstField = nullptr;  // UStruct::ChildProperties when read (a class re-used at this address is read again)
+    int properties = 0;
+    uint64_t us = 0;               // its last use (the table's least recently used entry is reused, review S-B)
+    bool relativeMatch = false;    // its relative transform properties sit where the exe's property tables say (layout check)
+    bool loggedOld = false;        // logged once: compared as in 2.0.0
+    std::vector<uint64_t> compare;  // per 8 bytes: the bits compared
+};
+struct SentCopy {
+    const void* object = nullptr;
+    SentClass* cls = nullptr;
+    uint64_t us = 0;   // its last Set
+    uint32_t gen = 0;
+    std::vector<uint64_t> words;  // the object at its last rebuild / update through us
+};
+SentClass g_sentClasses[kSentClasses];
+int g_numSentClasses = 0;
+SentCopy g_sent[kSentObjects];
+std::atomic<uint32_t> g_sentGen{1};
+std::atomic<DWORD> g_sentThread{0};
+std::vector<uint32_t> g_relativeOffsets[3];  // RelativeLocation / RelativeRotation / RelativeScale3D (property tables, logged)
+uint64_t g_relativeNames[3] = {};  // their FNames (ComparisonIndex | Number << 32); 0 = not known: compared
+bool g_relativeNamesTried = false;
+uint8_t* g_fnameCtor = nullptr;     // FName(const TCHAR*, EFindName)
+std::atomic<bool> g_layoutVerified{false}, g_layoutBad{false};  // the FProperty layout, checked on a light class
+std::atomic<uint64_t> g_sentOutside{0}, g_sentNoCopy{0}, g_sentOtherThread{0}, g_sentNoClass{0}, g_sentSetChanged{0}, g_sentReused{0}, g_sentOldTest{0};
+
+bool SafeRead(const void* p, void* out, size_t n)
+{
+    if (!ReadableRange(p, n)) return false;
+    __try {
+        memcpy(out, p, n);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void SetCompareBits(SentClass& c, int32_t byte, uint8_t bits)
+{
+    if (byte >= 0 && byte < c.size) c.compare[byte / 8] |= static_cast<uint64_t>(bits) << (byte % 8 * 8);
+}
+
+// The class's reflected properties (its own and its bases'), with checks; false = not usable (*why says which check).
+const char* g_listWhy = "";
+bool ListFail(const char* why) { g_listWhy = why; return false; }
+bool ReadPropertyList(SentClass& c)
+{
+    struct Prop { int32_t off, bytes; uint8_t byteOffset, fieldMask; bool bitfield; uint64_t name; };
+    std::vector<Prop> props;
+    int structs = 0;
+    for (const uint8_t* s = c.cls; s && structs < kMaxClassDepth; ++structs) {
+        std::vector<Prop> own;
+        const uint8_t* f = nullptr;
+        if (!SafeRead(s + kChildProperties, &f, 8)) return ListFail("struct not readable");
+        for (int n = 0; f; ++n) {
+            if (n >= kMaxProperties) return ListFail("too many fields");
+            uint8_t field[kPropertySize];
+            const uint8_t* fieldClass = nullptr;
+            uint64_t cast = 0;
+            if (!SafeRead(f, field, kPropertySize) || !SafeRead(f + kFieldClassPtr, &fieldClass, 8) || !fieldClass ||
+                !SafeRead(fieldClass + kFieldClassCastFlags, &cast, 8))
+                return ListFail("field not readable");
+            if (cast & kCastProperty) {
+                int32_t dim, elem, off;
+                memcpy(&dim, field + kPropArrayDim, 4);
+                memcpy(&elem, field + kPropElementSize, 4);
+                memcpy(&off, field + kPropOffset, 4);
+                if (dim < 1 || dim > 1024 || elem < 1 || elem > kMaxObjectSize || off < static_cast<int32_t>(kClassPrivate) + 0x18 ||
+                    static_cast<int64_t>(off) + static_cast<int64_t>(elem) * dim > c.size)
+                    return ListFail("a property outside the object");
+                Prop p{off, elem * dim, 0, 0xFF, false, 0};
+                memcpy(&p.name, field + kFieldName, 8);
+                if (cast & kCastBoolProperty) {
+                    uint8_t b[4];
+                    if (!SafeRead(f + kBoolFieldSize, b, 4)) return ListFail("bool not readable");
+                    // a bitfield bool: one byte, one bit; a native bool: the whole byte
+                    if (b[0] == 1 && b[1] < elem && b[2] == b[3] && b[3] && (b[3] & (b[3] - 1)) == 0 && dim == 1) {
+                        p.byteOffset = b[1];
+                        p.fieldMask = b[3];
+                        p.bitfield = true;
+                    }
+                }
+                own.push_back(p);
+            }
+            memcpy(&f, field + kFieldNextField, 8);
+        }
+        // USceneComponent: the struct declaring all three relative transform properties (FVector / FRotator, 24 bytes),
+        // found by name (review S4), or, without FName's constructor, as the one 24-byte property at an offset the exe's
+        // property tables give each name (review S-A c); those three are left out. Found by name at the tables' offsets,
+        // they also check the layout (Next, NamePrivate, ElementSize, Offset_Internal at once; review S-A a).
+        auto inTable = [&](int i, int32_t off) {
+            return std::find(g_relativeOffsets[i].begin(), g_relativeOffsets[i].end(), static_cast<uint32_t>(off)) != g_relativeOffsets[i].end();
+        };
+        int which[3] = {-1, -1, -1}, count[3] = {};
+        for (int k = 0; k < static_cast<int>(own.size()); ++k) {
+            const Prop& p = own[k];
+            if (p.bytes != 0x18) continue;
+            for (int i = 0; i < 3; ++i)
+                if (g_relativeNames[0] ? p.name == g_relativeNames[i] : inTable(i, p.off)) { which[i] = k; ++count[i]; }
+        }
+        const bool sceneComponent = count[0] == 1 && count[1] == 1 && count[2] == 1;
+        if (sceneComponent && !g_relativeOffsets[0].empty() && !g_relativeOffsets[1].empty() && !g_relativeOffsets[2].empty() &&
+            inTable(0, own[which[0]].off) && inTable(1, own[which[1]].off) && inTable(2, own[which[2]].off))
+            c.relativeMatch = true;
+        for (int k = 0; k < static_cast<int>(own.size()); ++k) {
+            if (sceneComponent && (k == which[0] || k == which[1] || k == which[2])) continue;
+            props.push_back(own[k]);
+        }
+        if (!SafeRead(s + kSuperStruct, &s, 8)) return ListFail("base not readable");
+    }
+    if (props.size() < 4) return ListFail("fewer than 4 properties");
+    for (const Prop& p : props) {
+        if (p.bitfield) SetCompareBits(c, p.off + p.byteOffset, p.fieldMask);
+        else for (int32_t i = 0; i < p.bytes; ++i) SetCompareBits(c, p.off + i, 0xFF);
+    }
+    c.properties = static_cast<int>(props.size());
+    return true;
+}
+
+bool Compared(const SentClass& c, uint32_t off, uint32_t n)
+{
+    for (uint32_t i = off; i < off + n; ++i)
+        if (i >= static_cast<uint32_t>(c.size) || !(c.compare[i / 8] >> (i % 8 * 8) & 0xFF)) return false;
+    return true;
+}
+
+// The relative transform properties' FNames, once (FNAME_Find: game thread, the names exist once any scene component does).
+void ResolveRelativeNames()
+{
+    if (g_relativeNamesTried) return;
+    g_relativeNamesTried = true;
+    if (!g_fnameCtor) {
+        Log("[atm] compare: FName's constructor not found: the relative transform properties are compared (fewer skips)");
+        return;
+    }
+    using FNameFn = uint64_t* (*)(uint64_t* out, const wchar_t* name, int findType);
+    static const wchar_t* const kNames[3] = {L"RelativeLocation", L"RelativeRotation", L"RelativeScale3D"};
+    uint64_t ids[3] = {};
+    for (int i = 0; i < 3; ++i) {
+        reinterpret_cast<FNameFn>(g_fnameCtor)(&ids[i], kNames[i], 0 /* FNAME_Find */);
+        if (static_cast<uint32_t>(ids[i]) == 0) {
+            Log("[atm] compare: FName %ls not found: the relative transform properties are compared (fewer skips)", kNames[i]);
+            return;
+        }
+    }
+    memcpy(g_relativeNames, ids, sizeof ids);
+}
+
+// The compared bits of a class (c.cls, c.size set): its reflected properties, or every byte.
+void MakeCompare(SentClass& c, const void* object)
+{
+    c.compare.assign((c.size + 7) / 8, 0);
+    c.properties = 0;
+    c.waiting = false;
+    c.relativeMatch = false;
+    ResolveRelativeNames();
+    bool listOk = ReadPropertyList(c);
+    // The layout check (one flag for all classes, review S3 / S-A): a scene component's relative transform properties at
+    // the offsets the exe's property tables give them, or the weather's light fields among a light class's properties.
+    // Until one has passed, every class is compared as in 2.0.0 (this Set only).
+    if (listOk && c.relativeMatch && !g_layoutBad.load() && !g_layoutVerified.exchange(true))
+        Log("[atm] compare: property layout verified on a scene component's relative transform");
+    if (listOk && g_light.ready && IsLightComponent(object)) {
+        bool all = true;
+        for (uint32_t f : g_light.fields) all = all && Compared(c, f, 4);
+        if (all) {
+            if (!g_layoutVerified.exchange(true)) Log("[atm] compare: property layout verified on a light class");
+        } else {
+            listOk = false;
+            g_listWhy = "a light field the fast path found is not among the properties";
+            if (!g_layoutBad.exchange(true)) Log("[atm] compare: property layout check failed: every class compares every byte");
+        }
+    }
+    if (listOk && (g_layoutBad.load() || !g_layoutVerified.load())) {
+        listOk = false;
+        c.waiting = !g_layoutBad.load();
+        g_listWhy = c.waiting ? "layout not verified yet" : "layout check failed";
+    }
+    c.reflected = listOk;
+    if (!c.reflected) {
+        std::fill(c.compare.begin(), c.compare.end(), ~0ull);
+        if (c.size % 8) c.compare.back() = ~0ull >> (64 - c.size % 8 * 8);
+        c.properties = 0;
+    }
+    int bytes = 0;
+    for (int32_t i = 0; i < c.size; ++i) bytes += (c.compare[i / 8] >> (i % 8 * 8) & 0xFF) != 0;
+    char name[96];
+    snprintf(name, sizeof name, "%p", c.cls);
+    Log("[atm] compare: class %s (0x%X bytes): %s%s%s, %d bytes compared with the last rebuild", name, c.size,
+        c.reflected ? "its reflected properties" : "property list not used (", c.reflected ? "" : g_listWhy,
+        c.reflected ? "" : "), compared as in 2.0.0 (this Set only)", c.reflected ? bytes : 0);
+    if (c.reflected) Log("[atm] compare: %d properties", c.properties);
+}
+
+// Game thread: the comparison for this class, made at its first Set (nullptr: no room; that object always rebuilds).
+SentClass* SentClassFor(const void* object, int32_t size)
+{
+    const auto* cls = *reinterpret_cast<const uint8_t* const*>(static_cast<const uint8_t*>(object) + kClassPrivate);
+    const void* first = *reinterpret_cast<const void* const*>(cls + kChildProperties);  // a live object's class: readable
+    for (int i = 0; i < g_numSentClasses; ++i) {
+        SentClass& c = g_sentClasses[i];
+        if (c.cls != cls || c.size != size) continue;
+        if (c.firstField != first) {  // another class at a freed class's address (review N3): read it again
+            MakeCompare(c, object);
+            c.firstField = first;
+            g_sentGen.fetch_add(1);  // its copies were made under the old list
+        } else if (c.waiting && (g_layoutVerified.load(std::memory_order_relaxed) || g_layoutBad.load(std::memory_order_relaxed))) {
+            MakeCompare(c, object);
+        }
+        c.us = NowUs();
+        return &c;
+    }
+    SentClass* slot = nullptr;
+    if (g_numSentClasses < kSentClasses) {
+        slot = &g_sentClasses[g_numSentClasses++];
+    } else {
+        // Full (the Blueprint sun and moons are new classes after each loading screen, review S-B): reuse the least
+        // recently used entry that no copy used within kSentStaleUs points to; its other copies are dropped.
+        const uint64_t now = NowUs();
+        for (SentClass& c : g_sentClasses) {
+            bool fresh = false;
+            for (const SentCopy& e : g_sent) fresh = fresh || (e.cls == &c && now - e.us <= kSentStaleUs);
+            if (!fresh && (!slot || c.us < slot->us)) slot = &c;
+        }
+        if (!slot) return nullptr;
+        for (SentCopy& e : g_sent)
+            if (e.cls == slot) e = SentCopy{};
+        g_sentGen.fetch_add(1);
+        g_sentReused.fetch_add(1, std::memory_order_relaxed);
+    }
+    SentClass& c = *slot;
+    c = SentClass{};
+    c.cls = cls;
+    c.size = size;
+    MakeCompare(c, object);
+    c.firstField = first;
+    c.us = NowUs();
+    return &c;
+}
+
+bool SentValid(const SentCopy& s, const void* object, const SentClass* c, uint64_t now)
+{
+    return s.object == object && s.cls == c && s.gen == g_sentGen.load(std::memory_order_relaxed) && now - s.us <= kSentStaleUs;
+}
+
+SentCopy* FindSent(const void* object, const SentClass* c, uint64_t now)
+{
+    for (SentCopy& s : g_sent)
+        if (SentValid(s, object, c, now)) return &s;
+    return nullptr;
+}
+
+// True if every compared bit equals the copy.
+bool SameAsSent(const SentCopy& s, const uint8_t* obj)
+{
+    const SentClass& c = *s.cls;
+    const size_t words = c.compare.size();
+    for (size_t i = 0; i < words; ++i) {
+        uint64_t w = 0;
+        memcpy(&w, obj + i * 8, i * 8 + 8 <= static_cast<size_t>(c.size) ? 8 : c.size - i * 8);
+        if ((w ^ s.words[i]) & c.compare[i]) return false;
+    }
+    return true;
+}
+
+void CopyWords(std::vector<uint64_t>& words, const uint8_t* obj, int32_t size)
+{
+    words.assign((size + 7) / 8, 0);
+    memcpy(words.data(), obj, size);
+}
+
+// The object as the copy has it in the compared bits, and as it is now elsewhere (for the fast / cloud path tests).
+void SentView(const SentCopy& s, const uint8_t* obj, std::vector<uint8_t>& out)
+{
+    const int32_t size = s.cls->size;
+    out.resize(size);
+    for (int32_t i = 0; i < size; ++i) {
+        const uint8_t m = static_cast<uint8_t>(s.cls->compare[i / 8] >> (i % 8 * 8));
+        const uint8_t was = static_cast<uint8_t>(s.words[i / 8] >> (i % 8 * 8));
+        out[i] = static_cast<uint8_t>((was & m) | (obj[i] & ~m));
+    }
+}
+
+// Game thread, a forwarded PostSet: the object's render state is rebuilt from its current bytes.
+SentCopy* NoteRebuild(const void* object, SentClass* c, uint64_t now)
+{
+    SentCopy* s = nullptr;
+    for (SentCopy& e : g_sent)
+        if (e.object == object) { s = &e; break; }
+    if (!s) {  // an empty entry, else the least recently used one
+        for (SentCopy& e : g_sent)
+            if (!e.object && (!s || e.us < s->us)) s = &e;
+        if (!s) {
+            s = &g_sent[0];
+            for (SentCopy& e : g_sent)
+                if (e.us < s->us) s = &e;
+        }
+        *s = SentCopy{};
+    }
+    if (s->cls != c) {
+        s->cls = c;
+    }
+    s->object = object;
+    s->us = now;
+    s->gen = g_sentGen.load(std::memory_order_relaxed);
+    CopyWords(s->words, static_cast<const uint8_t*>(object), c->size);
+    return s;
+}
+
+// A forwarded PostSet through us: the original runs, then the copy is taken (the render state is rebuilt from the object
+// as the PostSet leaves it). Classes compared as in 2.0.0 need no copy.
+void ForwardWithCopy(void* object, SentClass* c, void (*call)(void* a, void* o), void* accessor)
+{
+    call(accessor, object);
+    if (c->reflected) NoteRebuild(object, c, NowUs());
+}
+
+
+bool CompareWithRebuild()
+{
+    return true;
+}
+
+// The one thread whose Sets are compared with the copies (the first one seen: the game thread); false elsewhere.
+bool OnSentThread()
+{
+    const DWORD tid = GetCurrentThreadId();
+    DWORD owner = g_sentThread.load(std::memory_order_relaxed);
+    if (owner == 0 && g_sentThread.compare_exchange_strong(owner, tid)) {
+        Log("[atm] compare: Sets compared on thread %lu (the first one seen; others always rebuild)", tid);
+        return true;
+    }
+    return owner == tid;
+}
+
+// Game thread, after the original Set: true = nothing to rebuild. pre = the object before this Set. Skipped only when
+// this Set changed nothing AND the object equals the copy, or when every difference of either kind is a fast-path /
+// cloud-path field and that path pushed the object's current values (one call over both sets of differences).
+bool DecideWithSent(void* object, int32_t size, const uint8_t* pre, bool contested)
+{
+    if (!OnSentThread()) {
+        g_sentOtherThread.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    thread_local int depth = 0;  // a fast-path update that re-enters an accessor: that inner Set rebuilds (review N1)
+    if (depth) return false;
+    SentClass* c = SentClassFor(object, size);
+    if (!c) {
+        g_sentNoClass.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    auto* obj = static_cast<uint8_t*>(object);
+    if (!c->reflected) {
+        // No usable property list (or the layout not verified yet): compared as in 2.0.0, this Set only, so a fallback is
+        // never slower than 2.0.0; a change made outside the Sets waits for the next changing Set (review S-A b).
+        if (!c->loggedOld && !c->waiting) {
+            c->loggedOld = true;
+            Log("[atm] compare: class %p compared as in 2.0.0: changes made outside the weather's Sets are not caught on it", c->cls);
+        }
+        g_sentOldTest.fetch_add(1, std::memory_order_relaxed);
+        if (contested) return false;
+        return memcmp(pre, obj, size) == 0 || TryLightFastPath(pre, object, size);
+    }
+    const uint64_t now = NowUs();
+    SentCopy* s = FindSent(object, c, now);
+    if (!s) {
+        g_sentNoCopy.fetch_add(1, std::memory_order_relaxed);
+        return false;  // the PostSet goes through and makes the copy
+    }
+    bool unchanged = false;
+    if (!contested) {
+        const bool setSame = memcmp(pre, obj, size) == 0, copySame = SameAsSent(*s, obj);
+        if (setSame && copySame) {
+            unchanged = true;
+        } else {
+            ++depth;
+            s->us = now;  // not the oldest copy while the fast path runs (review N-b)
+            std::vector<uint8_t> view, before;  // before differs from the object where this Set changed it or the copy differs
+            SentView(*s, obj, view);
+            before = view;
+            for (int32_t i = 0; i < size; ++i)
+                if (pre[i] != obj[i]) before[i] = pre[i];
+            if (TryLightFastPath(before.data(), object, size, view.data())) {
+                unchanged = true;
+                CopyWords(s->words, obj, size);  // the light now has these values
+            } else if (setSame) {
+                g_sentOutside.fetch_add(1, std::memory_order_relaxed);  // 2.0.0 skipped this one: changed outside the Sets
+            } else if (copySame) {
+                g_sentSetChanged.fetch_add(1, std::memory_order_relaxed);  // the copy alone would have skipped it (B1)
+            }
+            --depth;
+        }
+    }
+    s->us = now;
+    return unchanged;
+}
+
 // The last Set on this thread; PostSet follows it directly in the ATM apply loop.
 struct LastSet {
     void* accessor = nullptr;
@@ -1025,9 +1467,15 @@ void SetHook(void* accessor, void** entry, const void* value)
     // competes with another lit one for the sky (same atmosphere index) is rebuilt as in the game.
     const bool contested = size && g_light.ready && g_cloud.ready && IsLightComponent(object) &&
                            SkyChoiceContested(static_cast<const uint8_t*>(object), size);
-    last.unchanged = size && !contested &&
-                     (memcmp(last.snapshot.data(), object, size) == 0 || TryLightFastPath(last.snapshot.data(), object, size));
-    if (!size) g_unsized.fetch_add(1, std::memory_order_relaxed);
+    if (!size) {
+        last.unchanged = false;
+        g_unsized.fetch_add(1, std::memory_order_relaxed);
+    } else if (CompareWithRebuild()) {
+        last.unchanged = DecideWithSent(object, size, last.snapshot.data(), contested);
+    } else {  // lab: the comparison up to 2.0.0 (across this Set only)
+        last.unchanged = !contested &&
+                         (memcmp(last.snapshot.data(), object, size) == 0 || TryLightFastPath(last.snapshot.data(), object, size));
+    }
 }
 
 void PostSetHook(void* accessor, void* object)
@@ -1043,6 +1491,13 @@ void PostSetHook(void* accessor, void* object)
     g_forwarded.fetch_add(1, std::memory_order_relaxed);
     if (object && g_cloud.hooked && g_cloud.sceneProxy.load(std::memory_order_relaxed) >= 0 && IsLightComponent(object))
         if (const int32_t size = ObjectSize(object)) ForgetCloud(static_cast<const uint8_t*>(object), size);
+    // The render state is rebuilt from the object as it is now: that is the copy the next Sets are compared with.
+    if (object && g_enabled.load(std::memory_order_relaxed) && CompareWithRebuild() && OnSentThread())
+        if (const int32_t size = ObjectSize(object))
+            if (SentClass* c = SentClassFor(object, size)) {
+                ForwardWithCopy(object, c, g_originalPostSet, accessor);
+                return;
+            }
     g_originalPostSet(accessor, object);
 }
 
@@ -1058,6 +1513,16 @@ bool ApplyAtmosphereDirtyFix()
     }
     void* postSet = hits[0];
     Log("[atm] PostSet at exe+0x%X", static_cast<unsigned>(hits[0] - game.base));
+    // The relative transform properties' offsets (left out of the comparison with the last rebuild).
+    {
+        static const char* const kRelative[] = {"RelativeLocation", "RelativeRotation", "RelativeScale3D"};
+        PropertyOffsets(game, kRelative, 3, g_relativeOffsets);
+        g_fnameCtor = FindFNameCtor();
+        Log("[atm] compare: RelativeLocation / Rotation / Scale3D in the property tables: %zu / %zu / %zu offsets%s",
+            g_relativeOffsets[0].size(), g_relativeOffsets[1].size(), g_relativeOffsets[2].size(),
+            g_relativeOffsets[0].empty() || g_relativeOffsets[1].empty() || g_relativeOffsets[2].empty()
+                ? " (not all found: the relative transform is compared too)" : "");
+    }
     // optional: the filter works without them; the cloud path needs the fast path's light class test
     if (FindLightFastPath(game, hits[0]) && FindLightCloudPath(game)) InstallLightCloudPath();
 
@@ -1098,8 +1563,56 @@ bool ApplyAtmosphereDirtyFix()
 
 void SetAtmosphereDirtyFilterEnabled(bool enabled)
 {
-    if (g_enabled.exchange(enabled) != enabled && g_numVtables > 0)
-        Log("[atm] filter %s", enabled ? "enabled" : "disabled (original behaviour)");
+    if (g_enabled.exchange(enabled) != enabled) {
+        g_sentGen.fetch_add(1);  // rebuilt every frame meanwhile: the copies start again
+        if (g_numVtables > 0) Log("[atm] filter %s", enabled ? "enabled" : "disabled (original behaviour)");
+    }
+}
+
+
+// Self-test seams for the comparison with the last rebuild (a fake object; the real hooks need the game).
+bool AtmosphereSentTestSet(void* object, const uint8_t* pre) { return DecideWithSent(object, ObjectSize(object), pre, false); }
+void AtmosphereSentTestPostSet(void* object, void (*postSet)(void* object))
+{
+    const int32_t size = ObjectSize(object);
+    SentClass* c = size ? SentClassFor(object, size) : nullptr;
+    if (!c) return;
+    static void (*s_postSet)(void*) = nullptr;
+    s_postSet = postSet;
+    ForwardWithCopy(object, c, [](void*, void* o) { s_postSet(o); }, nullptr);
+}
+void AtmosphereSentTestAge(uint64_t us)
+{
+    for (SentCopy& e : g_sent)
+        if (e.object) e.us -= us;
+}
+void AtmosphereSentTestInfo(AtmosphereSentInfoOut* out)
+{
+    out->outside = g_sentOutside.load();
+    out->noCopy = g_sentNoCopy.load();
+    out->otherThread = g_sentOtherThread.load();
+    out->classes = g_numSentClasses;
+    out->reflected = g_numSentClasses ? g_sentClasses[g_numSentClasses - 1].reflected : false;
+    out->properties = g_numSentClasses ? g_sentClasses[g_numSentClasses - 1].properties : 0;
+    out->reused = g_sentReused.load();
+    out->oldTest = g_sentOldTest.load();
+    out->noClass = g_sentNoClass.load();
+    out->setChanged = g_sentSetChanged.load();
+    out->layoutVerified = g_layoutVerified.load();
+    out->tables[0] = g_relativeOffsets[0];
+    out->tables[1] = g_relativeOffsets[1];
+    out->tables[2] = g_relativeOffsets[2];
+}
+void AtmosphereSentTestSetThread(DWORD tid) { g_sentThread.store(tid); }
+void AtmosphereSentTestRelative(const uint64_t* names)  // self-test: the relative transform properties' (fake) FNames
+{
+    memcpy(g_relativeNames, names, sizeof g_relativeNames);
+    g_relativeNamesTried = true;
+}
+void AtmosphereSentTestLayout(bool verified) { g_layoutVerified.store(verified); g_layoutBad.store(false); }
+void AtmosphereSentTestRelativeOffsets(const uint32_t* offs)  // self-test: replace the property tables' offsets (fake)
+{
+    for (int i = 0; i < 3; ++i) g_relativeOffsets[i].assign(1, offs[i]);
 }
 
 void SetAtmosphereLightFastPathEnabled(bool enabled)
@@ -1206,6 +1719,25 @@ void LogAtmosphereStats()
     lastRebuilt = rebuilt;
     lastDuring = during;
     lastNotSky = notSky;
+    static uint64_t lastOutside = 0, lastNoCopy = 0, lastOtherThread = 0, lastNoClass = 0, lastSetChanged = 0;
+    const uint64_t outside = g_sentOutside.load(), noCopy = g_sentNoCopy.load(), otherThread = g_sentOtherThread.load(),
+                   noClass = g_sentNoClass.load(), setChanged = g_sentSetChanged.load();
+    static uint64_t lastReused = 0;
+    const uint64_t reused = g_sentReused.load();
+    if (reused != lastReused) Log("[atm] compare: %llu class entries reused (least recently used, no copy in use)", reused - lastReused);
+    lastReused = reused;
+    if (setChanged != lastSetChanged)
+        Log("[atm] compare: %llu PostSets went through because their Set changed the object back to the last rebuild's "
+            "values (the render proxy may hold others)", setChanged - lastSetChanged);
+    lastSetChanged = setChanged;
+    if (outside != lastOutside || noCopy != lastNoCopy || otherThread != lastOtherThread || noClass != lastNoClass)
+        Log("[atm] compare: %llu PostSets went through for a change made since the last rebuild but not by their Set, %llu "
+            "without a copy yet (first Set, or after a pause), %llu on another thread, %llu without room for the class",
+            outside - lastOutside, noCopy - lastNoCopy, otherThread - lastOtherThread, noClass - lastNoClass);
+    lastOutside = outside;
+    lastNoCopy = noCopy;
+    lastOtherThread = otherThread;
+    lastNoClass = noClass;
     static uint64_t lastContested = 0;
     if (const uint64_t contested = g_contested.load(); contested != lastContested) {
         Log("[atm] sky light choice: %llu Sets on lit directional lights sharing an atmosphere index went the game's way "

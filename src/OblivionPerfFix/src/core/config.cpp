@@ -19,6 +19,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.viewRenameGuard = get(L"Fixes", L"ViewRenameGuard", c.viewRenameGuard);
     c.rdgSubmitBatch = get(L"Fixes", L"RdgSubmitBatch", c.rdgSubmitBatch);
     c.rdgSubmitMaxAgeUs = get(L"Fixes", L"RdgSubmitMaxAgeUs", c.rdgSubmitMaxAgeUs);
+    c.rdgSubmitBatchMacOff = get(L"Fixes", L"RdgSubmitBatchMacOff", c.rdgSubmitBatchMacOff);
     c.clothConfigCache = get(L"Fixes", L"ClothConfigCache", c.clothConfigCache) != 0;
     c.frozenClothStretchFix = get(L"Fixes", L"FrozenClothStretchFix", c.frozenClothStretchFix) != 0;
     c.npcFadeInNoRebuild = get(L"Fixes", L"NpcFadeInNoRebuild", c.npcFadeInNoRebuild) != 0;
@@ -32,18 +33,24 @@ Config LoadConfig(const wchar_t* iniPath)
     c.persuasionSubtitleFix = get(L"Fixes", L"PersuasionSubtitleFix", c.persuasionSubtitleFix) != 0;
     c.taskMapReadGuard = get(L"Fixes", L"TaskMapReadGuard", c.taskMapReadGuard) != 0;
     c.pairedRefLoadedGuard = get(L"Fixes", L"PairedRefLoadedGuard", c.pairedRefLoadedGuard) != 0;
+    c.goneObjectCommandGuard = get(L"Fixes", L"GoneObjectCommandGuard", c.goneObjectCommandGuard) != 0;
     c.padBluetoothFix = get(L"Fixes", L"PadBluetoothFix", c.padBluetoothFix) != 0;
     c.riddenHorseRemovalFix = get(L"Fixes", L"RiddenHorseRemovalFix", c.riddenHorseRemovalFix) != 0;
-    c.dialogueSubtitlesSettingFix = get(L"Fixes", L"DialogueSubtitlesSettingFix", c.dialogueSubtitlesSettingFix) != 0;
+    c.dialogueSubtitlesSettingFixObsolete = get(L"Fixes", L"DialogueSubtitlesSettingFix", -1);  // removed key: logged only
     c.effectShaderAfterLoadFix = get(L"Fixes", L"EffectShaderAfterLoadFix", c.effectShaderAfterLoadFix) != 0;
     c.bowSneakAttackFix = get(L"Fixes", L"BowSneakAttackFix", c.bowSneakAttackFix) != 0;
     c.stuckEffectLookFix = get(L"Fixes", L"StuckEffectLookFix", c.stuckEffectLookFix) != 0;
+    c.switchLookRestoreFix = get(L"Fixes", L"SwitchLookRestoreFix", c.switchLookRestoreFix) != 0;
+    c.persuasionWheelResetFix = get(L"Fixes", L"PersuasionWheelResetFix", c.persuasionWheelResetFix) != 0;
     c.gateParentStateFix = get(L"Fixes", L"GateParentStateFix", c.gateParentStateFix) != 0;
     c.worldSoundPositionFix = get(L"Fixes", L"WorldSoundPositionFix", c.worldSoundPositionFix) != 0;
+    c.swimSoundPositionFix = get(L"Fixes", L"SwimSoundPositionFix", c.swimSoundPositionFix) != 0;
+    c.waterVolumeDryGroundFix = get(L"Fixes", L"WaterVolumeDryGroundFix", c.waterVolumeDryGroundFix) != 0;
     c.arrowHitSoundFix = get(L"Fixes", L"ArrowHitSoundFix", c.arrowHitSoundFix) != 0;
     c.pairReleaseOnce = get(L"Fixes", L"PairReleaseOnce", c.pairReleaseOnce);
     c.autosaveFollowsMenu = get(L"Fixes", L"AutosaveFollowsMenu", c.autosaveFollowsMenu) != 0;
     c.saveThumbLeftoverFix = get(L"Fixes", L"SaveThumbLeftoverFix", c.saveThumbLeftoverFix) != 0;
+    c.menuShotRebindFix = get(L"Fixes", L"MenuShotRebindFix", c.menuShotRebindFix) != 0;
     c.havokPickWarningGuard = get(L"Fixes", L"HavokPickWarningGuard", c.havokPickWarningGuard) != 0;
     c.frameGenCrashGuard = get(L"Fixes", L"FrameGenCrashGuard", c.frameGenCrashGuard) != 0;
     c.objectReplaceGuard = get(L"Fixes", L"ObjectReplaceCrashGuard", c.objectReplaceGuard);
@@ -53,7 +60,8 @@ Config LoadConfig(const wchar_t* iniPath)
     c.frameGenAsyncCompute = get(L"Fixes", L"FrameGenAsyncCompute", c.frameGenAsyncCompute) != 0;
     c.frameGenCameraInfo = get(L"Fixes", L"FrameGenCameraInfo", c.frameGenCameraInfo) != 0;
     c.frameGenPacingTuning = get(L"Fixes", L"FrameGenPacingTuning", c.frameGenPacingTuning);
-    c.frameGenOffRaceFix = get(L"Fixes", L"FrameGenOffRaceFix", c.frameGenOffRaceFix) != 0;
+    c.frameGenOffRaceFix = get(L"Fixes", L"FrameGenOffRaceFix", c.frameGenOffRaceFix);
+    if (c.frameGenOffRaceFix < 0 || c.frameGenOffRaceFix > 2) c.frameGenOffRaceFix = 1;
     c.displayModeCache = get(L"Fixes", L"DisplayModeCache", c.displayModeCache) != 0;
     c.monitorNativeFromWindows = get(L"Fixes", L"MonitorNativeFromWindows", c.monitorNativeFromWindows) != 0;
     c.fullscreenAllResolutions = get(L"Fixes", L"FullscreenAllResolutions", c.fullscreenAllResolutions) != 0;
@@ -148,6 +156,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.riderBindGuard = get(L"Fixes", L"RiderBindGuard", c.riderBindGuard) != 0;
     c.furnitureStandUpFix = get(L"Fixes", L"FurnitureStandUpFix", c.furnitureStandUpFix) != 0;
     c.armsAfterSwimFix = get(L"Fixes", L"ArmsAfterSwimFix", c.armsAfterSwimFix) != 0;
+    c.sceneClockCarry = get(L"Fixes", L"SceneClockCarry", c.sceneClockCarry) != 0;
     c.weaponCameraStateFix = get(L"Fixes", L"WeaponCameraStateFix", c.weaponCameraStateFix) != 0;
     c.compassMountedHeadingFix = get(L"Fixes", L"CompassMountedHeadingFix", c.compassMountedHeadingFix) != 0;
     c.horseTurnDeadBand = get(L"Fixes", L"HorseTurnDeadBand", c.horseTurnDeadBand);
@@ -164,6 +173,7 @@ Config LoadConfig(const wchar_t* iniPath)
         c.startupBarFinish = v == 1 || v == 2 ? v : 0;
     }
     c.pluginPrefetch = get(L"Fixes", L"PluginPrefetch", c.pluginPrefetch) == 1 ? 1 : 0;
+    c.menuFilePrefetch = get(L"Fixes", L"MenuFilePrefetch", c.menuFilePrefetch) == 1 ? 1 : 0;
     {
         const int v = get(L"Fixes", L"TopicSort", c.topicSort);
         c.topicSort = v == 1 ? 1 : 0;
@@ -216,6 +226,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.uploadPageScreenRelease = get(L"Fixes", L"UploadPageScreenRelease", c.uploadPageScreenRelease) != 0 ? 1 : 0;  // s083build
     c.uploadPageScreenReleaseMs = get(L"Fixes", L"UploadPageScreenReleaseMs", c.uploadPageScreenReleaseMs);  // hidden
     c.loadStagingRam = get(L"Fixes", L"LoadStagingRam", c.loadStagingRam) != 0 ? 1 : 0;  // loadpeak
+    c.loadStagingRamGiveBack = get(L"Fixes", L"LoadStagingRamGiveBack", c.loadStagingRamGiveBack) != 0 ? 1 : 0;  // s126build
     c.rayTracingBuildBatch = get(L"Fixes", L"RayTracingBuildBatch", c.rayTracingBuildBatch) != 0;
     c.waterCaptureFsrSkip = get(L"Fixes", L"WaterCaptureFsrSkip", c.waterCaptureFsrSkip) != 0;
     c.waterCaptureNoRhiFlush = get(L"Fixes", L"WaterCaptureNoRhiFlush", c.waterCaptureNoRhiFlush) != 0;
@@ -226,6 +237,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.navLinkFast = get(L"Fixes", L"NavLinkFast", c.navLinkFast);
     c.saveBytesBulk = get(L"Fixes", L"SaveBytesBulk", c.saveBytesBulk);
     c.saveBytesBulkRead = get(L"Fixes", L"SaveBytesBulkRead", c.saveBytesBulkRead);
+    c.saveDataBulk = get(L"Fixes", L"SaveDataBulk", c.saveDataBulk);
     c.saveRefIdIndex = get(L"Fixes", L"SaveRefIdIndex", c.saveRefIdIndex);
     c.saveThumbnailAsync = get(L"Fixes", L"SaveThumbnailAsync", c.saveThumbnailAsync);
     // The public build has one ClothRegisterLite mode (3) and no verify / check / log-only modes (lab 2 and NavLinkFast's 3):
@@ -240,6 +252,7 @@ Config LoadConfig(const wchar_t* iniPath)
     if (c.saveBytesBulk) c.saveBytesBulk = 1;
     if (c.saveBytesBulkRead) c.saveBytesBulkRead = 1;
     if (c.saveRefIdIndex) c.saveRefIdIndex = 1;
+    if (c.saveDataBulk) c.saveDataBulk = 1;
     if (c.saveThumbnailAsync) c.saveThumbnailAsync = 1;
     if (c.taskWaitDeadlockGuard) c.taskWaitDeadlockGuard = 1;          // lab 2 (measure only) reads as on
     if (c.psoCompileThreadPool < -1) c.psoCompileThreadPool = -1;      // 0 the game's, N threads, -1 automatic
@@ -292,9 +305,18 @@ Config LoadConfig(const wchar_t* iniPath)
     c.unfreezeBehindLoadingFastTravel = get(L"Fixes", L"UnfreezeBehindLoadingScreenFastTravel", c.unfreezeBehindLoadingFastTravel);
     c.drawBehindLoading = get(L"Fixes", L"DrawBehindLoadingScreen", c.drawBehindLoading);
     c.mapPopupSpread = get(L"Fixes", L"MapPopupSpread", c.mapPopupSpread);
+    c.mapIconKeep = get(L"Fixes", L"MapIconKeep", c.mapIconKeep);
     c.gpuMenuShot = get(L"Fixes", L"GpuMenuShot", c.gpuMenuShot);
+    c.menuGpuWarm = get(L"Fixes", L"MenuGpuWarm", c.menuGpuWarm);
+    c.menuGpuWarmSignals = get(L"Fixes", L"MenuGpuWarmSignals", c.menuGpuWarmSignals);
+    c.monitorNativeCache = get(L"Fixes", L"MonitorNativeCache", c.monitorNativeCache);
+    if (c.monitorNativeCache) c.monitorNativeCache = 1;  // the public build has no verify mode: 2 reads as on
     c.stringTableMemo = get(L"Fixes", L"StringTableMemo", c.stringTableMemo);
     if (c.stringTableMemo) c.stringTableMemo = 1;  // the public build has no verify mode: 2 reads as on
+    c.itemSortMemo = get(L"Fixes", L"ItemSortMemo", c.itemSortMemo);
+    if (c.itemSortMemo) c.itemSortMemo = 1;  // the public build has no verify mode: 2 reads as on
+    c.itemTileFast = get(L"Fixes", L"ItemTileFast", c.itemTileFast);
+    if (c.itemTileFast) c.itemTileFast = 1;  // the public build has no verify mode: 2 reads as on
     c.waterRebuildSkip = get(L"Fixes", L"WaterRebuildSkip", c.waterRebuildSkip);
     if (c.waterRebuildSkip) c.waterRebuildSkip = 1;  // the public build has no verify mode: 2 reads as on
     c.npcCreationPacing = get(L"Fixes", L"NpcCreationPacing", c.npcCreationPacing) != 0;

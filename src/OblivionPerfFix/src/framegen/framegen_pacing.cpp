@@ -353,8 +353,85 @@ constexpr uint32_t kSwitchesLogged = 12;
 // next frame if the game still generates, so at most one frame starts generation one frame later. "Off" configures and every
 // other call pass as before. AMD's struct (ffxConfigureDescFrameGeneration, 144 bytes, type 0x20002) is the same in every SDK
 // since 1.1.0: frameGenerationEnabled at +56, allowAsyncWorkloads at +57, swapChain at +16, frameID at +136.
+//
+// Mode 2 (fgrace3, 2026-12-08; a 2.0.0 player hung with mode 1 and no overlapping "on" at the hang): the RHI thread runs the "on"
+// commands the render thread queued for earlier frames, so an "on" queued BEFORE the render thread's "off" can also reach AMD
+// AFTER the "off" has returned, when the RHI thread lags further behind than the "off" takes inside AMD (7-23 ms here). AMD then
+// ends up on again exactly as in the overlap, and the next "off" waits for ever. At every "off" from the render thread the hook
+// queues an RHI thread fence on the immediate command list (UE 5.3 FRHICommandListBase::RHIThreadFence, translate_frame_fence.cpp):
+// every command the render thread queued before the "off" runs on the RHI thread before that fence, every command of a later frame
+// after it. An "on" that reaches us while the newest such fence has not run yet ("late") was queued before the "off": mode 1 counts
+// it (stats line, hang record), mode 2 returns OK without passing it on, like an overlapping one. Exact by the queue's order,
+// whatever the GPU speed, the RHI thread's lag or the "off"'s time inside AMD. Without a separate RHI thread (no fence) nothing is
+// late; without the patterns the check is off and mode 2 acts as mode 1 (one log line).
+//
+// For the hang record: a ring of the last 16 frame generation configures (on/off, thread, when, ms inside AMD, what was done).
 constexpr uint32_t kConfigureAllowAsync = 57;
 std::atomic<bool> g_raceFix{false};
+std::atomic<int> g_raceMode{0};
+std::atomic<bool> g_lateCheck{false};        // the immediate command list and RHIThreadFence were found
+SRWLOCK g_fenceLock = SRWLOCK_INIT;          // g_offFence: swapped by the render thread, read by "on" threads
+void* g_offFence = nullptr;                  // the RHI thread fence queued at the newest "off" (one reference held)
+std::atomic<uint64_t> s_lateOn{0}, s_lateDropped{0}, s_fences{0};
+// 0 = not known yet, 1 = the render thread, 2 = the RHI thread, 3 = another (by the name UE gives its threads)
+thread_local int t_threadKind = 0;
+int ThreadKind()
+{
+    if (t_threadKind) return t_threadKind;
+    using DescFn = HRESULT(WINAPI*)(HANDLE, PWSTR*);
+    static const auto desc = reinterpret_cast<DescFn>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription"));
+    int kind = 3;
+    PWSTR name = nullptr;
+    if (desc && SUCCEEDED(desc(GetCurrentThread(), &name)) && name) {
+        if (wcsncmp(name, L"RenderThread", 12) == 0) kind = 1;
+        else if (wcsncmp(name, L"RHIThread", 9) == 0) kind = 2;
+        LocalFree(name);
+    }
+    t_threadKind = kind;
+    return kind;
+}
+struct FgRingEntry {
+    uint64_t qpc, frameId;
+    uint32_t tid, us;  // us: microseconds inside AMD, 0xFFFFFFFF = still inside (or not passed)
+    uint8_t on, async, kind, outcome;  // outcome: 0 passed, 1 dropped (overlap), 2 dropped (late), 3 passed late, 4 passed overlapping (mode 0)
+};
+constexpr uint32_t kFgRing = 16;
+FgRingEntry g_fgRing[kFgRing];
+std::atomic<uint32_t> g_fgRingHead{0};
+uint32_t RingAdd(int on, uint8_t async, uint64_t frameId, uint64_t qpc, uint8_t outcome)
+{
+    const uint32_t n = g_fgRingHead.fetch_add(1);
+    FgRingEntry& e = g_fgRing[n % kFgRing];
+    e.us = 0xFFFFFFFFu;
+    e.qpc = qpc;
+    e.frameId = frameId;
+    e.tid = GetCurrentThreadId();
+    e.on = static_cast<uint8_t>(on);
+    e.async = async;
+    e.kind = static_cast<uint8_t>(t_threadKind);
+    e.outcome = outcome;
+    return n;
+}
+// render thread, at an "off": the newest fence replaces the previous one
+void QueueOffFence()
+{
+    void* const ev = QueueImmediateFence();
+    if (!ev && ImmediateFenceUnavailable()) g_lateCheck = false;  // the list failed its check: the late check is off (logged there)
+    AcquireSRWLockExclusive(&g_fenceLock);
+    void* const old = g_offFence;
+    g_offFence = ev;
+    ReleaseSRWLockExclusive(&g_fenceLock);
+    FenceEventRelease(old);
+    if (ev) s_fences.fetch_add(1, std::memory_order_relaxed);
+}
+// an "on": the newest "off"'s fence has not run on the RHI thread yet (this "on" was queued before that "off")
+bool OffFencePending()
+{
+    AcquireSRWLockShared(&g_fenceLock);
+    const bool pending = g_offFence && !FenceEventDone(g_offFence);
+    ReleaseSRWLockShared(&g_fenceLock);
+    return pending;
+}
 SRWLOCK g_fgCfgLock = SRWLOCK_INIT;          // with the key on: one frame generation configure inside AMD at a time
 std::atomic<int> g_offPending{0};            // "off" configures entered and not yet returned
 std::atomic<int> g_cfgWaiters{0};            // configures waiting for g_fgCfgLock (self-test)
@@ -372,6 +449,11 @@ uint64_t QpcNow()
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
     return static_cast<uint64_t>(t.QuadPart);
+}
+int64_t QpcFreq()
+{
+    static const int64_t f = [] { LARGE_INTEGER q; QueryPerformanceFrequency(&q); return q.QuadPart; }();
+    return f;
 }
 
 // Everything a frame generation configure holds, given back in one place (also when a C++ exception unwinds through the hook):
@@ -404,8 +486,13 @@ uint32_t ConfigureHook(void** context, const ApiHeader* desc)
     const uint8_t asyncIn = raw[kConfigureAllowAsync];
     const uintptr_t caller = reinterpret_cast<uintptr_t>(_ReturnAddress());
     const bool fix = g_raceFix.load(std::memory_order_relaxed);
+    const int mode = g_raceMode.load(std::memory_order_relaxed);
+    const bool lateCheck = mode >= 1 && g_lateCheck.load(std::memory_order_relaxed);
+    ThreadKind();
     if (!on) {
         s_offSeen.fetch_add(1, std::memory_order_relaxed);
+        // before this "off" can be applied: every "on" queued before it now runs before this fence on the RHI thread
+        if (lateCheck && t_threadKind == 1) QueueOffFence();
         g_offPending.fetch_add(1);
         scope.off = true;
     }
@@ -419,8 +506,24 @@ uint32_t ConfigureHook(void** context, const ApiHeader* desc)
     // an "on" overlaps an "off" when an "off" is inside (or waiting) now, or was applied since this "on" arrived
     const bool overlap = on && (g_offPending.load() > 0 || g_offApplied.load() != offSeq0);
     if (overlap) s_overlapOn.fetch_add(1, std::memory_order_relaxed);
+    const bool late = on && !overlap && lateCheck && OffFencePending();
+    uint64_t latePassedLog = 0;  // mode 1: logged after AMD returned and the lock is released (no file write under the lock)
+    if (late) {
+        const uint64_t n = s_lateOn.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (mode >= 2) {
+            scope.Done();
+            const uint64_t d = s_lateDropped.fetch_add(1, std::memory_order_relaxed) + 1;
+            RingAdd(on, asyncIn, FrameIdAt(desc, kConfigureFrameId), QpcNow(), 2);
+            if (d <= 5 || (d & (d - 1)) == 0)
+                Log("[fgrace] frame generation \"on\" from thread %lu was queued before the game's \"off\" and came after it: not passed "
+                    "to AMD, the \"off\" stays (%llu so far)", GetCurrentThreadId(), static_cast<unsigned long long>(d));
+            return 0;  // FFX_API_RETURN_OK
+        }
+        if (n <= 5 || (n & (n - 1)) == 0) latePassedLog = n;
+    }
     if (overlap && fix) {
         scope.Done();
+        RingAdd(on, asyncIn, FrameIdAt(desc, kConfigureFrameId), QpcNow(), 1);
         const uint64_t n = s_droppedOn.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n <= 5 || (n & (n - 1)) == 0)
             Log("[fgrace] frame generation \"on\" from thread %lu came while the game's \"off\" was being applied: not passed to AMD, "
@@ -437,6 +540,7 @@ uint32_t ConfigureHook(void** context, const ApiHeader* desc)
     g_fgInConfigure.fetch_add(1);  // before the state: "quiet" is never seen while a configure turns generation on
     if (on) note(g_fgEnabled.exchange(1));  // "on" counts from the entry: it can't be missed
     const uint64_t t0 = QpcNow();
+    const uint32_t ringSlot = RingAdd(on, asyncIn, FrameIdAt(desc, kConfigureFrameId), t0, late ? 3 : overlap ? 4 : 0);
     const uint32_t me = GetCurrentThreadId();
     uint32_t none = 0;
     const bool slot = g_cfgTid.compare_exchange_strong(none, me);  // the first one inside is the one the hang record names
@@ -447,7 +551,15 @@ uint32_t ConfigureHook(void** context, const ApiHeader* desc)
         g_cfgSince.store(t0, std::memory_order_relaxed);
     }
     const uint32_t r = g_configureNext.load(std::memory_order_relaxed)(context, desc);
+    {
+        const uint64_t us = (QpcNow() - t0) * 1000000ull / static_cast<uint64_t>(QpcFreq());
+        FgRingEntry& e = g_fgRing[ringSlot % kFgRing];
+        if (g_fgRingHead.load() - ringSlot <= kFgRing && e.qpc == t0) e.us = static_cast<uint32_t>(us < 0xFFFFFFF0ull ? us : 0xFFFFFFF0ull);
+    }
     scope.Done();
+    if (latePassedLog)
+        Log("[fgrace] frame generation \"on\" from thread %lu was queued before the game's \"off\" and came after it: passed to AMD "
+            "(FrameGenOffRaceFix=2 keeps it out) (%llu so far)", GetCurrentThreadId(), static_cast<unsigned long long>(latePassedLog));
     // which queue AMD's swap chain generates on (allowAsyncWorkloads of the last accepted configure): counted, diagnostics only
     if (r == 0 && asyncIn <= 1) {
         const int was = g_queueAsync.exchange(asyncIn);
@@ -571,27 +683,82 @@ int FrameGenPresentsQuiet()
 uint32_t FrameGenSwitches() { return g_fgSwitches.load(); }
 
 bool FrameGenOffRaceFixOn() { return g_raceFix.load(); }
-void SetFrameGenOffRaceFix(bool enabled)
+int FrameGenOffRaceFixMode() { return g_raceMode.load(); }
+bool FrameGenLateOnCheckAvailable() { return g_lateCheck.load(); }
+void PrepareFrameGenLateOnCheck()
 {
+    static bool tried = false;
+    if (tried) return;
+    tried = true;
+    g_lateCheck = FindImmediateCommandList();  // logs its own line either way
+}
+void SetFrameGenOffRaceFix(int mode)
+{
+    if (mode < 0 || mode > 2) mode = 1;
     static std::atomic<bool> started{false};
     const bool first = !started.exchange(true);
-    if (g_raceFix.exchange(enabled) == enabled && !first) return;
-    if (first && !enabled) return;  // start-up with the key off: main.cpp logs that
-    Log("[fgrace] FrameGenOffRaceFix %s %s%s", first ? "is" : "switched",
-        enabled ? "on: frame generation configures reach AMD one at a time; an \"on\" overlapping the game's \"off\" is not passed on"
-                : "off: frame generation configures pass to AMD as the game sends them",
+    g_raceFix = mode >= 1;
+    if (g_raceMode.exchange(mode) == mode && !first) return;
+    if (first && mode == 0) return;  // start-up with the key off: main.cpp logs that
+    Log("[fgrace] FrameGenOffRaceFix %s %d: %s%s%s", first ? "is" : "switched to", mode,
+        mode == 2 ? "frame generation configures reach AMD one at a time; an \"on\" overlapping the game's \"off\", or queued before it "
+                    "and coming after it, is not passed on"
+        : mode == 1 ? "frame generation configures reach AMD one at a time; an \"on\" overlapping the game's \"off\" is not passed on"
+                    : "frame generation configures pass to AMD as the game sends them",
+        mode == 2 && !g_lateCheck.load() ? " (the late \"on\" check is unavailable: acts as 1)" : "",
         g_configureWatched.load() ? "" : " (AMD's ffxConfigure is not watched yet: it takes effect once the library is loaded at start-up)");
+}
+size_t FrameGenConfigureRingText(char* out, size_t cap, uint64_t nowQpc, bool compact)
+{
+    if (!out || cap < 32) return 0;
+    out[0] = 0;
+    const uint32_t head = g_fgRingHead.load();
+    if (!head) return 0;
+    const uint32_t count = head < kFgRing ? head : kFgRing;
+    const uint32_t shown = compact && count > 6 ? 6 : count;
+    static const char* const kOutcome[] = {"passed", "not passed (overlapped an \"off\")", "not passed (late: queued before the \"off\")",
+                                           "passed late (queued before the \"off\")", "passed overlapping an \"off\""};
+    static const char* const kKind[] = {"?", "render thread", "RHI thread", "thread"};
+    const double freqMs = static_cast<double>(QpcFreq()) / 1000.0;
+    int n = compact ? snprintf(out, cap, "frame generation configures before this (oldest first, of %u):", head)
+                    : snprintf(out, cap, "frame generation configures, the last %u of %u (oldest first; ms before this record):\n", count, head);
+    for (uint32_t i = head - shown; i != head && n > 0 && static_cast<size_t>(n) < cap; ++i) {
+        const FgRingEntry e = g_fgRing[i % kFgRing];
+        const double ago = nowQpc > e.qpc ? static_cast<double>(nowQpc - e.qpc) / freqMs : 0.0;
+        char inside[48];
+        if (e.outcome == 1 || e.outcome == 2) snprintf(inside, sizeof inside, "-");
+        else if (e.us == 0xFFFFFFFFu) snprintf(inside, sizeof inside, "still inside AMD");
+        else snprintf(inside, sizeof inside, "%.1f ms inside AMD", e.us / 1000.0);
+        const char* kind = kKind[e.kind < 4 ? e.kind : 0];
+        if (compact)
+            n += snprintf(out + n, cap - n, "%s %s %s %.0f ms before, %s, %s", i == head - shown ? "" : ";", e.on ? "on" : "off", kind, ago,
+                          inside, kOutcome[e.outcome < 5 ? e.outcome : 0]);
+        else
+            n += snprintf(out + n, cap - n, "  %8.1f ms  %-3s %s %lu, async %u, frameID %llu, %s, %s\n", ago, e.on ? "on" : "off", kind,
+                          static_cast<unsigned long>(e.tid), e.async, static_cast<unsigned long long>(e.frameId), inside,
+                          kOutcome[e.outcome < 5 ? e.outcome : 0]);
+    }
+    if (n < 0) return 0;
+    return static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : cap - 1;
 }
 void LogFrameGenOffRaceFixStats()
 {
     static uint64_t logged = ~0ull;
     const uint64_t off = s_offSeen.load(), overlap = s_overlapOn.load(), dropped = s_droppedOn.load(), changes = s_queueChanges.load();
-    if (off + overlap + dropped + changes == logged) return;
-    logged = off + overlap + dropped + changes;
-    Log("[fgrace] frame generation \"off\" configures %llu; \"on\" configures overlapping an \"off\" %llu, not passed on %llu; "
-        "generation queue changes %llu (FrameGenOffRaceFix %s)",
-        static_cast<unsigned long long>(off), static_cast<unsigned long long>(overlap), static_cast<unsigned long long>(dropped),
-        static_cast<unsigned long long>(changes), g_raceFix.load() ? "on" : "off");
+    const uint64_t late = s_lateOn.load(), lateDropped = s_lateDropped.load();
+    if (off + overlap + dropped + changes + late + lateDropped == logged) return;
+    logged = off + overlap + dropped + changes + late + lateDropped;
+    char lateText[160];
+    if (g_lateCheck.load())
+        snprintf(lateText, sizeof lateText, "; late \"on\" (queued before an \"off\", came after it) %llu, not passed on %llu (RHI thread fences %llu)",
+                 static_cast<unsigned long long>(late), static_cast<unsigned long long>(lateDropped),
+                 static_cast<unsigned long long>(s_fences.load()));
+    else
+        snprintf(lateText, sizeof lateText, "; late \"on\" check unavailable");
+    Log("[fgrace] frame generation \"off\" configures %llu; \"on\" configures overlapping an \"off\" %llu, not passed on %llu%s; "
+        "generation queue changes %llu (FrameGenOffRaceFix %d)",
+        static_cast<unsigned long long>(off), static_cast<unsigned long long>(overlap), static_cast<unsigned long long>(dropped), lateText,
+        static_cast<unsigned long long>(changes), g_raceMode.load());
 }
 bool FrameGenConfigureInside(uint32_t* tid, uint64_t* sinceQpc, uintptr_t* caller, int* on)
 {
@@ -611,6 +778,9 @@ FrameGenRaceCounters FrameGenRaceTestCounters()
     c.dropped = s_droppedOn.load();
     c.changes = s_queueChanges.load();
     c.offPending = g_offPending.load();
+    c.late = s_lateOn.load();
+    c.lateDropped = s_lateDropped.load();
+    c.fences = s_fences.load();
     c.waiters = g_cfgWaiters.load();
     return c;
 }
@@ -621,6 +791,15 @@ void FrameGenRaceTestReset()
     s_overlapOn = 0;
     s_droppedOn = 0;
     s_queueChanges = 0;
+    s_lateOn = 0;
+    s_lateDropped = 0;
+    s_fences = 0;
+    g_lateCheck = ImmediateCommandListForTest() && !ImmediateFenceUnavailable();
+    AcquireSRWLockExclusive(&g_fenceLock);
+    void* const old = g_offFence;
+    g_offFence = nullptr;
+    ReleaseSRWLockExclusive(&g_fenceLock);
+    FenceEventRelease(old);
 }
 void FrameGenConfigureTestInside(uint32_t tid, uint64_t sinceQpc, uintptr_t caller, int on)
 {

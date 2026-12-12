@@ -6,8 +6,9 @@
   Get-OblivionGame      Steam root, library, game folder, Binaries\Win64, exe, Steam build id
   Get-OblivionSavedDir  ...\My Games\Oblivion Remastered\Saved (Config\Windows, SaveGames), resolved the way the game does
 
-  Overrides (for unusual setups): $env:OBLIVION_GAME_DIR (the folder that contains OblivionRemastered\Binaries) and
-  $env:OBLIVION_SAVED_DIR (the Saved folder).
+  Overrides (for unusual setups): $env:OBLIVION_GAME_DIR (the folder that contains OblivionRemastered\Binaries),
+  $env:OBLIVION_SAVED_DIR (the Saved folder) and, with OBLIVION_GAME_DIR, $env:OBLIVION_LAUNCH_METHOD (Steam or
+  Direct; default: Steam when the folder has steam_api64.dll, else Direct).
 
 .NOTES
   Where the game writes (checked on build 19115871, 2026-10-07): the exe holds the relative path
@@ -58,10 +59,20 @@ function Get-OblivionGame {
             $steamDll = Get-ChildItem -Path (Join-Path $env:OBLIVION_GAME_DIR 'Engine\Binaries\ThirdParty\Steamworks\*\Win64\steam_api64.dll') `
                 -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
         }
-        return [pscustomobject]@{ Source = 'OBLIVION_GAME_DIR'; LaunchMethod = $(if ($steamDll) { 'Steam' } else { 'Direct' }); SteamDll = $steamDll
+        # OBLIVION_LAUNCH_METHOD picks the launch for this folder: a copy that has steam_api64.dll but is not the one Steam
+        # starts (a second, separately modded copy, for example) needs Direct, or steam://rungameid starts the other copy.
+        $launch = if ($env:OBLIVION_LAUNCH_METHOD) {
+            switch ($env:OBLIVION_LAUNCH_METHOD.Trim()) {   # case-insensitive match; print the canonical spelling
+                'Steam'  { 'Steam' }
+                'Direct' { 'Direct' }
+                default  { throw "OBLIVION_LAUNCH_METHOD must be Steam or Direct, not '$env:OBLIVION_LAUNCH_METHOD'" }
+            }
+        } elseif ($steamDll) { 'Steam' } else { 'Direct' }
+        return [pscustomobject]@{ Source = 'OBLIVION_GAME_DIR'; LaunchMethod = $launch; SteamDll = $steamDll
             SteamRoot = Get-SteamRoot; Library = $null; GameDir = $env:OBLIVION_GAME_DIR
             Win64 = Split-Path $exe; Exe = $exe; BuildId = $null }
     }
+    if ($env:OBLIVION_LAUNCH_METHOD) { Write-Warning 'OBLIVION_LAUNCH_METHOD is set but OBLIVION_GAME_DIR is not: it is ignored (the Steam install is used).' }
     $steam = Get-SteamRoot
     if (-not $steam) { throw 'Steam not found (no Valve\Steam registry key). Set $env:OBLIVION_GAME_DIR to the game folder.' }
     $libs = New-Object System.Collections.Generic.List[string]
@@ -134,6 +145,81 @@ function Get-PresentMonAccess {
             "PresentMon is installed, but this session cannot start its ETW trace: it needs an elevated token or membership in Performance Log Users.`nIn an elevated PowerShell opened as $($identity.Name), run:`n  Add-LocalGroupMember -Group 'Performance Log Users' -Member '$member'`nThen sign out and back in before running the benchmark again. You can also run the benchmark from an elevated PowerShell session."
         }
     }
+}
+
+<# Text that is about to leave the PC (the benchmark report, the result-*.json files, log lines a result keeps): the
+   absolute paths of this PC, the account name and the computer name replaced by placeholders (issue #70, reported by
+   MikalaiKryvusha: a result carried the game folder). Known folders first, longest first: the game folder
+   (<game folder>), the Steam library and root, the Saved folder, the kit's own folder, the Windows profile and its
+   AppData / Documents / temp folders; then any other path that starts with a drive letter or a \\server\share (<path>),
+   the account name and the computer name as whole words. A folder is matched with \ or / between its parts, and in JSON
+   text with \\ (Protect-LocalJson). The tail of a path (\OblivionRemastered\Content\...) stays, it names nothing personal. #>
+function Get-PathScrubs {
+    $roots = New-Object System.Collections.Generic.List[object]
+    function Add-Root([string]$p, [string]$to) {
+        if ($p -and $p.Length -ge 4) { $roots.Add([pscustomobject]@{ Path = $p.TrimEnd('\', '/'); To = $to }) }
+    }
+    try {
+        $g = Get-OblivionGame 3>$null
+        Add-Root $g.GameDir '<game folder>'; Add-Root $g.Win64 '<game folder>\OblivionRemastered\Binaries\Win64'
+        Add-Root $g.Library '<steam library>'; Add-Root $g.SteamRoot '<steam>'
+    } catch { }
+    if ($env:OBLIVION_GAME_DIR) { Add-Root $env:OBLIVION_GAME_DIR '<game folder>' }
+    try { Add-Root (Get-OblivionSavedDir).Path '<saved folder>' } catch { }
+    if ($env:OBLIVION_SAVED_DIR) { Add-Root $env:OBLIVION_SAVED_DIR '<saved folder>' }
+    Add-Root (Split-Path $PSScriptRoot) '<kit folder>'
+    Add-Root $env:LOCALAPPDATA '<localappdata>'; Add-Root $env:APPDATA '<appdata>'; Add-Root $env:TEMP '<temp>'
+    try { Add-Root ([Environment]::GetFolderPath('MyDocuments')) '<documents>' } catch { }
+    Add-Root $env:USERPROFILE '<profile>'
+    $scrubs = New-Object System.Collections.Generic.List[object]
+    foreach ($r in ($roots | Sort-Object { $_.Path.Length } -Descending)) {
+        $parts = @($r.Path -split '[\\/]' | Where-Object { $_ } | ForEach-Object { [regex]::Escape($_) })
+        if (-not $parts.Count) { continue }
+        $scrubs.Add(@{ From = '(?<![A-Za-z0-9_])' + ($parts -join '(?:\\|/)') + '(?=[\\/]|$|[^A-Za-z0-9_])'; To = $r.To })
+    }
+    $scrubs.Add(@{ From = '(?<![A-Za-z0-9_])[A-Za-z]:[\\/](?:[^\s"''<>|*?]|[ ](?=[^\\/"''<>|*?:]{0,60}[\\/]))*(?<![.:;,)\]])'; To = '<path>' })
+    $scrubs.Add(@{ From = '\\\\[A-Za-z0-9._$-]+\\[^\s"''<>|*?]*'; To = '<path>' })
+    foreach ($w in @(@($env:USERNAME, '<user>'), @($env:COMPUTERNAME, '<pc>'))) {
+        if ($w[0] -and $w[0].Length -ge 2) { $scrubs.Add(@{ From = '(?<![A-Za-z0-9])' + [regex]::Escape($w[0]) + '(?![A-Za-z0-9])'; To = $w[1] }) }
+    }
+    $scrubs.Add(@{ From = '(?<=\b(pid|window)=)\S+'; To = '-' })
+    , $scrubs.ToArray()
+}
+
+function Protect-LocalText([string]$s, $scrubs = $null) {
+    if (-not $s) { return $s }
+    if (-not $scrubs) { $scrubs = Get-PathScrubs }
+    foreach ($r in $scrubs) { $s = [regex]::Replace($s, $r.From, $r.To, 'IgnoreCase') }
+    $s
+}
+
+<# The same for JSON text: each string literal is unescaped (\\ -> \), scrubbed and escaped again, so a path in a result
+   file is found as the folder it is and the JSON stays valid. #>
+function Protect-LocalJson([string]$json, $scrubs = $null) {
+    if (-not $json) { return $json }
+    if (-not $scrubs) { $scrubs = Get-PathScrubs }
+    $ev = [Text.RegularExpressions.MatchEvaluator] {
+        param($m)
+        $raw = $m.Value.Substring(1, $m.Value.Length - 2)
+        $plain = try { [regex]::Unescape($raw) } catch { $raw }   # not valid JSON text: scrubbed as it stands
+        $new = Protect-LocalText $plain $scrubs
+        if ($new -ceq $plain) { return $m.Value }
+        $sb = New-Object Text.StringBuilder
+        [void]$sb.Append('"')
+        foreach ($ch in $new.ToCharArray()) {
+            switch ($ch) {
+                '"'  { [void]$sb.Append('\"') }
+                '\'  { [void]$sb.Append('\\') }
+                "`n" { [void]$sb.Append('\n') }
+                "`r" { [void]$sb.Append('\r') }
+                "`t" { [void]$sb.Append('\t') }
+                default { if ([int]$ch -lt 32) { [void]$sb.Append(('\u{0:x4}' -f [int]$ch)) } else { [void]$sb.Append($ch) } }
+            }
+        }
+        [void]$sb.Append('"')
+        $sb.ToString()
+    }
+    [regex]::Replace($json, '"(?:[^"\\]|\\.)*"', $ev)
 }
 
 # Run directly (not dot-sourced): print what was found.

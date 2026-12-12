@@ -382,6 +382,47 @@ SharedGpuHost SharedGpuHostFacts()
     return facts;
 }
 
+WineHostInfo ReadWineHost(const void* wineGetVersion, const void* wineGetHostVersion)
+{
+    WineHostInfo h;
+    h.wine = wineGetVersion != nullptr;
+    __try {
+        if (wineGetVersion) {
+            const char* v = reinterpret_cast<const char*(__cdecl*)()>(wineGetVersion)();
+            if (v) strncpy_s(h.version, v, _TRUNCATE);
+        }
+        if (h.wine && wineGetHostVersion) {
+            const char* sys = nullptr;
+            const char* rel = nullptr;
+            reinterpret_cast<void(__cdecl*)(const char**, const char**)>(wineGetHostVersion)(&sys, &rel);
+            if (sys) strncpy_s(h.sysname, sys, _TRUNCATE);
+            if (rel) strncpy_s(h.release, rel, _TRUNCATE);
+            h.hostKnown = h.sysname[0] != 0;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        h.hostKnown = false;
+    }
+    return h;
+}
+
+WineHostInfo WineHostFacts()
+{
+    static const WineHostInfo facts = [] {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ReadWineHost(ntdll ? reinterpret_cast<const void*>(GetProcAddress(ntdll, "wine_get_version")) : nullptr,
+                            ntdll ? reinterpret_cast<const void*>(GetProcAddress(ntdll, "wine_get_host_version")) : nullptr);
+    }();
+    return facts;
+}
+
+bool RdgSubmitBatchOffOnHost(int macOffKey, const WineHostInfo& host)
+{
+    if (macOffKey == 0 || !host.wine) return false;
+    return !host.hostKnown || _stricmp(host.sysname, "Darwin") == 0;
+}
+
+int RdgSubmitBatchEffective(int configured, bool hostOff) { return hostOff ? 0 : configured; }
+
 bool SharedMemoryGpuPossible(int mode, bool wine, uint64_t ramMB)
 {
     if (mode == 0) return false;

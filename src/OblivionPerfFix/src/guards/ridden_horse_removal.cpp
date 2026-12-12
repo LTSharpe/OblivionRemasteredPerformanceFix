@@ -145,6 +145,44 @@ constexpr const char* kFirstPc = "83 B9 ?? ?? 00 00 00 7E ?? 48 8B 89 ?? ?? 00 0
 constexpr const char* kPlayWorldRead = "48 8B 0D ?? ?? ?? ?? 33 D2 E8";
 constexpr size_t kHeadPlayWorld = 0xA4;
 
+// The two actor-value commands' writes into the pawn's actor-value component (crash1211, S-066 third half). Update_OneActorValue
+// (exe+0x4732700): paired actor, cast to VPairedPawn (a failed cast: xor ebx,ebx, GoneObjectCommandGuard's site), then
+// mov rcx,[rbx+7E8h] (the component); call the component's value set exe+0x48D3D20 (component, actor value, two floats). The
+// pattern runs from the handler's start to that call (+0x6C; the component offset at +0x68). The 6 bytes at +0x50 are
+// GoneObjectCommandGuard's window in this handler (its jump once installed): wildcarded, so the pattern matches in any
+// install order (review crash1211rev S2-1).
+constexpr const char* kAvOneSite =
+    "48 89 5C 24 08 57 48 83 EC 50 0F 29 74 24 40 0F B6 FA 0F 29 7C 24 30 0F 28 F3 0F 28 FA E8 ?? ?? ?? ?? 48 8B D8 "
+    "48 85 C0 74 24 E8 ?? ?? ?? ?? 4C 8B 43 10 4C 8D 48 30 48 63 40 38 41 3B 40 38 7F 0D 48 8B C8 49 8B 40 30 4C 39 "
+    "0C C8 74 02 33 DB ?? ?? ?? ?? ?? ?? 4C 8D 44 24 20 F3 0F 11 74 24 24 40 0F B6 D7 48 8B 8B ?? ?? ?? ?? E8";
+constexpr size_t kAvOneCall = 0x6C, kAvOneCompDisp = 0x68, kAvOneGetter = 0x2A;
+// Update_AllActorValues' second handler (exe+0x4731D00): the same cast (into rsi), then a loop over the 0x48 actor values with
+// mov rcx,[rsi+7E8h]; call the value set (+0x6D; the component offset at +0x69); after the loop mov rcx,[rsi+7E8h] again and
+// call the component's changed-delegate broadcast exe+0x48C2830 (+0x84; the offset at +0x80). The 5 bytes at +0x4A are
+// GoneObjectCommandGuard's window (wildcarded).
+constexpr const char* kAvAllSite =
+    "48 89 5C 24 18 48 89 74 24 20 57 48 83 EC 30 48 8B FA E8 ?? ?? ?? ?? 48 8B F0 48 85 C0 74 23 E8 ?? ?? ?? ?? 48 "
+    "8B 56 10 4C 8D 40 30 48 63 40 38 3B 42 38 7F 0D 48 8B C8 48 8B 42 30 4C 39 04 C8 74 02 33 F6 32 DB F3 0F 10 07 "
+    "?? ?? ?? ?? ?? F3 0F 10 8F ?? ?? ?? ?? 0F B6 D3 F3 0F 11 44 24 20 F3 0F 11 4C 24 24 48 8B 8E ?? ?? ?? ?? E8 ?? ?? ?? ?? FE C3 "
+    "48 8D 7F 04 80 FB 48 72 ?? 48 8B 8E ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 5C 24 50";
+constexpr size_t kAvAllCall = 0x6D, kAvAllCompDisp = 0x69, kAvAllCall2 = 0x84, kAvAllCompDisp2 = 0x80, kAvAllGetter = 0x1F;
+// Update_EquippedEncumbrance (exe+0x4731F70, sent right after Update_AllActorValues): the same cast (into rbx), then
+// mov rcx,[rbx+7E8h] (+0x40, the offset at +0x43); movaps xmm1,xmm6 (the value); epilogue; tail jmp to the component's
+// encumbrance set exe+0x48D59F0 (+0x54). The 7 bytes at +0x40 are GoneObjectCommandGuard's window (wildcarded; the offset is
+// checked when they are the game's own).
+constexpr const char* kAvEncSite =
+    "40 53 48 83 EC 30 0F 29 74 24 20 0F 28 F1 E8 ?? ?? ?? ?? 48 8B D8 48 85 C0 74 23 E8 ?? ?? ?? ?? 48 8B 53 10 4C 8D 40 "
+    "30 48 63 40 38 3B 42 38 7F 0D 48 8B C8 48 8B 42 30 4C 39 04 C8 74 02 33 DB ?? ?? ?? ?? ?? ?? ?? 0F 28 CE 0F 28 74 24 20 "
+    "48 83 C4 30 5B E9";
+constexpr size_t kAvEncJmp = 0x54, kAvEncWindow = 0x40, kAvEncCompDisp = 0x43, kAvEncGetter = 0x1B;
+// the broadcast (exe+0x48C2830): add rcx,188h; jmp rel32 (rcx only); the encumbrance set (exe+0x48D59F0): sub rsp,28h;
+// movss xmm3,[rcx+0E0h] (the first read: the fault with a null component; rcx and xmm1 its only inputs)
+constexpr const char* kAvChanged = "48 81 C1 ?? ?? 00 00 E9";
+constexpr const char* kAvEnc = "48 83 EC 28 F3 0F 10 99 ?? ?? 00 00 0F 28 C3 F3 0F 5C C1";
+// the value set (exe+0x48D3D20): saves rbx, rbp; push rsi, rdi, r15; sub rsp,70h; mov ebx,[rcx+0F0h] (the first read of the
+// component: the crash1211 fault with a null component)
+constexpr const char* kAvSet = "48 89 5C 24 18 48 89 6C 24 20 56 57 41 57 48 83 EC 70 8B 99";
+
 constexpr uint32_t kDead = 0x60000000;  // the flag test the game's code uses on these objects (+8)
 constexpr size_t kStubSize = 32;
 // UE 5.3 reflection layouts (as FurnitureStandUpFix / WeaponCameraStateFix): UObjectBase ClassPrivate +0x10, NamePrivate
@@ -407,6 +445,56 @@ uint8_t* CombatWorld(uint8_t* actor, uint64_t add)
     return play;
 }
 
+// ---- the actor-value commands (S-066, the third half of route 2; crash1211, 2026-12-11, run menuprebuild-p6-C, dump
+// 20261211-150451). The horse left behind by a world change keeps its pairing entry; its Unreal actor ended play with the
+// old world (pending kill) and after the next garbage collection its component pointers are null (the dump: +0x7E8 and the
+// root component 0, the actor itself still in the object array). An actor-value change of that horse on the old side
+// (Update_OneActorValue, Update_AllActorValues + Update_EquippedEncumbrance) reaches the handler, the cast to VPairedPawn
+// passes (the actor still exists), and the component's function reads the null component (exe+0x48D3D32 reading 0xF0,
+// GameThread, inside the pairing session; after the loop exe+0x10E9F90 reading 0x190; the encumbrance exe+0x48D59F4 reading
+// 0xE0). Every use of [pawn+0x7E8] in the three handlers goes through one of our hooks (sites 5-8): a null component skips
+// the call (the value has nowhere to go; the stock game crashes at its first read, so no path the stock game survives
+// changes); a component present: the game's function with the same arguments. The skipped functions' results are never read
+// (the one-value executor and the encumbrance executor exe+0x47FB9B0 overwrite rax; the all-values loop only does inc bl;
+// the post-loop broadcast is void).
+using AvSetFn = uint8_t (*)(void* comp, uint32_t av, const float* values);
+using AvChangedFn = void (*)(void* comp);
+using AvEncFn = uint8_t (*)(void* comp, float value);
+AvSetFn g_avSet = nullptr;
+AvChangedFn g_avChanged = nullptr;
+AvEncFn g_avEnc = nullptr;
+std::atomic<uint64_t> g_avSkipped{0};
+std::atomic<int> g_avLogged{0};
+
+bool AvSkip(const char* what, int av)
+{
+    if (!s.on.load(std::memory_order_relaxed)) return false;
+    g_avSkipped.fetch_add(1, std::memory_order_relaxed);
+    if (g_avLogged.load(std::memory_order_relaxed) < 10 && g_avLogged.fetch_add(1, std::memory_order_relaxed) < 10) {
+        char which[24] = "";
+        if (av >= 0) snprintf(which, sizeof which, " %d", av);
+        Log("[riddenhorse] %s%s for a pawn whose actor-value component is gone (e.g. a horse left behind by a world change, its "
+            "components collected): skipped (the game would have crashed)", what, which);
+    }
+    return true;
+}
+
+uint8_t AvSet(uint8_t* comp, uint32_t av, const float* values)
+{
+    if (!comp && AvSkip("actor-value update", static_cast<int>(av & 0xFF))) return 0;
+    return g_avSet(comp, av, values);
+}
+void AvChanged(uint8_t* comp)
+{
+    if (!comp && AvSkip("actor-value change broadcast", -1)) return;
+    g_avChanged(comp);
+}
+uint8_t AvEnc(uint8_t* comp, float value)
+{
+    if (!comp && AvSkip("encumbrance update", -1)) return 0;
+    return g_avEnc(comp, value);
+}
+
 void TravelWrap(uint8_t* actor, uint32_t reason)
 {
     if (s.on.load(std::memory_order_relaxed) && reason == 1 && actor) {
@@ -482,6 +570,45 @@ uint32_t Disp(const uint8_t* p)
     uint32_t v = 0;
     memcpy(&v, p, 4);
     return v;
+}
+
+// Sites 5-8 (S-066 third part): the three actor-value handlers' uses of [pawn+0x7E8]. One unit: all found and consistent,
+// or the part is off (one log line) and sites 1-4 install alone.
+bool DiscoverActorValues(const GameModule& game, RiddenHorseInfo* d)
+{
+    const auto avOne = FindAll(game.text, ParsePattern(kAvOneSite));
+    const auto avAll = FindAll(game.text, ParsePattern(kAvAllSite));
+    const auto avEnc = FindAll(game.text, ParsePattern(kAvEncSite));
+    if (avOne.size() != 1 || avAll.size() != 1 || avEnc.size() != 1) {
+        Log("[riddenhorse] the actor-value part not found (%zu / %zu / %zu matches): the rest of RiddenHorseRemovalFix installs "
+            "without it", avOne.size(), avAll.size(), avEnc.size());
+        return false;
+    }
+    d->avSite = avOne[0] + kAvOneCall;
+    d->avSite2 = avAll[0] + kAvAllCall;
+    d->avSite3 = avAll[0] + kAvAllCall2;
+    d->avEncSite = avEnc[0] + kAvEncJmp;
+    d->avSet = RipTarget(d->avSite, 1, 5);
+    d->avChanged = RipTarget(d->avSite3, 1, 5);
+    d->avEnc = RipTarget(d->avEncSite, 1, 5);
+    d->avCompOff = Disp(avOne[0] + kAvOneCompDisp);
+    // the encumbrance handler's offset sits in GoneObjectCommandGuard's window: checked when the bytes are the game's own
+    // (mov rcx,[rbx+disp32]); a jump there (that guard installed first) leaves the offset to the other three
+    const uint8_t* const encLoad = avEnc[0] + kAvEncWindow;
+    const bool encOwn = encLoad[0] == 0x48 && encLoad[1] == 0x8B && encLoad[2] == 0x8B;
+    const bool encOk = encOwn ? Disp(avEnc[0] + kAvEncCompDisp) == d->avCompOff : encLoad[0] == 0xE9;
+    uint8_t* const getter = RipTarget(avOne[0] + kAvOneGetter, 1, 5);
+    if (!game.text.Contains(d->avSet) || RipTarget(d->avSite2, 1, 5) != d->avSet || Disp(avAll[0] + kAvAllCompDisp) != d->avCompOff ||
+        Disp(avAll[0] + kAvAllCompDisp2) != d->avCompOff || !encOk || d->avCompOff < 0x100 || d->avCompOff > 0x2000 ||
+        RipTarget(avAll[0] + kAvAllGetter, 1, 5) != getter || RipTarget(avEnc[0] + kAvEncGetter, 1, 5) != getter ||
+        !MatchesAtCallable(d->avSet, ParsePattern(kAvSet), "the actor-value set") || !game.text.Contains(d->avChanged) ||
+        !MatchesAt(d->avChanged, ParsePattern(kAvChanged)) || !game.text.Contains(d->avEnc) ||
+        !MatchesAtCallable(d->avEnc, ParsePattern(kAvEnc), "the encumbrance set")) {
+        Log("[riddenhorse] the actor-value part differs (a target, the component offset, the cast or a target's head): the rest "
+            "of RiddenHorseRemovalFix installs without it");
+        return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -598,6 +725,12 @@ bool RiddenHorseRemovalDiscover(const GameModule& game, RiddenHorseInfo* out)
         return false;
     }
     d.pcPawnOff = kCtrlPawn;  // for the log lines only
+    // the actor-value part (sites 5-8) is optional (review S2-2): when the game's code differs there, sites 1-4 still install
+    if (!DiscoverActorValues(game, &d)) {
+        d.avSite = d.avSite2 = d.avSite3 = d.avEncSite = nullptr;
+        d.avSet = d.avChanged = d.avEnc = nullptr;
+        d.avCompOff = 0;
+    }
     *out = d;
     return true;
 }
@@ -613,30 +746,39 @@ bool InstallRiddenHorseRemovalFix(bool beforeGameCode, bool enabled)
     if (!RiddenHorseRemovalDiscover(Game(), &d)) return Fail("code not found");
     if (!s.fname) s.fname = reinterpret_cast<FNameFn>(FindFNameCtor());
     if (!s.fname) return Fail("FName's constructor not found");
-    constexpr int kSites = 4;
-    uint8_t* const stub = AllocNearGame(kSites * kStubSize);
+    // sites: 0 Destroy_Actor, 1 travel, 2-3 combat set, 4-7 the actor-value part (only when found: review S2-2)
+    constexpr int kMaxSites = 8;
+    const int nSites = d.avSite ? 8 : 4;
+    uint8_t* const stub = AllocNearGame(kMaxSites * kStubSize);
     if (!stub) return Fail("no memory near the game's code");
     BuildStub(stub, reinterpret_cast<const void*>(&Wrap));
     BuildJump(stub + kStubSize, reinterpret_cast<const void*>(&TravelWrap));
     BuildCombatStub(stub + 2 * kStubSize, reinterpret_cast<const void*>(&CombatWorld));
+    BuildJump(stub + 4 * kStubSize, reinterpret_cast<const void*>(&AvSet));
+    BuildJump(stub + 5 * kStubSize, reinterpret_cast<const void*>(&AvChanged));
+    BuildJump(stub + 6 * kStubSize, reinterpret_cast<const void*>(&AvEnc));
     DWORD old;
-    if (!VirtualProtect(stub, kSites * kStubSize, PAGE_EXECUTE_READ, &old)) {
+    if (!VirtualProtect(stub, kMaxSites * kStubSize, PAGE_EXECUTE_READ, &old)) {
         FreeOwnCode(stub);
         return Fail("stub protection");
     }
-    FlushInstructionCache(GetCurrentProcess(), stub, kSites * kStubSize);
-    uint8_t* const sites[kSites] = {d.site, d.travelSite, d.combatSite, d.combatSite2};
-    const uint8_t* const origs[kSites] = {d.destroy, d.routeEndPlay, d.getWorld, d.getWorld};
-    // both of the combat-set handler's GetWorld calls go to the one CombatWorld stub (+2 * kStubSize); slot 3 is unused
-    uint8_t patch[kSites][5], back[kSites][5];
-    for (int k = 0; k < kSites; ++k) {
-        const int64_t rel = (stub + (k == 3 ? 2 : k) * kStubSize) - (sites[k] + 5), o = origs[k] - (sites[k] + 5);
+    FlushInstructionCache(GetCurrentProcess(), stub, kMaxSites * kStubSize);
+    uint8_t* const sites[kMaxSites] = {d.site, d.travelSite, d.combatSite, d.combatSite2, d.avSite, d.avSite2, d.avSite3, d.avEncSite};
+    const uint8_t* const origs[kMaxSites] = {d.destroy, d.routeEndPlay, d.getWorld, d.getWorld, d.avSet, d.avSet, d.avChanged, d.avEnc};
+    // both of the combat-set handler's GetWorld calls go to the one CombatWorld stub (+2 * kStubSize); slot 3 is unused; both
+    // value-set calls go to the AvSet jump (slot 4); the post-loop broadcast call to AvChanged (slot 5); the encumbrance
+    // handler's tail jump (E9, the only jmp site) to AvEnc (slot 6); slot 7 is unused
+    static const int kSlot[kMaxSites] = {0, 1, 2, 2, 4, 4, 5, 6};
+    static const uint8_t kOp[kMaxSites] = {0xE8, 0xE8, 0xE8, 0xE8, 0xE8, 0xE8, 0xE8, 0xE9};
+    uint8_t patch[kMaxSites][5], back[kMaxSites][5];
+    for (int k = 0; k < nSites; ++k) {
+        const int64_t rel = (stub + kSlot[k] * kStubSize) - (sites[k] + 5), o = origs[k] - (sites[k] + 5);
         if (rel != static_cast<int32_t>(rel) || o != static_cast<int32_t>(o)) {
             FreeOwnCode(stub);
             return Fail("stub out of reach");
         }
         const int32_t r32 = static_cast<int32_t>(rel), o32 = static_cast<int32_t>(o);
-        patch[k][0] = back[k][0] = 0xE8;
+        patch[k][0] = back[k][0] = kOp[k];
         memcpy(patch[k] + 1, &r32, 4);
         memcpy(back[k] + 1, &o32, 4);
     }
@@ -650,10 +792,15 @@ bool InstallRiddenHorseRemovalFix(bool beforeGameCode, bool enabled)
     g_getWorld = reinterpret_cast<GetWorldFn>(d.getWorld);
     g_playWorld = reinterpret_cast<PlayWorldFn>(d.playWorld);
     g_engine = reinterpret_cast<void**>(d.engine);
+    g_avSet = reinterpret_cast<AvSetFn>(d.avSet);
+    g_avChanged = reinterpret_cast<AvChangedFn>(d.avChanged);
+    g_avEnc = reinterpret_cast<AvEncFn>(d.avEnc);
     s.on.store(enabled);
-    static const char* const kWhat[kSites] = {"the handler's call", "the seamless travel's call", "the combat-set handler's call",
-                                              "the combat-set handler's second call"};
-    for (int k = 0; k < kSites; ++k) {
+    static const char* const kWhat[kMaxSites] = {"the handler's call", "the seamless travel's call", "the combat-set handler's call",
+                                                 "the combat-set handler's second call", "Update_OneActorValue's call",
+                                                 "Update_AllActorValues' call", "Update_AllActorValues' call after its loop",
+                                                 "Update_EquippedEncumbrance's jump"};
+    for (int k = 0; k < nSites; ++k) {
         const bool fail = (k == 1 && g_testFailTravelWrite) || !WriteCode(sites[k], patch[k]);
         if (!fail) continue;
         bool restored = true;
@@ -678,14 +825,21 @@ bool InstallRiddenHorseRemovalFix(bool beforeGameCode, bool enabled)
     s.d.stub = stub;
     s.installed = true;
     const uint8_t* const b = Game().base;
+    char av[200];
+    if (d.avSite)
+        snprintf(av, sizeof av, "the actor-value calls exe+0x%llX / exe+0x%llX / exe+0x%llX and jump exe+0x%llX (component +0x%X)",
+                 static_cast<unsigned long long>(d.avSite - b), static_cast<unsigned long long>(d.avSite2 - b),
+                 static_cast<unsigned long long>(d.avSite3 - b), static_cast<unsigned long long>(d.avEncSite - b), d.avCompOff);
+    else
+        snprintf(av, sizeof av, "the actor-value part not installed (its code not found)");
     Log("[riddenhorse] Destroy_Actor exe+0x%llX (AActor::Destroy call exe+0x%llX, Controller +0x%X); dismount command's handler "
         "exe+0x%llX (docking component +0x%X, state +0x%X, dock actor +0x%X), request exe+0x%llX, horse class getter "
-        "exe+0x%llX; the seamless travel's RouteEndPlay call exe+0x%llX; the combat-set handler's GetWorld call exe+0x%llX: "
-        "installed (%s)",
+        "exe+0x%llX; the seamless travel's RouteEndPlay call exe+0x%llX; the combat-set handler's GetWorld call exe+0x%llX; "
+        "%s: installed (%s)",
         static_cast<unsigned long long>(d.handler - b), static_cast<unsigned long long>(d.site - b), d.ctrlOff,
         static_cast<unsigned long long>(d.quick - b), d.compOff, d.stateOff, d.weakOff,
         static_cast<unsigned long long>(d.request - b), static_cast<unsigned long long>(d.horseClass - b),
-        static_cast<unsigned long long>(d.travelSite - b), static_cast<unsigned long long>(d.combatSite - b),
+        static_cast<unsigned long long>(d.travelSite - b), static_cast<unsigned long long>(d.combatSite - b), av,
         enabled ? "on" : "off");
     return true;
 }
@@ -721,6 +875,25 @@ void RiddenHorseTestUninstall()
             memcpy(orig + 1, &o, 4);
             WriteCode(site, orig);
         }
+    for (uint8_t* site : {s.d.avSite, s.d.avSite2})
+        if (site && s.d.avSet) {
+            uint8_t orig[5]{0xE8};
+            const int32_t o = static_cast<int32_t>(s.d.avSet - (site + 5));
+            memcpy(orig + 1, &o, 4);
+            WriteCode(site, orig);
+        }
+    const struct {
+        uint8_t* site;
+        const uint8_t* target;
+        uint8_t op;
+    } avBack[] = {{s.d.avSite3, s.d.avChanged, 0xE8}, {s.d.avEncSite, s.d.avEnc, 0xE9}};
+    for (const auto& a : avBack)
+        if (a.site && a.target) {
+            uint8_t orig[5]{a.op};
+            const int32_t o = static_cast<int32_t>(a.target - (a.site + 5));
+            memcpy(orig + 1, &o, 4);
+            WriteCode(a.site, orig);
+        }
     s.half = false;
     s.installed = false;
     s.on.store(false);
@@ -739,6 +912,7 @@ bool RiddenHorseRemovalState(RiddenHorseInfo* out, RiddenHorseStats* stats)
         stats->travelChecks = g_travelEnds.load();
         stats->worldless = g_worldless.load();
         stats->travelRequests = g_travelRequests.load();
+        stats->avSkipped = g_avSkipped.load();
     }
     return s.installed && !s.half;
 }
@@ -765,6 +939,8 @@ void LogRiddenHorseRemovalStats()
         static_cast<unsigned long long>(g_travelSwapped.load()));
     if (g_worldless.load()) Log("[riddenhorse] combat-set updates for pawns without a world, the play world used: %llu",
                                 static_cast<unsigned long long>(g_worldless.load()));
+    if (g_avSkipped.load()) Log("[riddenhorse] actor-value / encumbrance updates for pawns whose actor-value component is gone, skipped: %llu",
+                                static_cast<unsigned long long>(g_avSkipped.load()));
     Log("[riddenhorse] ridden horses removed with the player controller on them: %llu (undock requests %llu; the horse's own "
         "controller destroyed %llu; the player controller's Destroy skipped %llu); Destroy_Actor destroys so far %llu",
         static_cast<unsigned long long>(player), static_cast<unsigned long long>(g_requested.load()),
@@ -814,5 +990,17 @@ void RiddenHorseTestWorldFakes(void* getWorld, void* playWorld, void** engine)
     g_engine = engine;
 }
 const void* RiddenHorseTestTravelAddress() { return reinterpret_cast<const void*>(&TravelWrap); }
+uint8_t RiddenHorseTestAvSet(void* comp, uint32_t av, const float* values) { return AvSet(static_cast<uint8_t*>(comp), av, values); }
+void RiddenHorseTestAvFake(void* avSet) { g_avSet = reinterpret_cast<AvSetFn>(avSet); }
+const void* RiddenHorseTestAvSetAddress() { return reinterpret_cast<const void*>(&AvSet); }
+void RiddenHorseTestAvChanged(void* comp) { AvChanged(static_cast<uint8_t*>(comp)); }
+uint8_t RiddenHorseTestAvEnc(void* comp, float value) { return AvEnc(static_cast<uint8_t*>(comp), value); }
+void RiddenHorseTestAvFakes2(void* avChanged, void* avEnc)
+{
+    g_avChanged = reinterpret_cast<AvChangedFn>(avChanged);
+    g_avEnc = reinterpret_cast<AvEncFn>(avEnc);
+}
+const void* RiddenHorseTestAvChangedAddress() { return reinterpret_cast<const void*>(&AvChanged); }
+const void* RiddenHorseTestAvEncAddress() { return reinterpret_cast<const void*>(&AvEnc); }
 
 }  // namespace opf

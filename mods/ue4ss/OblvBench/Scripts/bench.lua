@@ -1030,6 +1030,12 @@ local function CamCopyLook(a)
         c.PostProcessSettings = gc.PostProcessSettings
         c.PostProcessBlendWeight = gc.PostProcessBlendWeight
         c.FieldOfView = gc.FieldOfView
+        -- A plain CameraActor is born with bConstrainAspectRatio = true and AspectRatio 16:9 (UE 5.3 CameraActor.cpp), which
+        -- draws a 16:9 view with black bars on any other screen shape; the game's own camera has it off (read live 2026-12-10)
+        c.bConstrainAspectRatio = gc.bConstrainAspectRatio
+        c.AspectRatio = gc.AspectRatio
+        c.bOverrideAspectRatioAxisConstraint = gc.bOverrideAspectRatioAxisConstraint
+        c.AspectRatioAxisConstraint = gc.AspectRatioAxisConstraint
     end)
 end
 
@@ -1499,10 +1505,21 @@ local function AirholdFrame(now)
     log(string.format("EV airhold=caught at=%.0f,%.0f,%.0f", x, y, z))
 end
 
+-- Look input off (q1207 2026-12-07): a real controller's look axis reaches the hidden game and turned a held view by itself
+-- at a constant ~15 deg/s (seen in issue47 11-06, the #66 loaded save, q1207; IsLookInputIgnored + SetIgnoreLookInput stop it at
+-- once), so a `look` aim was gone before the next `activate`. The bench never steers the view by input: look, aim, walk, the
+-- cinematic camera and flights set the control rotation directly, which this flag does not block (UE 5.3 AddYawInput /
+-- AddPitchInput check it). Set by `look` and by EnsureGameInput (prep, activate, walk, freeze 0); FlightOff resets it.
+local function LookInputOff(pc)
+    pc = pc or PC()
+    if not pc then return end
+    pcall(function() if not pc:IsLookInputIgnored() then pc:SetIgnoreLookInput(true) end end)
+end
 -- "look <heading> <pitch>"
 function V.look(rest)
     local h, p = rest:match("^(%S+)%s*(%S*)$")
     PC():SetControlRotation({ Pitch = tonumber(p) or 0.0, Yaw = (tonumber(h) - 90) % 360, Roll = 0.0 })
+    LookInputOff()
     return "ok"
 end
 
@@ -1589,6 +1606,7 @@ local function EnsureGameInput()
     -- the controller was also left ignoring move input (IgnoreMoveInput counter), which stops injected walking
     local okm, ignored = pcall(function() return pc:IsMoveInputIgnored() end)
     if okm and ignored then pcall(function() pc:ResetIgnoreMoveInput() end); out = out .. " moveinputreset=1" end
+    LookInputOff(pc)
     return out
 end
 

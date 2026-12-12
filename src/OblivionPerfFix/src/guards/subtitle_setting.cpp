@@ -1,26 +1,33 @@
-// The "Dialogue Subtitles" option as the game reads it (PersuasionSubtitleFix and DialogueSubtitlesSettingFix, issue #57).
+// The in-game subtitle option as the game reads it (PersuasionSubtitleFix, issue #57).
 //
-// The remaster's options page stores "Dialogue Subtitles" in the game's old engine, as the INI setting
-// bDialogueSubtitles:GamePlay (Oblivion.ini [GamePlay]; build 19115871: a Setting object at exe+0x941DAB0, the bool at +0,
-// the name pointer at +8). The old engine's dialogue window reads it for every line it sends (exe+0x6760A01 and five more
-// senders: its own subtitle tile is visible = the setting); nothing on the Unreal side keeps a copy. Both keys read that
-// one byte; this file finds it once (its exact name string and the one static initialiser that loads it) and answers
-// 1 (on), 0 (off) or -1 (not found, or the object at the address does not hold its name: then each key leaves the game as it is).
+// The remaster's options page (Settings > Interface > Subtitle Visibility, the data table row "SubtitleVisibility") stores
+// the option in the console variable Altar.Subtitle.Visibility: choosing Off / On runs `Altar.Subtitle.Visibility 0` / `1`,
+// and the value is kept in Saved/SaveGames/Save_Settings.sav. Every subtitle the remaster draws obeys it: the HUD subtitle
+// view model (GetSubtitleVisibility = its own switch AND this cvar), the dialogue window's line text
+// (GetSubtitleVisibilityCVarSettings) and the video subtitles. (The old engine's Oblivion.ini bools bDialogueSubtitles /
+// bGeneralSubtitles are on no options page in the remaster; an earlier version of this file read them: findings sub57.)
+//
+// This file finds the cvar's value slot once (build 19115871: exe+0x9307CF8) through the cvar's one registration by name,
+// checks that the game reads the slot the way this file does (the native read `mov rax,[slot]; movzx eax,byte [rax]; ret`),
+// and answers 1 (on), 0 (off) or -1 (not found, or the cvar not registered yet: then the key leaves the game as it is).
 #include "common.h"
-
-#include <atomic>
 
 namespace opf {
 namespace {
 
-// The bool INI setting's static initialiser: mov r8b,def; lea rdx,[name]; lea rcx,[setting]; call Setting::Setting
-constexpr const char* kSettingInit = "41 B0 ?? 48 8D 15 ?? ?? ?? ?? 48 8D 0D ?? ?? ?? ?? E8";
-constexpr const char kSettingName[] = "bDialogueSubtitles:GamePlay";
+// A bool cvar's registration (default 1): lea r9,[help]; mov r8b,1; mov [rsp+20h],0; lea rdx,[name];
+// call [rax+20h] (RegisterConsoleVariable); ...; call [rax+50h]; lea rcx,..; mov [valueSlot],rax
+constexpr const char* kCvarReg =
+    "4C 8D 0D ?? ?? ?? ?? 41 B0 01 C7 44 24 20 00 00 00 00 48 8D 15 ?? ?? ?? ?? FF 50 20 48 8B D0 48 8D 0D ?? ?? ?? ?? "
+    "E8 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 48 89 05 ?? ?? ?? ?? 48 8B 01 FF 50 50 48 8D 0D ?? ?? ?? ?? "
+    "48 89 05 ?? ?? ?? ??";
+constexpr size_t kCvarName = 18, kCvarSlot = 77;
+constexpr const wchar_t kCvarNameW[] = L"Altar.Subtitle.Visibility";
+// The game's native read of a bool cvar's value: mov rax,[valueSlot]; movzx eax,byte [rax]; ret
+constexpr const char* kCvarRead = "48 8B 05 ?? ?? ?? ?? 0F B6 00 C3";
 
-const uint8_t* g_setting = nullptr;  // the Setting object (bool at +0, name pointer at +8)
-const char* g_name = nullptr;        // its name string in .rdata
-bool g_looked = false;               // FindDialogueSubtitlesSetting has run (start-up, loader thread)
-std::atomic<int> g_nameOk{-1};       // -1 not checked yet, 1 the object holds its name, 0 it does not (both keys stay stock)
+const uint8_t* g_slot = nullptr;  // the value slot (.data): a pointer to the cvar's game-thread value, set at registration
+bool g_looked = false;            // FindSubtitleOption has run (start-up, loader thread)
 
 Pattern Exact(const void* data, size_t size)
 {
@@ -30,92 +37,102 @@ Pattern Exact(const void* data, size_t size)
     return p;
 }
 
-}  // namespace
-
-bool DiscoverDialogueSubtitlesSetting(const GameModule& game, const uint8_t** setting, const char** name)
+// The value through the slot; false if a read faults
+bool ReadOption(const uint8_t* slot, const uint8_t** value, uint8_t* v)
 {
-    // the first result is kept: both keys' discovery and the install ask for the same answer (one .text scan, not three)
-    static const uint8_t* cachedBase = nullptr;
-    static const uint8_t* cachedSetting = nullptr;
-    static const char* cachedName = nullptr;
-    if (cachedBase == game.base && cachedSetting) {
-        *setting = cachedSetting;
-        *name = cachedName;
+    __try {
+        *value = *reinterpret_cast<const uint8_t* const*>(slot);
+        if (!*value) return true;
+        *v = **value;
         return true;
-    }
-    const auto names = FindAll(game.rdata, Exact(kSettingName, sizeof kSettingName));
-    const uint8_t* s = nullptr;
-    int inits = 0;
-    if (names.size() == 1)
-        for (uint8_t* p : FindAll(game.text, ParsePattern(kSettingInit)))
-            if (RipTarget(p + 3, 3, 7) == names[0]) {
-                s = RipTarget(p + 10, 3, 7);
-                ++inits;
-            }
-    if (inits != 1 || !game.data.Contains(s) || !game.data.Contains(s + 15)) {
-        Log("[subset] the Dialogue Subtitles setting (%s) not found (%zu names, %d initialisers)", kSettingName, names.size(),
-            inits);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
-    *setting = s;
-    *name = reinterpret_cast<const char*>(names[0]);
+}
+
+}  // namespace
+
+bool DiscoverSubtitleOption(const GameModule& game, const uint8_t** slot, const uint8_t** read)
+{
+    // the first result is kept: the key's discovery and its install ask for the same answer (one .text scan, not two)
+    static const uint8_t* cachedBase = nullptr;
+    static const uint8_t* cachedSlot = nullptr;
+    static const uint8_t* cachedRead = nullptr;
+    if (cachedBase == game.base && cachedSlot) {
+        *slot = cachedSlot;
+        if (read) *read = cachedRead;
+        return true;
+    }
+    const auto wnames = FindAll(game.rdata, Exact(kCvarNameW, sizeof kCvarNameW));
+    const uint8_t* s = nullptr;
+    int regs = 0;
+    if (wnames.size() == 1)
+        for (uint8_t* p : FindAll(game.text, ParsePattern(kCvarReg)))
+            if (RipTarget(p + kCvarName, 3, 7) == wnames[0]) {
+                s = RipTarget(p + kCvarSlot, 3, 7);
+                ++regs;
+            }
+    if (regs != 1 || !game.data.Contains(s) || !game.data.Contains(s + 7)) {
+        Log("[subset] the Subtitle Visibility option (Altar.Subtitle.Visibility) not found (%zu names, %d registrations)",
+            wnames.size(), regs);
+        return false;
+    }
+    // the game reads the value through the slot as one byte (its native read; the first one is kept)
+    const uint8_t* r = nullptr;
+    int reads = 0;
+    for (uint8_t* p : FindAll(game.text, ParsePattern(kCvarRead)))
+        if (RipTarget(p, 3, 7) == s) {
+            if (!r) r = p;
+            ++reads;
+        }
+    if (reads < 1) {
+        Log("[subset] the Subtitle Visibility option's read not found (%d candidates; changed by an update?)", reads);
+        return false;
+    }
+    *slot = s;
+    if (read) *read = r;
     cachedBase = game.base;
-    cachedSetting = s;
-    cachedName = *name;
+    cachedSlot = s;
+    cachedRead = r;
     return true;
 }
 
-bool FindDialogueSubtitlesSetting()
+bool FindSubtitleOption()
 {
-    if (g_looked) return g_setting != nullptr;
+    if (g_looked) return g_slot != nullptr;
     g_looked = true;
     const uint8_t* s = nullptr;
-    const char* n = nullptr;
-    if (!DiscoverDialogueSubtitlesSetting(Game(), &s, &n)) return false;
-    g_setting = s;
-    g_name = n;
-    g_nameOk = -1;
-    Log("[subset] %s at exe+0x%llX", kSettingName, static_cast<unsigned long long>(s - Game().base));
+    if (!DiscoverSubtitleOption(Game(), &s, nullptr)) return false;
+    g_slot = s;
+    Log("[subset] the Subtitle Visibility option (Altar.Subtitle.Visibility) value slot at exe+0x%llX",
+        static_cast<unsigned long long>(s - Game().base));
     return true;
 }
 
-int DialogueSubtitlesOn()
+int SubtitleOptionOn()
 {
-    const uint8_t* const s = g_setting;
+    const uint8_t* const s = g_slot;
     if (!s) return -1;
-    int ok = g_nameOk.load(std::memory_order_relaxed);
-    if (ok < 0) {
-        // The setting's constructor stores the name pointer at +8 during the exe's static initialisation: after our install
-        // on the version.dll route, before it on the OBSE64 route. Either way this first read comes from game code (a
-        // dialogue line, a persuasion frame), long after both.
-        const char* const name = *reinterpret_cast<const char* const*>(s + 8);
-        ok = name == g_name ? 1 : 0;
-        g_nameOk = ok;
-        if (!ok) Log("[subset] the Dialogue Subtitles setting at %p does not hold its name: both subtitle keys stay as the game", s);
-    }
-    if (!ok) return -1;
-    return *s ? 1 : 0;
+    const uint8_t* value = nullptr;
+    uint8_t v = 0;
+    if (!ReadOption(s, &value, &v) || !value) return -1;  // not registered yet, or a fault: the game's behaviour
+    return v ? 1 : 0;
 }
 
-void DialogueSubtitlesSettingTestSetup(const uint8_t* fakeSetting, const char* fakeName)
+void SubtitleOptionTestSetup(const uint8_t* fakeSlot)
 {
-    static const uint8_t* realSetting = nullptr;
-    static const char* realName = nullptr;
+    static const uint8_t* realSlot = nullptr;
     static bool saved = false;
-    if (fakeSetting) {
+    if (fakeSlot) {
         if (!saved) {
-            realSetting = g_setting;
-            realName = g_name;
+            realSlot = g_slot;
             saved = true;
         }
-        g_setting = fakeSetting;
-        g_name = fakeName;
+        g_slot = fakeSlot;
     } else if (saved) {
-        g_setting = realSetting;
-        g_name = realName;
+        g_slot = realSlot;
         saved = false;
     }
-    g_nameOk = -1;
 }
 
 }  // namespace opf

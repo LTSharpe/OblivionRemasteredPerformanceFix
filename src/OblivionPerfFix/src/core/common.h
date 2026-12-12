@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-#define OPF_VERSION "2.0.0"
+#define OPF_VERSION "2.0.1"
 // The release label after the version (the tag is v<OPF_VERSION><OPF_RELEASE_SUFFIX>): in the log's first line and the DLL's
 // version resource (build.ps1 reads both lines; CI checks the tag against OPF_VERSION).
 #define OPF_RELEASE_SUFFIX ""
@@ -94,6 +94,8 @@ struct Config {
                                        // start-up; 0 off, 1 on (lab: 2 count only, 3 repair counter UAVs too)
     int rdgSubmitBatch = 32;           // RdgSubmitBatch: command lists per GPU submission while parallel translate is on (0 = off)
     int rdgSubmitMaxAgeUs = 1000;      // not in the shipped ini: longest time a command list is held back
+    int rdgSubmitBatchMacOff = 1;      // RdgSubmitBatchMacOff (S-128): 1 = RdgSubmitBatch acts as 0 under Wine on a Mac (or an unknown
+                                       // host); start-up only. Public default 0 until release prep
     bool clothConfigCache = true;      // ClothConfigCache: skip the per-frame cloth config copy when nothing changed
     bool frozenClothStretchFix = true; // FrozenClothStretchFix: a frozen cloth's LOD change keeps its pose (game bug: stretched robes)
     bool npcFadeInNoRebuild = true;    // NpcFadeInNoRebuild: a character's fade-in dither value reaches the GPU without a render-state rebuild
@@ -106,13 +108,16 @@ struct Config {
                                           // change (game bug, #58; on since 2.0.0)
     bool starlightLoadFix = true;  // StarlightLoadFix: the player's Light spell stays lit after a save made while it ran is
                                    // loaded (game bug, #58; on since 2.0.0)
-    bool persuasionSubtitleFix = true;  // PersuasionSubtitleFix: the persuasion reaction line drawn once, not twice, and none with
-                                        // Dialogue Subtitles off (game bug, #57; on since 2.0.0)
+    bool persuasionSubtitleFix = true;  // PersuasionSubtitleFix: the persuasion reaction line drawn once, not twice, while the
+                                        // in-game Subtitle Visibility option is on (game bug, #57; on since 2.0.0)
     bool taskMapReadGuard = true;  // TaskMapReadGuard: the old engine's task maps read or replace a node's task only while
                                    // the node is not being removed (game bug, S-109; on since 2.0.0); start-up
     bool pairedRefLoadedGuard = true;  // PairedRefLoadedGuard: a released reference's "actor loaded" reply skips its write
                                         // instead of crashing (our bug since 1.3.0-beta via CreatePreload, at a check the
                                         // game's code lacks; #65; off until the next release); start-up
+    bool goneObjectCommandGuard = true;  // GoneObjectCommandGuard: four of the old engine's commands to the Unreal side skip
+                                          // their call for an object that is gone instead of crashing (game bug at a check
+                                          // its code lacks, #67, S-125; 0 until a release, lab ini 1); start-up
     bool padBluetoothFix = true;        // PadBluetoothFix: a DualShock 4 over Bluetooth works as a wired one (game bug, S-104;
                                         // on since 2.0.0); start-up
     bool riddenHorseRemovalFix = true;  // RiddenHorseRemovalFix (S-066): a removed horse the player still rides on the Unreal
@@ -121,8 +126,9 @@ struct Config {
     bool effectShaderAfterLoadFix = true;   // EffectShaderAfterLoadFix (S-111): a script's magic shader that already played out
                                             // (e.g. the Mages Guild portal's lightning) is not started again for ever by a load
                                             // (game bug); on since 2.0.0; start-up, then live
-    bool dialogueSubtitlesSettingFix = true;  // DialogueSubtitlesSettingFix: dialogue lines follow the Dialogue Subtitles option
-                                              // (game bug; on since 2.0.0)
+    int dialogueSubtitlesSettingFixObsolete = -1;  // DialogueSubtitlesSettingFix, removed after 2.0.0 (it read an old-engine ini
+                                                   // bool instead of the in-game option, #57): the ini value if present (one
+                                                   // log line at start-up), -1 absent; nothing else
     int pairReleaseOnce = 1;           // PairReleaseOnce (game bug fix, on; findings crash4590f5c): guards/pair_race.cpp, a pairing
                                        // session's buffer ids released once (the destructor's), not twice; start-up only
     bool bowSneakAttackFix = true;     // BowSneakAttackFix (game bug fix, on; user 2026-10-31): one hit per player arrow, the old engine's with the Unreal side's sneak
@@ -134,14 +140,33 @@ struct Config {
                                        // 2026-11-20): guards/stuck_effect_look.cpp, a status effect's overlay look left on weapons,
                                        // the quiver or a dismounted rider after the effect ended is taken off (or the look under it
                                        // that is still showing put back)
+    bool persuasionWheelResetFix = true;  // PersuasionWheelResetFix (S-130, s130fix 2026-12-09; game bug fix; default 0 until a
+                                       // release): guards/persuasion_wheel_reset.cpp, the persuasion wheel readied for the
+                                       // next round also after a round that left the disposition unchanged (start-up, then live)
+    bool switchLookRestoreFix = true;  // SwitchLookRestoreFix (S-120, GitHub #48 follow-up; game bug fix; gh48build 2026-12-07;
+                                       // default 0 until a release): guards/switch_look_restore.cpp, the Chameleon /
+                                       // Invisibility look left on a character after two such effects overlapped is
+                                       // restored to the materials it had before (start-up, then live)
     bool worldSoundPositionFix = true;  // WorldSoundPositionFix (game bug fix GitHub #52; default off until it has been tested in play;
                                        // gh52build 2026-11-20): guards/world_sound_position.cpp, 15 sound containers the game's data
                                        // leaves without 3D panning (NPC torch lighting also without attenuation) get it at bank load
+    bool swimSoundPositionFix = true;  // SwimSoundPositionFix (S-123, game bug fix found with GitHub #64; gh64build 2026-12-07; default 0
+                                       // until a release): guards/swim_sound_position.cpp, a swimming NPC's strokes (char_fol_swim)
+                                       // get the third-person 3D variant (switch default at bank load) instead of the player's 2D one
+    bool waterVolumeDryGroundFix = true;  // WaterVolumeDryGroundFix (S-122, GitHub #64, PR #75 by luisAzcuaga; game bug fix; pr75fix
+                                       // 2026-12-09; default 0 until a release): guards/water_volume_dry_ground.cpp, inside an inland
+                                       // water volume of Tamriel with no water body around it a character is not in water (start-up, then live);
+                                       // pr75fix2/3: characters only, and walking with under 2 uu of the capsule in the sea's volume is dry
+    int waterVolumeDryGroundShallow = 0;  // lab key WaterVolumeDryGroundShallow: the sea-level band in tenths of a uu (0 = built-in 2.0), live
+    int waterVolumeDryGroundBandBody = 0;  // lab key WaterVolumeDryGroundBandBody: 1 = the band also needs no water body around, live
     bool arrowHitSoundFix = true;     // ArrowHitSoundFix (game bug fix GitHub #52; default off until tested in
                                        // play): guards/arrow_hit_sound.cpp, an NPC's arrow hit is heard once, at
                                        // the hit (posted on the arrow, not on the shooter's weapon); player shots stock
     bool saveThumbLeftoverFix = true;  // SaveThumbLeftoverFix (game bug fix, on; user 2026-11-09, shot130q): saves/save_thumb_leftover.cpp,
                                        // a save's thumbnail binding on the menus' screenshot service removed once its callback ran
+    bool menuShotRebindFix = true;    // MenuShotRebindFix (game bug fix, shotlistener 2026-12-11; public default 0 until the
+                                       // release, lab ini 1): menus/menu_shot_rebind.cpp, the menus' screenshot service never
+                                       // left bound twice to the engine's screenshot delegate (a container open did that)
     bool autosaveFollowsMenu = false;  // AutosaveFollowsMenu (game bug fix, OFF by default, user 2026-10-31: it removes the level-up
                                        // and quest autosaves while all four menu options are off): no level-up or scripted
                                        // autosave while every autosave option in the menu is off (game bug)
@@ -161,7 +186,7 @@ struct Config {
                                        // wait; only 0 is the game's code). PsoCompileThreadPool keeps it at 1.
     bool frameGenAsyncCompute = true;  // FrameGenAsyncCompute: r.FidelityFX.FI.AllowAsyncWorkloads 1 at start-up (frame generation on its own GPU queue)
     bool frameGenCameraInfo = true;   // FrameGenCameraInfo: the camera desc for AMD's ML frame generation (SDK 2.x DLLs)
-    bool frameGenOffRaceFix = true;    // FrameGenOffRaceFix (S-076): FG configures reach AMD one at a time; an "on" overlapping the game's "off" is not passed on (live; on since 2.0.0)
+    int frameGenOffRaceFix = 2;        // FrameGenOffRaceFix (S-076): FG configures reach AMD one at a time; 1: an "on" overlapping the game's "off" is not passed on (live; on since 2.0.0); 2: also a late "on" (queued before the "off", run after it)
     int frameGenPacingTuning = 1;      // FrameGenPacingTuning: AMD's FG present pacing tuning (FSR 3.1.4 or SDK 2.x DLLs): 0 game's, 1 Set B but the driver's own swap chain left alone, 2 Set A, 3 Set B everywhere (1)
     bool displayModeCache = true;      // DisplayModeCache: GetMonitorsInfo reads each monitor's mode list once (checked each time)
     bool monitorNativeFromWindows = true;   // MonitorNativeFromWindows (game bug, on by default): a monitor's native
@@ -309,6 +334,10 @@ struct Config {
                                        // first-person arms' after-swim blend ends at the normal pose (game bug: it never ended, the
                                        // arms lagged on every upward look and snapped back); on in the public build since 2.0.0 (lab
                                        // builds: always installed); start-up install, then live
+    bool sceneClockCarry = true;   // SceneClockCarry (sceneclock 2026-12-07, S-116, GitHub #66): guards/scene_clock_carry.cpp, the
+                                       // old engine's float32 scene clock advanced in double precision from 2^17 s (game bug: doors
+                                       // and other old-engine animations stop after ~145 h of in-world time); default off until a
+                                       // release (lab builds: always installed); start-up install, then live
     int horseTurnDeadBand = 2;        // HorseTurnDeadBand (s105deadband 2026-12-02, S-105): guards/horse_turn_deadband.cpp, degrees
     int horseTurnDeadBandRead = 0;    // ... the value as read (outside 0-10 it is taken as 0, with a log line)
                                        // (0-10) of the ridden horse's turn dead band on the stick's angle (game bug: the horse
@@ -409,6 +438,9 @@ struct Config {
     int uploadPageScreenReleaseMs = 24;  // hidden: RHI-thread time a frame for those releases (4..100 ms)
     int loadStagingRam = 1;            // LoadStagingRam (loadpeak 2026-12-03; S-106): memory/load_staging_ram.cpp, fast-allocator pages
                                        // made behind a loading screen live in system memory (lower load peak); live; needs UploadPagePreGrow
+    int loadStagingRamGiveBack = 1;    // LoadStagingRamGiveBack (s126build 2026-12-08; S-126; public default 0 until a release): while video
+                                       // memory is tight after a loading screen, LoadStagingRam's pages are served last and replaced by
+                                       // video-memory pages made ahead (up to UploadPagesToKeep), so the clean-up gives them back; live
     int dfAtlasKeep = 0;               // DfAtlasKeep (dfatlas 2026-11-26; S-001): render/df_atlas_keep.cpp, the distance-field brick
                                        // atlas is not re-created smaller (power-of-two sizes up to BrickAtlasMaxSizeZ); start-up
                                        // install when != 0, then live 1 keep / 0, 2 the game's way (re-creations still logged)
@@ -453,6 +485,7 @@ struct Config {
     int saveBytesBulkRead = 1;         // SaveBytesBulkRead: saves/save_bytes.cpp, a save's byte arrays read in one piece (the Load Game
                                        // click and its confirmation; same bytes): 1 on (lab: 2 on + each array also read the game's
                                        // way and compared; the public build reads 2 as 1); 0 = not installed (start-up), then live
+    int saveDataBulk = 1;              // SaveDataBulk: saves/save_data_bulk.cpp, the save-data objects written with the same bytes, less work (lab 2 = verify)
     int saveRefIdIndex = 1;            // SaveRefIdIndex: saves/save_refid.cpp, the old engine save's refID lookups through a hash
                                        // index (same refIDs): 1 on (lab: 2 on + compared with the linear search; public reads 2 as 1);
                                        // 0 = not installed (start-up), then live
@@ -552,13 +585,28 @@ struct Config {
                                        // interior entry (0 = off; live; needs StreamBehindLoadingScreen)
     int unfreezeBehindLoadingFastTravel = 0;  // the same after a fast travel, in ms (0 = UnfreezeBehindLoadingScreen's
                                               // value; on only while UnfreezeBehindLoadingScreen is on; live)
+    int monitorNativeCache = 1;        // MonitorNativeCache (dmskip 2026-12-10; S-071): menus/display_native.cpp, Windows' preferred
+                                       // mode per display target kept (MonitorNativeFromWindows' 6.5 ms query per monitor and display
+                                       // metrics rebuild); live 0/1 (lab: 2 = verify, ask Windows every time and compare)
     int stringTableMemo = 1;           // StringTableMemo (ftextmemo 2026-11-25; S-051/S-050/S-071): menus/string_table_memo.cpp, the
                                        // string table asset path per table id remembered (GetAssetReference); start-up install when
                                        // != 0, then live 0/1 (lab: 2 = verify every remembered answer against the game's)
+    int itemSortMemo = 1;              // ItemSortMemo (oldmenufix 2026-12-11; S-051): menus/item_sort_memo.cpp, the container item list
+                                       // sort's condition (health %) per item worked out once per list build; start-up install when
+                                       // != 0, then live 0/1 (lab: 2 = verify every remembered answer against the game's)
+    int itemTileFast = 1;              // ItemTileFast (tilefastbuild 2026-12-11; S-051): menus/item_tile_fast.cpp, the container item list
+                                       // build's re-use walk skipped when the list starts empty and its scroll-bar name search
+                                       // remembered within one build; start-up install when != 0, then live 0/1 (lab: 2 = verify)
     int waterRebuildSkip = 1;          // WaterRebuildSkip (waterskip 2026-11-25; S-039): render/water_rebuild_skip.cpp, a water zone's
                                        // mesh rebuild asked only by the water visibility callback (every player-menu open / close) taken
                                        // back when the zone's mesh inputs equal its last rebuild's (Epic's UE 5.5 idea, narrower); start-up
                                        // install when != 0, then live 0/1 (lab: 2 = verify, the rebuild runs and its tree is compared)
+    int menuGpuWarm = 0;               // MenuGpuWarm (S-108, gpuwarm 2026-12-10; default 0 until measured and reviewed):
+                                       // menus/menu_gpu_warm.cpp, r.AOGlobalDistanceFieldForceFullUpdate held while a player
+                                       // menu is open, so the card's clock is up when the world returns (1 the whole menu,
+                                       // resting after 5 s without input; 3 from the close press; lab 2 = from the old
+                                       // engine's close request, measured too late); start-up, then live
+    int menuGpuWarmSignals = 3;        // lab MenuGpuWarmSignals: which close signals start mode 2 (1 player menu, 2 pause, 4 legacy)
     int gpuMenuShot = 1;               // GpuMenuShot (gpushot; public 1.3.0): menus/gpu_menu_shot.cpp, the menu backdrop's screenshot made
                                        // on the GPU; start-up install when != 0, then live 0/1; 3 = compare the next 4 with the
                                        // game's own picture (slow; lab: 2 = compute only + compare)
@@ -566,9 +614,13 @@ struct Config {
                                        // (widget classes, item classes, textures) stays loaded across garbage collections; start-up
                                        // install when != 0, then live 0 off / 1 keep (lab 2: observe, log each load, keep nothing)
     int menuLoadKeepMB = 64;           // [Fixes] MenuLoadKeepMB: cap of the kept set (estimated MB), 1..1024
-    int mapPopupSpread = 5;            // MapPopupSpread (mapspread; public 1.3.0): menus/map_spread.cpp, the map's icon lists cleared
+    int mapPopupSpread = 21;            // MapPopupSpread (mapspread; public 1.3.0): menus/map_spread.cpp, the map's icon lists cleared
                                        // unseen are not built (1) and an equal rebuild keeps the icons (4); start-up install when
                                        // != 0 (needs NpcCreationPacing), then live 0, 1, 4, 5
+    int mapIconKeep = 1;               // [Fixes] MapIconKeep (maponce; public, default off until a release): a closed map's icon
+                                       // widgets, with their Slate trees, kept for the next open (1 = on; the lab's values: see
+                                       // MapIconKeepMode). Start-up install when != 0 (needs MapPopupSpread != 0), then live
+                                       // (applied at a frame end)
     int drawBehindLoading = 3;         // DrawBehindLoadingScreen (loadreveal; public 1.3.0): the still-frozen world is drawn for
                                        // this many frames behind the opaque loading screen from StreamBehindLoadingScreen's
                                        // start (no unfreeze, no gate hold; 0 off, 2..10; live; needs StreamBehindLoadingScreen,
@@ -675,6 +727,8 @@ struct Config {
                                        // the process (start-up), 2 = every loading menu (start-up install when != 0, then live)
     int pluginPrefetch = 1;            // PluginPrefetch (gapfix 2026-11-16, S-058; 0 until the release flips it): a low-priority
                                        // thread reads the active plugin files once at start-up into the file cache (start-up)
+    int menuFilePrefetch = 1;          // MenuFilePrefetch (s050first 2026-12-09, S-050 / S-051; 0 until the release flips it): a
+                                       // low-priority thread reads the loose menu files (Data\Menus) once at start-up (start-up)
     int topicSort = 1;                 // TopicSort (gapfix 2026-11-16, S-058; 0 until the release flips it): the old engine's
                                        // dialogue-topic list sort as a stable merge sort, same comparison, identical order
                                        // (start-up install when != 0, then live; lab: 2 = verify against the game's sort)
@@ -1029,6 +1083,25 @@ bool AtmosphereSkyChoiceTest(const uint8_t* component, int32_t size);  // self-t
 int32_t AtmosphereSunIndexOffset();
 void AtmosphereCloudTestAge(uint64_t us);
 void LogAtmosphereStats();      // atmosphere.cpp
+// AtmosphereDirtyFilter's comparison with the last rebuild (S-118): self-test seams (fake objects).
+struct AtmosphereSentInfoOut {
+    uint64_t outside = 0, noCopy = 0, otherThread = 0;
+    int classes = 0;
+    bool reflected = false;  // the last class made: its property list was usable
+    int properties = 0;
+    uint64_t reused = 0, oldTest = 0, noClass = 0;  // class entries reused; Sets compared as in 2.0.0; Sets without a class entry
+    uint64_t setChanged = 0;  // PostSets forwarded because their Set changed the object back to the copy's values
+    bool layoutVerified = false;
+    std::vector<uint32_t> tables[3];  // RelativeLocation / Rotation / Scale3D offsets from the property tables
+};
+bool AtmosphereSentTestSet(void* object, const uint8_t* pre);  // after a (fake) Set: true = PostSet skipped
+void AtmosphereSentTestPostSet(void* object, void (*postSet)(void* object));  // a forwarded PostSet
+void AtmosphereSentTestAge(uint64_t us);
+void AtmosphereSentTestInfo(AtmosphereSentInfoOut* out);
+void AtmosphereSentTestSetThread(DWORD tid);
+void AtmosphereSentTestRelative(const uint64_t* names);  // the relative transform properties' FNames (fake)
+void AtmosphereSentTestLayout(bool verified);           // the property layout verified (as by a light class)
+void AtmosphereSentTestRelativeOffsets(const uint32_t* offs);  // the property tables' relative transform offsets (fake)
 bool FindRdgParallelTranslateSite();               // parallel_translate.cpp
 void SetRdgParallelTranslateEnabled(bool enabled); // parallel_translate.cpp, switchable live
 uint8_t* RdgParallelTranslateSite();
@@ -1413,37 +1486,32 @@ bool StarlightLoadFixState(StarlightLoadFixInfo* out, StarlightLoadFixCounters* 
 void StarlightLoadFixTestRedirect(void* fakeStart, void* fakeAdd, void* fakeStop, void* fakeShaderTrigger = nullptr);  // self-test only: fake game functions (null = keep)
 void StarlightLoadFixTestNow(uint64_t ms);  // self-test only: the clock (0 = GetTickCount64)
 void StarlightLoadFixTestResetKinds();      // self-test only: forget the visual kinds seen per old-engine type
-// subtitle_setting.cpp (the "Dialogue Subtitles" option as the old engine holds it: bDialogueSubtitles:GamePlay; shared by
-// PersuasionSubtitleFix and DialogueSubtitlesSettingFix)
-bool DiscoverDialogueSubtitlesSetting(const GameModule& game, const uint8_t** setting, const char** name);  // pattern only
-bool FindDialogueSubtitlesSetting();   // start-up, once (later calls return the first result)
-int DialogueSubtitlesOn();             // 1 on, 0 off, -1 not found or the object does not hold its name (keys stay stock)
-void DialogueSubtitlesSettingTestSetup(const uint8_t* fakeSetting, const char* fakeName);  // self-test; null = the real one back
+// subtitle_setting.cpp (the in-game Subtitle Visibility option: the cvar Altar.Subtitle.Visibility; PersuasionSubtitleFix)
+bool DiscoverSubtitleOption(const GameModule& game, const uint8_t** slot, const uint8_t** read);  // patterns only (read may be null)
+bool FindSubtitleOption();   // start-up, once (later calls return the first result)
+int SubtitleOptionOn();      // 1 on, 0 off, -1 not found / not registered yet (the key stays the game's behaviour)
+void SubtitleOptionTestSetup(const uint8_t* fakeSlot);  // self-test only: a fake value slot; null = the real one back
 // persuasion_subtitle.cpp (PersuasionSubtitleFix: one copy of the NPC's reaction line while the persuasion wheel is open,
-// the persuasion screen's; none with Dialogue Subtitles off; game bug, issue #57)
+// the persuasion screen's, with the subtitle option on; game bug, issue #57)
 struct PersuasionSubtitleInfo {
-    uint8_t* gate;                 // HUDSubtitleMenu::Update's gate (pattern start)
-    uint8_t* site;                 // the redirected call (the dialogue tile's "visible" read)
-    uint8_t* getFloat;             // Tile::GetFloat (what the call went to)
+    uint8_t* gate;                 // HUDSubtitleMenu::Update's gate (pattern start; located and checked, not changed)
     uint8_t* menuTile;             // the old engine's menu look-up by type
     uint8_t* hide;                 // the gate's hide branch
-    const uint8_t* setting;        // bDialogueSubtitles:GamePlay
-    void* hook;                    // the gate's tile-read hook
+    const uint8_t* optionSlot;     // Altar.Subtitle.Visibility's value slot
     void* widgetHook;              // the Func set on WBP_ModernHud_Subtitle_C "Update Subtitle Visibility"
     uint8_t* widgetFunc;           // that UFunction once set (installed state)
-    uint8_t* stub;                 // installed state only
 };
 bool PersuasionSubtitleDiscover(const GameModule& game, PersuasionSubtitleInfo* out);  // patterns and checks only
 bool ApplyPersuasionSubtitleFix(bool widgetPart);    // start-up only; widgetPart: NpcCreationPacing's frame hook is installed
-                                                     // (without it only the Dialogue Subtitles off part works)
+                                                     // (without it the key is not installed)
 void PersuasionSubtitleFrameEnd();                    // game thread, once per frame (NpcCreationPacing's frame hook)
 void SetPersuasionSubtitleFixEnabled(bool enabled);   // switchable live; off = the game's two copies
 void LogPersuasionSubtitleFixStats();
-bool PersuasionSubtitleFixState(PersuasionSubtitleInfo* out, uint64_t* offFrames, uint64_t* hudHidden);
-// self-test only: fake tile read, menu look-up, FName constructor, GUObjectArray and the range ProcessInternal must be in;
+bool PersuasionSubtitleFixState(PersuasionSubtitleInfo* out, uint64_t* hudHidden);
+// self-test only: fake menu look-up, FName constructor, GUObjectArray and the range ProcessInternal must be in;
 // all null = the real ones back (both reset the widget state)
-void PersuasionSubtitleTestSetup(void* fakeGetFloat, void* fakeMenuTile, void* fakeFName, uint8_t* fakeArray,
-                                 const void* textBegin, const void* textEnd);
+void PersuasionSubtitleTestSetup(void* fakeMenuTile, void* fakeFName, uint8_t* fakeArray, const void* textBegin,
+                                 const void* textEnd);
 void PersuasionSubtitleTestSlice(int32_t items, bool widgetPart);  // self-test only: items per walk slice (0 = default)
 bool PersuasionSubtitleWalkState(uint32_t* walks, uint32_t* frames, bool* walking);  // self-test: walks so far; true = set
 // guards/paired_ref.cpp (issue #65, S-096): PairedRefLoadedGuard (ten getter calls in the old engine's replies and pairing
@@ -1482,6 +1550,88 @@ const char* PairedRefSiteName(int which);
 bool PairedRefSiteIsDetour(int which);
 size_t PairedRefTestUnwind(const uint8_t* base, const uint8_t* fnAt, uint8_t* out, size_t cap);  // self-test: a detour's unwind info
 void LogPairedRefStats();  // a [pairedref] line when a skip count changed
+// guards/gone_object_command.cpp (GitHub #67, S-125): GoneObjectCommandGuard (old-engine commands to the Unreal side that
+// cast their object and use a failed cast unchecked; with the object gone the handler returns instead of crashing).
+// Sites 0-3: the failed cast goes into a call (that call is skipped and the handler takes its own exit); sites 4+: it is
+// dereferenced at once (a detour at the merge after the cast returns through the handler's own frame).
+enum GoneCmdSite : int {
+    kGoneCmdPreload = 0,       // Creature_/Character_RequestPreloadCreatureOrNPCActor (exe+0x476A890): the #67 crash
+    kGoneCmdReleaseItems = 1,  // Character_ReleaseCachedCreatureOrNPCInventoryItems (exe+0x4769F20)
+    kGoneCmdRemoveShader = 2,  // Remove_Magic_Shader_Hit_Effect (exe+0x476A410)
+    kGoneCmdHideSubtitle = 3,  // Hide_Subtitle_Handler (exe+0x4766660)
+    kGoneCmdCallSites = 4,     // the sites above: a call retargeted to a return-0 stub; below: a detour at the cast's merge
+    kGoneCmdMovementMetrics = 4,  // Update_Character_Movement_Metrics (exe+0x473DA40)
+    kGoneCmdWeaponDrawn = 5,      // Weapon_Drawn_Sync (exe+0x4730990)
+    kGoneCmdActorValues = 6,      // Update_AllActorValues / Update_EquippedEncumbrance (exe+0x4731F70)
+    kGoneCmdQuiver = 7,           // Character_WeaponsUpdate_Quiver / WeaponsPairing_MainWeaponUpdate_Unequip (exe+0x4742CC0)
+    kGoneCmdAmmoCount = 8,        // Ammo_Count_Update_Removed (exe+0x4739B20)
+    kGoneCmdCurrentSpell = 9,     // Update_Current_Spell / Pair_Selected_Spell_Update (exe+0x472D820)
+    kGoneCmdKnockExplosion = 10,  // PairKnockExplosion (exe+0x47316D0; two casts)
+    kGoneCmdStopTexture = 11,     // Force_Stop_Texture_Effect (exe+0x4763EB0)
+    kGoneCmdFallTimer = 12,       // ResetFallTimer (exe+0x4731B20)
+    kGoneCmdCureDisease = 13,     // Cure_All_Disease_Upon_Loading (exe+0x4727840)
+    kGoneCmdResetSignal = 14,     // InitLoadGame_ResetActorSignal (exe+0x4732830)
+    kGoneCmdBodyUpdate = 15,      // Character_Body_Update_* (their shared body exe+0x47386E0)
+    kGoneCmdCombatSet = 16,       // Signal_Player_TargetedInCombat_* (exe+0x470BEB0; RiddenHorseRemovalFix's handler)
+    // gh67sites (2026-12-08): the remaining pawn / character / actor commands of S-125 that use a failed cast on every path
+    kGoneCmdShieldBashCancel = 17,  // Pair_ShieldBashAnimCancel (exe+0x472D740)
+    kGoneCmdReceiveTrap = 18,  // PairReceiveTrap (exe+0x472F540)
+    kGoneCmdAttackReach = 19,  // Send_Attack_Reach (exe+0x4730470)
+    kGoneCmdKnockSourcePos = 20,  // PairKnockExplosion_SourcePos (exe+0x4731890)
+    kGoneCmdActorValues2 = 21,  // Update_AllActorValues (second handler) (exe+0x4731D00)
+    kGoneCmdGroundMaterial = 22,  // SendGroundMaterialType (exe+0x4732140)
+    kGoneCmdOneActorValue = 23,  // Update_OneActorValue (exe+0x4732700)
+    kGoneCmdVampirism = 24,  // Vampirism_level (exe+0x4742DF0)
+    kGoneCmdEffectSettingMenu = 25,  // Destroy_EffectSetting_Menu_Handler (exe+0x4761000; a VEffectSettingsMenuViewModel)
+    kGoneCmdComponentCmd = 26,  // a pawn component command (exe+0x47355B0; no registered name found)
+    kGoneCmdAnimTransition = 27,  // Animation_Transition_Sync (exe+0x4735650)
+    kGoneCmdGhost = 28,  // Update_Ghost (exe+0x4738610)
+    kGoneCmdEmotion = 29,  // Emotion_Pairing (exe+0x4735A50)
+    kGoneCmdEyeHeading = 30,  // Update_EyeHeadingAndPitch (exe+0x4739E20)
+    kGoneCmdDespawnArrow = 31,  // Despawn_Arrow_Projectile (exe+0x4705850)
+    kGoneCmdDoorCallback = 32,  // the door teleport callback (exe+0x4708700; the null path skips only its two teleport calls)
+    kGoneCmdDisableControls = 33,  // Disable_Controls (exe+0x470A470)
+    kGoneCmdDoorTeleportDoor = 34,  // Send_Door_Teleportation_Request (door) (exe+0x470AFE0)
+    kGoneCmdDoorTeleportA = 35,  // Send_Door_Teleportation_Request (pawn, 1) (exe+0x470AFE0)
+    kGoneCmdDoorTeleportB = 36,  // Send_Door_Teleportation_Request (pawn, 2) (exe+0x470AFE0)
+    kGoneCmdContinuousTrap = 37,  // Notify_Continuous_Trap (exe+0x472D190)
+    kGoneCmdForceStopCast = 38,  // Send_Force_Stop_Cast (exe+0x472D930)
+    kGoneCmdShieldBashResponse = 39,  // Response_Shield_Bash_Request (exe+0x472F760)
+    kGoneCmdSpellCastResponse = 40,  // Response_Spell_Cast_Request (exe+0x472F820)
+    kGoneCmdIdleReverse = 41,  // Signal_Dynamic_Idle_Start_For_Reverse (exe+0x4731ED0)
+    kGoneCmdLifeState = 42,  // Actor_Lifestate_Pairing (exe+0x473C7F0)
+    kGoneCmdStopClairvoyance = 43,  // Stop_Clairvoyance_Effect (exe+0x4773F60)
+    kGoneCmdSites = 44,
+};
+struct GoneCmdInfo {
+    uint8_t* handler = nullptr;  // the handler function
+    uint8_t* site = nullptr;     // call sites: the call we retarget (E8 rel32); detour sites: the merge after the cast (jmp)
+    uint8_t* helper = nullptr;   // call sites: its target, AActor::GetWorld (exe+0x2DC0350) / the subtitle view model's test
+    uint8_t* exit = nullptr;     // call sites: the handler's own exit (the je after the call); detour sites: the resume point
+    uint8_t* stub = nullptr;     // installed only
+    uint8_t move = 0;            // detour sites: the bytes moved into the stub (whole instructions, >= 5)
+    uint8_t relocKind = 0;       // detour sites: 0 none, 1 a rel32 re-aimed, 2 a jcc rel8 widened to rel32 (in the stub)
+    uint8_t relocAt = 0, relocEnd = 0;  // its offset in the moved bytes, and its instruction's end
+    uint8_t stubMove = 0;        // the moved bytes' length in the stub (move, + 4 for a widened jcc)
+    uint8_t* cont = nullptr;     // detour sites: where the null path goes on in the handler (nullptr = it leaves by the epilogue)
+};
+bool GoneCmdDiscover(const GameModule& game, int which, GoneCmdInfo* out);  // self-test (no writes)
+// start-up only; sites = bit mask of GoneCmdSite (the self-test installs one at a time); true = at least one of them guarded
+bool InstallGoneObjectCommandGuard(bool beforeGameCode, uint64_t sites = ~0ull);
+bool GoneCmdState(int which, GoneCmdInfo* out, uint64_t* skips);  // installed state, skipped calls
+size_t GoneCmdTestBuildStub(uint8_t* out, const uint8_t* at, const uint8_t* helper, volatile uint64_t* counter);  // the stub's bytes (at = where it runs)
+size_t GoneCmdTestContinue(uint8_t* out, const uint8_t* at);  // a continuing null path's bytes: mov r11,at; jmp r11 (13)
+// self-test: a detour site's way out, from the unwind codes of the game's .pdata entry at `at` (chained entries followed;
+// the outermost must start at `handler`): the epilogue bytes (register restores, add rsp, pops, ret) and the stub's unwind
+// info (the same codes, prolog size 0); 0 = refused (a frame register, an unknown code, a handler, `at` inside a prolog)
+size_t GoneCmdTestNullExit(const uint8_t* base, const uint8_t* handler, const uint8_t* at, uint8_t* epilogue, size_t epiCap,
+                           uint8_t* unwind, size_t unwindCap, size_t* unwindLen);
+// self-test: a detour site's stub bytes at `out` (tests, `moved`, mov r11,resume; jmp r11, the count, `epi`)
+// (origin: where `moved` sits in the game, for a re-aimed rel32 / widened jcc; nullptr = moved itself)
+size_t GoneCmdTestBuildDetourStub(uint8_t* out, int which, const uint8_t* moved, const uint8_t* resume, volatile uint64_t* counter,
+                                  const uint8_t* epi, size_t epiLen, const uint8_t* origin = nullptr);
+const char* GoneCmdSiteName(int which);
+void LogGoneCmdStats();  // a [gonecmd] line when a skip count changed
 // guards/task_map_guard.cpp (S-109): TaskMapReadGuard (the old engine's lock-free task maps: the iterator and GetAt
 // copy a node's task, and Insert with replace writes one, only while the node is not being removed)
 struct TaskMapGuardInfo {
@@ -1574,11 +1724,19 @@ struct RiddenHorseInfo {
     uint8_t* getWorld = nullptr;    // AActor::GetWorld (exe+0x2DC0350)
     uint8_t* playWorld = nullptr;   // UEngine::GetCurrentPlayWorld (exe+0x37E3350)
     uint8_t* engine = nullptr;      // GEngine (exe+0x927E7D8)
+    uint8_t* avSite = nullptr;      // Update_OneActorValue's call of the component's value set (exe+0x473276C; crash1211)
+    uint8_t* avSite2 = nullptr;     // Update_AllActorValues' (second handler) call of it (exe+0x4731D6D)
+    uint8_t* avSet = nullptr;       // the actor-value component's value set (exe+0x48D3D20)
+    uint8_t* avSite3 = nullptr;     // Update_AllActorValues' (second handler) call after its loop (exe+0x4731D84; review S1-1)
+    uint8_t* avChanged = nullptr;   // its target: the component's changed-delegate broadcast (exe+0x48C2830)
+    uint8_t* avEncSite = nullptr;   // Update_EquippedEncumbrance's tail jump (exe+0x4731FC4)
+    uint8_t* avEnc = nullptr;       // its target: the component's encumbrance set (exe+0x48D59F0)
     uint8_t* stub = nullptr;        // installed only
     uint32_t ctrlOff = 0, compOff = 0, stateOff = 0, weakOff = 0, pcPawnOff = 0;
+    uint32_t avCompOff = 0;         // VPairedPawn's actor-value component (+0x7E8); 0 = the actor-value part not found
 };
 struct RiddenHorseStats {
-    uint64_t calls, player, requested, swapped, kept, travelChecks, travelRequests, worldless;
+    uint64_t calls, player, requested, swapped, kept, travelChecks, travelRequests, worldless, avSkipped;
 };
 struct RiddenHorseTestFakes {  // self-test: fakes instead of the game's functions
     void *destroy, *request, *weakGet, *dockClass, *horseClass, *fname, *routeEndPlay;
@@ -1620,27 +1778,18 @@ size_t RiddenHorseTestBuildCombatStub(uint8_t* out, const void* target);        
 void RiddenHorseTestWorldFakes(void* getWorld, void* playWorld, void** engine); // self-test: fakes for that hook
 void RiddenHorseTestUninstall();                                                // self-test: both calls back, not installed
 const void* RiddenHorseTestTravelAddress();                                     // self-test: where the travel stub jumps
+uint8_t RiddenHorseTestAvSet(void* comp, uint32_t av, const float* values);     // self-test: the actor-value calls' hook
+void RiddenHorseTestAvFake(void* avSet);                                        // self-test: a fake value set (or the found one)
+const void* RiddenHorseTestAvSetAddress();                                      // self-test: where the actor-value jump goes
+void RiddenHorseTestAvChanged(void* comp);                                      // self-test: the post-loop call's hook
+uint8_t RiddenHorseTestAvEnc(void* comp, float value);                          // self-test: the encumbrance jump's hook
+void RiddenHorseTestAvFakes2(void* avChanged, void* avEnc);                     // self-test: fakes for those two (or the found ones)
+const void* RiddenHorseTestAvChangedAddress();                                  // self-test: where the post-loop jump goes
+const void* RiddenHorseTestAvEncAddress();                                      // self-test: where the encumbrance jump goes
 void RiddenHorseTestSetup(const RiddenHorseTestFakes* f);                       // self-test only
 bool RiddenHorseTestWrap(void* ctrl, void* pawn);                               // self-test: the stub's target
 size_t RiddenHorseTestBuildStub(uint8_t* out, const void* target);              // self-test: the stub's bytes (17)
 const void* RiddenHorseTestWrapAddress();                                       // self-test: where the stub jumps
-// dialogue_subtitles_setting.cpp (DialogueSubtitlesSettingFix: dialogue lines follow the Dialogue Subtitles option, as in
-// 2006; game bug)
-struct DialogueSubtitlesSettingInfo {
-    uint8_t* thunk;                // VDialogueMenuViewModel::GetSubtitleVisibilityCVarSettings's reflected exec function
-    uint8_t* site;                 // its redirected call to the cvar read
-    uint8_t* read;                 // the native read (Altar.Subtitle.Visibility)
-    const uint8_t* cvarSlot;       // the cvar's value pointer
-    const uint8_t* setting;        // bDialogueSubtitles:GamePlay
-    void* hook;
-    uint8_t* stub;                 // installed state only
-};
-bool DialogueSubtitlesSettingDiscover(const GameModule& game, DialogueSubtitlesSettingInfo* out);  // patterns and checks only
-bool ApplyDialogueSubtitlesSettingFix();                // start-up only
-void SetDialogueSubtitlesSettingFixEnabled(bool enabled);  // switchable live (from the next line); off = texts shown whatever the option says
-void LogDialogueSubtitlesSettingFixStats();
-bool DialogueSubtitlesSettingFixState(DialogueSubtitlesSettingInfo* out, uint64_t* hidden, uint64_t* shown);
-void DialogueSubtitlesFixTestSetup(void* fakeRead);  // self-test only: a fake cvar read; null = the real one back
 // bow_sneak.cpp (BowSneakAttackFix: a player's arrow hits the old engine's hit function once, the old engine's own
 // impact with the Unreal side's sneak multiplier instead of a fixed 1.0)
 struct BowSneakInfo {
@@ -1658,6 +1807,22 @@ void SetBowSneakAttackFixEnabled(bool enabled);    // switchable live; off = bot
 void LogBowSneakAttackFixStats();
 bool BowSneakAttackFixInfo(BowSneakInfo* out);
 void BowSneakAttackFixTestSetup(void* fakeThunk, void* const* fakePlayer, uint64_t (*clock)());  // self-test only
+// guards/persuasion_wheel_reset.cpp (PersuasionWheelResetFix, S-130: the persuasion wheel readied for the next round also
+// after a round that left the wheel data unchanged; the handler's call to SetWheelInitializingData goes to a hook)
+struct PersuasionWheelResetInfo {
+    uint8_t* call;   // Send_Wheel_Initialize_Data_Handler's call (now to the stub)
+    uint8_t* stub;
+    void* setter;    // VPersuasionMenuViewModel::SetWheelInitializingData
+    void* hook;
+    float tolerance; // the setter's MaxAward tolerance
+    uint64_t sends, resent, unread;
+};
+bool PersuasionWheelResetDiscover(const GameModule& game, uint8_t** site, uint8_t** setter, float* tolerance);  // patterns only
+bool ApplyPersuasionWheelResetFix();                   // start-up (one call in the game's code)
+void SetPersuasionWheelResetFixEnabled(bool enabled);  // switchable live; off = the game's call
+void LogPersuasionWheelResetFixStats();
+bool PersuasionWheelResetFixInfo(PersuasionWheelResetInfo* out);
+void PersuasionWheelResetTestSetup(void* fakeSetter);  // self-test only (nullptr = the real setter back)
 // guards/gate_parent_state.cpp (S-113): GateParentStateFix (Oblivion-gate enable chains: SetDisabled replaced by the same
 // steps plus notes, the HUD map-marker loop's disabled test, the HUD update's vtable slot for the corrections)
 struct GateParentStateInfo {
@@ -1707,6 +1872,35 @@ void SetStuckEffectLookFix(bool on);                 // live
 void StuckEffectLookFrameEnd();                      // game thread, once per frame (NpcCreationPacing's frame hook)
 void LogStuckEffectLookStats();
 int StuckEffectLookTestLogic();                      // self-test: the record / sweep rules on fake objects (0 = pass, else the failed check)
+// guards/switch_look_restore.cpp (SwitchLookRestoreFix, S-120, GitHub #48 follow-up): the stock status-effect blueprint's
+// material switch (Chameleon, Invisibility) re-snapshots a character's materials when a second switch effect starts over the
+// first, so the last restore writes the first effect's instances back. Every blueprint call of PrimitiveComponent.SetMaterial
+// is seen (its exec function, by name and shape); the blueprint's own two switch calls are followed per mesh slot and a
+// restore about to write back that component's own instance writes the slot's remembered original instead.
+struct SwitchLookRestoreInfo {
+    uint8_t* exec;         // PrimitiveComponent.SetMaterial's exec function (detoured)
+    uint8_t* getExec;      // PrimitiveComponent.GetMaterial's exec function (its virtual slot only)
+    uint32_t setSlot;      // UPrimitiveComponent::SetMaterial's vtable slot
+    uint32_t getSlot;      // UPrimitiveComponent::GetMaterial's vtable slot (setSlot - 0x10, checked)
+    uint8_t* objectArray;  // GUObjectArray
+    uint8_t* fnameCtor;    // FName(const TCHAR*, EFindName)
+    uint8_t* preGcExit;    // the pre-collection delegate's exit, jumped to our sweep (set at install; null = not hooked)
+    uint8_t* preGcStub;    // the stub it jumps to (`add rsp,20h; pop rbx; jmp [hook]`)
+    void* preGcHook;       // the sweep's entry the stub jumps to
+    // Phase B (gh48b): SetVisibleInRayTracing / SetRenderCustomDepth / SetDoDither's exec functions (by name and shape;
+    // each piece found or not on its own, null = that piece off) and the native setters they call
+    uint8_t* bitExec[3];
+    uint8_t* bitSet[3];
+};
+uint64_t SwitchLookRestorePreGcCalls();                  // self-test: how often the pre-collection sweep was entered
+bool FindSwitchLookRestore(SwitchLookRestoreInfo* out);  // locate only; false = unavailable (logged once)
+bool InstallSwitchLookRestore(bool beforeGameCode);      // start-up (an entry detour of the exec function); needs NpcCreationPacing's frame hook (game thread id)
+void SetSwitchLookRestoreFix(bool on);                   // live
+void SwitchLookRestoreFrameEnd();                        // game thread, once per frame (NpcCreationPacing's frame hook): releases kept originals
+void LogSwitchLookRestoreStats();
+int SwitchLookRestoreAll();                              // game thread: every remembered slot and flag put back now (for a later
+                                                         // world-restart trigger, S-124; not called yet); returns the writes
+int SwitchLookRestoreTestLogic();                       // self-test: the rules on fake objects through the hook (0 = pass, else the failed check)
 // guards/weapon_camera_state.cpp (WeaponCameraStateFix, S-078): the player camera's state machine (it lives through save
 // loads) left in State.Camera.DrawingWeapon while the player's weapon is away (a load restores it put away without a
 // sheathe action) keeps the on-foot weapon view, too close on a horse; after 1 s of that state's time its component's
@@ -1764,7 +1958,25 @@ void SetWorldSoundPositionFix(bool on);               // live switch: affects ba
 void LogWorldSoundPositionStats();
 bool WorldSoundPositionInfo(uint8_t* const** fns, int* n);  // self-test: the 8 hooked exports (true = installed)
 using LoadFn_t = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
-void WorldSoundPositionTestCall(int which, void* data, uint32_t size, LoadFn_t fake);  // self-test: one hook with a fake original
+void WorldSoundPositionTestCall(int which, void* data, uint32_t size, LoadFn_t fake, bool worldOn = true);  // self-test: one hook, fake original
+bool WwiseBankWritable(const void* p, size_t n);  // every page of [p, p + n) committed and writable
+// guards/swim_sound_position.cpp (SwimSoundPositionFix, S-123, found with GitHub #64, a game bug fix; default 0 until a release): in the
+// bank-loader detours above (installed when either key is on), char_fol_swim's four Perspective switch containers get the
+// default ThirdPerson instead of FirstPerson, so an NPC's swim strokes (no Perspective switch on its object) play the 3D
+// variant; each checked by id, type, parent, one default run, its two children and its switch list
+struct SwimSoundTarget {
+    uint32_t id;        // the switch container's Wwise short id
+    uint32_t parent;    // its DirectParentID
+    uint32_t child1st;  // the FirstPerson child (2D)
+    uint32_t child3rd;  // the ThirdPerson child (3D, 40 m)
+};
+extern const SwimSoundTarget kSwimSoundTargets[];
+extern const size_t kNumSwimSoundTargets;
+void SwimSoundScanBank(const uint8_t* data, size_t size, WorldSoundBankResult* res, uint8_t* out);  // masks: bit per kSwimSoundTargets entry
+bool SwimSoundPositionOn();
+void SwimSoundOnBank(const void* data, uint32_t size);  // from the bank-loader detours
+void SetSwimSoundPositionFix(bool on);                  // live switch (needs the bank-loader hooks installed at start-up)
+void LogSwimSoundPositionStats();
 // guards/arrow_hit_sound.cpp (ArrowHitSoundFix, GitHub #52, a game bug fix; default off until tested in play): an NPC's
 // arrow hit posts its impact sound on the shooter's weapon (once per engine that registers the hit) besides the arrow's own
 // post at the hit; with the fix each NPC arrow hit's thud is posted once, on the arrow. Player shots unchanged.
@@ -1801,6 +2013,29 @@ struct AutosaveMenuInfo {
     void* scriptedHook;
     uint64_t skippedLevelUp, skippedScripted, made;
 };
+// guards/water_volume_dry_ground.cpp (WaterVolumeDryGroundFix, S-122, GitHub #64, PR #75 by luisAzcuaga; a game bug fix): no
+// swimming / splash on dry ground inside a water volume: the physics volumes' inside test answers "no" for a component of an
+// inland Tamriel water volume that overlaps the volume but no water body
+struct WaterVolumeDryGroundInfo {
+    uint8_t* fn;       // APhysicsVolume::IsOverlapInVolume (pattern start)
+    uint8_t* loop;     // GetOverlappingComponents' loop (pins the overlap list's layout)
+    uint8_t* weakGet;  // FWeakObjectPtr::Get (the loop's call)
+    uint8_t* bounds;   // USceneComponent::UpdateBounds' store (pins Bounds at +0x108)
+    void* gravity;     // the GetGravityZ every hooked vtable holds 0x18 bytes before the slot (structure check)
+    int numSlots;      // .rdata slots that hold fn (or the hook, once installed)
+    void** firstSlot;
+    void* hook;
+    uint8_t* walkable = nullptr;   // CurrentFloor.IsWalkableFloor() in the movement code (pins +0x428 and its bits)
+};
+bool WaterVolumeDryGroundDiscover(const GameModule& game, WaterVolumeDryGroundInfo* out);  // self-test (no writes, no log)
+bool InstallWaterVolumeDryGroundFix();           // start-up (vtable slots; safe at any time)
+void SetWaterVolumeDryGroundFix(bool enabled);   // switchable live; off = the game's answer
+void SetWaterVolumeDryGroundShallow(int tenths); // lab key WaterVolumeDryGroundShallow: the sea-level band, tenths of a uu (0 = 2.0), live
+void SetWaterVolumeDryGroundBandBody(bool needNoBody);  // lab key WaterVolumeDryGroundBandBody (default 0), live
+void WaterVolumeDryGroundTick();                 // monitor thread: finds the FName pool, a [drywater] line when the count grew
+bool WaterVolumeDryGroundState(WaterVolumeDryGroundInfo* out, uint64_t* dry, uint64_t* dryLow = nullptr);
+bool WaterVolumeDryGroundTestCall(void* fakeOrig, void* fakeWeakGet, const uint8_t* fakePool, const void* volume,
+                                  const void* component);  // self-test only
 // saves/save_thumb_leftover.cpp (SaveThumbLeftoverFix, shot130q; a game bug fix, also without the mod)
 struct SaveThumbLeftoverSites { uint8_t* serviceBind; uint8_t* addRawCall; uint8_t* callback; uint8_t* removeCall; uint8_t* engineDelegate; uint8_t* rawExec; };
 const char* SaveThumbLeftoverDiscover(const GameModule& game, SaveThumbLeftoverSites* out);  // nullptr = all found (self-test too)
@@ -1814,6 +2049,16 @@ void SaveThumbLeftoverTestSetup(void* addRaw, void* remove, const uint8_t* rawEx
 uint64_t* SaveThumbLeftoverTestAddRaw(void* delegate, uint64_t* out, void* object, void* fn);  // self-test: the AddRaw hook
 bool SaveThumbLeftoverTestRemove(void* delegate, uint64_t handle);                            // self-test: the Remove hook
 uint64_t SaveThumbLeftoverTestNoted();                                                       // self-test: the noted handle
+// menus/menu_shot_rebind.cpp (MenuShotRebindFix, shotlistener; a game bug fix, also without the mod)
+struct MenuShotRebindSites { uint8_t* request; uint8_t* addCall; uint8_t* callback; uint8_t* remove; uint8_t* engineDelegate; };
+const char* MenuShotRebindDiscover(const GameModule& game, MenuShotRebindSites* out);  // nullptr = all found (self-test too)
+bool InstallMenuShotRebindFix(bool beforeGameCode);  // start-up: the request's AddUObject call redirected
+void SetMenuShotRebindFix(bool on);                  // live once installed
+void LogMenuShotRebindStats();
+void MenuShotRebindTestSetup(void* add, void* remove, void* engineDelegate, bool on);  // self-test only (fakes)
+void MenuShotRebindTestSwitch(bool on);                                               // self-test: the switch alone
+uint64_t* MenuShotRebindTestAdd(void* delegate, uint64_t* out, void* object, void* method);  // self-test: the hook
+int MenuShotRebindTestNoted();                                                        // self-test: handles noted while off
 bool ApplyAutosaveFollowsMenu();                   // start-up (two calls on the OblivionThread's code)
 void SetAutosaveFollowsMenuEnabled(bool enabled);  // switchable live; off = both autosaves as in the stock game
 void LogAutosaveFollowsMenuStats();
@@ -1868,13 +2113,20 @@ uint32_t FrameGenSwitches();                 // changes of the configured frame 
 // FrameGenOffRaceFix (S-076): frame generation configures reach AMD one at a time, and an "on" (RHI thread) that overlaps the
 // game's "off" (render thread) returns OK without reaching AMD. Live; acts only once AMD's ffxConfigure is watched
 // (FrameGenPacingTuning's start-up redirection, installed whatever that key's value).
+// Mode 2 also keeps out a late "on": one the render thread queued before its "off" that the RHI thread runs after the "off"
+// returned (an RHI thread fence queued at each "off" tells them apart); mode 1 counts those (stats line, hang record).
 bool FrameGenOffRaceFixOn();
-void SetFrameGenOffRaceFix(bool enabled);
+int FrameGenOffRaceFixMode();
+bool FrameGenLateOnCheckAvailable();         // the late "on" check is usable (patterns found, the list not failed its check)
+void SetFrameGenOffRaceFix(int mode);        // 0 off, 1 overlapping "on"s, 2 also late "on"s (needs FindImmediateCommandList)
+void PrepareFrameGenLateOnCheck();           // start-up: finds the immediate command list and RHIThreadFence (pattern only)
 void LogFrameGenOffRaceFixStats();
+// Hang record: the last 16 frame generation configures (oldest first); compact = one line for the summary (the last 6)
+size_t FrameGenConfigureRingText(char* out, size_t cap, uint64_t nowQpc, bool compact);
 // For the hang record: the thread now inside AMD's frame generation configure (false = none), since when (QPC), the game's call
 // site (return address) and whether it turns generation on.
 bool FrameGenConfigureInside(uint32_t* tid, uint64_t* sinceQpc, uintptr_t* caller, int* on);
-struct FrameGenRaceCounters { uint64_t offSeen = 0, overlap = 0, dropped = 0, changes = 0; int offPending = 0, waiters = 0; };
+struct FrameGenRaceCounters { uint64_t offSeen = 0, overlap = 0, dropped = 0, changes = 0, late = 0, lateDropped = 0, fences = 0; int offPending = 0, waiters = 0; };
 FrameGenRaceCounters FrameGenRaceTestCounters();  // self-test
 void FrameGenRaceTestReset();                     // self-test: counters 0
 void FrameGenConfigureTestInside(uint32_t tid, uint64_t sinceQpc, uintptr_t caller, int on);  // self-test: tid 0 = none
@@ -1922,6 +2174,21 @@ bool FindDisplayNative(DisplayNativeInfoOut* out);  // locate only (true if eith
 bool InstallMonitorNativeFromWindows();
 bool InstallFullscreenAllResolutions();
 void LogDisplayNativeStats();
+// MonitorNativeCache (dmskip 2026-12-10, S-071): MonitorNativeFromWindows' preferred-mode answers kept per display target
+// (key: the whole display path + its source / target modes, the target's monitor name record, every monitor device's
+// registry values); live 0 = always ask Windows, 1 = keep, lab 2 = ask every time and compare with the kept answer.
+struct MonitorNativeCacheStatsOut {
+    uint64_t asked, kept, queried, verified, mismatch, hookCalls;
+    double queryMs, keyMs, hookMs;
+};
+void SetMonitorNativeCache(int mode);
+bool MonitorNativeCacheStats(MonitorNativeCacheStatsOut* out);
+void MonitorNativeCacheTestSetup(void* sizes, void* query, void* info, void* registry);  // self-test: fakes (nullptr = real)
+bool MonitorNativeCacheTestPreferred(int32_t x, int32_t y, uint32_t* w, uint32_t* h, const uint8_t* modeList = nullptr,
+                                     size_t modeBytes = 0);  // self-test: one look-up
+void MonitorNativeCacheTestHook(void* getMonitorsInfo, void* monitors);  // self-test: the redirected call with a fake GetMonitorsInfo
+size_t MonitorNativeCacheTestEntries();  // self-test: kept answers
+void SampleMonitorRegistry(std::vector<uint8_t>& out);  // menus/monitor_registry.cpp: every monitor device's id + registry values (empty = not all read)
 
 // SeparableSkinAbove4K (trade-off): separable skin scattering while the render is wider than 4K (skin_separable.cpp).
 void SetSeparableSkinAbove4K(bool on);            // once per second from the monitor; live
@@ -2209,6 +2476,62 @@ bool InstallStringTableMemo(bool beforeGameCode);      // its entry detour (star
 void SetStringTableMemo(int mode);                     // live: 0 off, 1 on (lab 2 verify)
 void LogStringTableMemoStats();
 int StringTableMemoTestLogic();                        // self-test: table + hook with a fake GetAssetReference; 0 = pass
+// item_sort_memo.cpp (ItemSortMemo, oldmenufix 2026-12-11, S-051): the container item list sort's condition answers kept per entry
+struct ItemSortMemoSites {
+    uint8_t* function = nullptr;    // Update_Container_Menu_Item_List_Handler (the old engine's container list build)
+    uint8_t* begin = nullptr;       // its call before the first entry (memory emptied)
+    uint8_t* healthNew = nullptr;   // the insertion scan's condition call for the new item
+    uint8_t* healthList = nullptr;  // ... for the list item
+    uint8_t* end = nullptr;         // its call after the clean-up (memory emptied)
+    uint8_t* health = nullptr;      // the condition function both calls reach
+    uint8_t* beginTarget = nullptr;
+    uint8_t* endTarget = nullptr;
+};
+bool ItemSortMemoFind(const GameModule& game, ItemSortMemoSites* out);  // all by byte pattern, in one function (false otherwise)
+bool InstallItemSortMemo(bool beforeGameCode);  // the shared window + two call sites to a thunk (start-up only; late: refused)
+void SetItemSortMemo(int mode);      // live (next list build): 0 off, 1 on (lab 2 verify)
+void LogItemSortMemoStats();
+int ItemSortMemoTestLogic();         // self-test: memory + hooks with a fake condition function; 0 = pass
+void ItemSortMemoBuildBegins(DWORD tid);  // container_list_window.cpp's begin / end, on the build's thread
+void ItemSortMemoBuildEnds();
+// container_list_window.cpp (tilefastbuild 2026-12-11, S-051): the container list build's begin / end calls, shared by
+// ItemSortMemo and ItemTileFast (written once; a nested build or a skipped end closes the window: both keys stock)
+struct ContainerListWindowSites {
+    uint8_t* function = nullptr;     // Update_Container_Menu_Item_List_Handler (exe+0x675C060 in build 19115871)
+    uint8_t* begin = nullptr;        // its call of exe+0x6778B00 (exe+0x675C133)
+    uint8_t* end = nullptr;          // its call of exe+0x6759970 (exe+0x675D20E)
+    uint8_t* beginTarget = nullptr;
+    uint8_t* endTarget = nullptr;
+};
+bool ContainerListWindowFind(const GameModule& game, ContainerListWindowSites* out);
+bool InstallContainerListWindow(bool beforeGameCode);  // once (the second key gets the first one's result); late: refused
+bool ContainerListWindowInstalled();
+uint64_t ContainerListWindowsClosedEarly();
+int ContainerListWindowTestLogic();  // self-test: the nesting policy with fakes; 0 = pass
+// item_tile_fast.cpp (ItemTileFast, tilefastbuild 2026-12-11, S-051): the list build's re-use walk skipped when the list
+// starts empty (L9) and the scroll-bar name search remembered inside one build (L2b)
+struct ItemTileFastSites {
+    uint8_t* listBuild = nullptr;  // the container list build (the window's function)
+    uint8_t* count = nullptr;      // the stale-marking loop's call of has-trait 0xFB8 (exe+0x675C642), one per child at the start
+    uint8_t* hasTrait = nullptr;   // exe+0x66F27F0
+    uint8_t* marker = nullptr;     // the stale mark constant (-99.0f) the walk compares 0xFAA with
+    uint8_t* walk = nullptr;       // the re-use walk's `mov r12,[rax+70h]; test r12,r12` (exe+0x675C85F, 7 bytes)
+    uint8_t* create = nullptr;     // the new-tile call (exe+0x675C94E)
+    uint8_t* tileMaker = nullptr;  // exe+0x675A2F0
+    uint8_t* inst = nullptr;       // its item template call (exe+0x675A41E)
+    uint8_t* instFn = nullptr;     // exe+0x66F9590
+    uint8_t* dfs = nullptr;        // the name look-up's search call (exe+0x66F255A)
+    uint8_t* dfsFn = nullptr;      // exe+0x66F5550
+    uint8_t* lookup = nullptr;     // exe+0x66F2470
+};
+bool ItemTileFastFind(const GameModule& game, ItemTileFastSites* out);  // all by byte pattern, cross-checked (false otherwise)
+bool InstallItemTileFast(bool beforeGameCode);  // the shared window + four sites (start-up only; late: refused)
+void SetItemTileFast(int mode);       // live (next list build): 0 off, 1 on (lab 2 verify)
+void LogItemTileFastStats();
+void ItemTileFastBuildBegins(DWORD tid);
+void ItemTileFastBuildEnds();
+int ItemTileFastTestLogic();          // self-test: a fake tile tree, every look-up against the game's search re-written; 0 = pass
+int ItemTileFastTestThunks();         // self-test: the two machine-code thunks run on real memory; 0 = pass
 // water_rebuild_skip.cpp (WaterRebuildSkip, waterskip 2026-11-25, S-039): the visibility callback's needless water-mesh rebuilds
 struct WaterRebuildSkipSites {
     uint8_t* notify = nullptr;   // UWaterSubsystem::NotifyWaterVisibilityChangedInternal (detoured)
@@ -2338,6 +2661,8 @@ uint64_t RigTraceTestVerified(uint64_t* diff);                    // self-test o
 bool InstallPerceptionLosPrefetch(bool beforeGameCode, int threads, bool ignoreCache);  // start-up only
 void SetPerceptionLosPrefetch(int mode, int minJobs, bool helpersAllowed, bool overlap, bool ignoreCache, bool crossRound);  // live
 void PerceptionLosTestSetCross(bool on, uint64_t (*frameFn)());                   // self-test only
+int PerceptionLosTestSchedCount();                                                // self-test only
+void PerceptionLosTestFlipCross(bool on);                                         // self-test only
 void PerceptionLosTestCrossCounts(uint64_t* npcs, uint64_t* rounds, uint64_t* served);  // self-test only
 void PerceptionLosTestGatherSites(const GameModule& game, uint32_t* att, uint32_t* child);  // self-test: the NPC gathers' RVAs
 void PerceptionLosTestSetCache(void* fakeAttached, void* fakeChild, void* fakeMalloc, bool on);  // self-test only
@@ -2769,6 +3094,22 @@ size_t ArmsAfterSwimBuildStub(uint8_t* code, void* data, const uint8_t* back, co
                               uint32_t flagOff, uint32_t upOff, uint32_t speedOff);  // the blend stub's bytes (self-test: landing pads)
 size_t ArmsAfterSwimBuildDownStub(uint8_t* code, void* data, const uint8_t* down, uint32_t flagOff);  // the down stub's bytes
 bool ArmsAfterSwimInstalledInfo(uint8_t** site, uint8_t** stub, uint8_t** downJbe);
+// guards/scene_clock_carry.cpp (SceneClockCarry, S-116, GitHub #66): the old engine's float32 scene clock (T += dt at two
+// sites of its world update) is advanced in double precision from 2^17 s on (21-byte calls to a stub), so dt is no longer
+// rounded away on long saves (doors stuck after ~145 h of in-world time).
+struct GameModule;
+struct SceneClockCarryInfo {
+    uint8_t* sites[2] = {};     // movss xmm1,[T]; addss xmm1,xmm8; movss [T],xmm1 (21 bytes each; patched to call + nops)
+    float* t = nullptr;         // the clock (a .data global)
+    uint8_t* saveLoad[2] = {};  // mov r8d,4; lea rdx,[T]; call: the TES block's load read and save write (in address order)
+    size_t siteMatches = 0, saveLoadMatches = 0;
+};
+bool InstallSceneClockCarry(bool beforeGameCode);  // start-up only (installed off; SetSceneClockCarry switches it)
+void SetSceneClockCarry(bool on);                  // live: off = the game's own add, bit for bit
+void LogSceneClockCarryStats();                    // one line when the clock was taken from the game's value (load, reset)
+bool SceneClockCarryDiscover(const GameModule& game, SceneClockCarryInfo* out);  // self-test (no writes)
+size_t SceneClockCarryBuildStub(uint8_t* code, void* data, float* t);  // a site's stub (131 bytes; called, ends in ret)
+bool SceneClockCarryInstalledInfo(uint8_t** sites, uint8_t** stub, float** t, void** data);
 // guards/compass_heading.cpp (CompassMountedHeadingFix, S-105): mounted in third person, the HUD compass's heading is taken
 // from the camera at the moment the controller sets the compass offset (the game mixes the old engine's horse heading with
 // the Unreal horse's yaw, two samples of a turning horse: the compass shook).
@@ -3421,6 +3762,20 @@ struct FrameFenceInfoOut {
 };
 bool FrameFenceInfo(FrameFenceInfoOut* out);
 void FrameFenceTestFakes(void* fakeThreadFence, void* fakeRecycle);  // self-test only
+// FrameGenOffRaceFix's late "on" check (S-076): an RHI thread fence on the immediate command list, queued on the render thread
+bool FindImmediateCommandList();               // pattern only (needs FindFrameFence's RHIThreadFence); logs once when not found
+uint8_t* ImmediateCommandListForTest();        // self-test: the list found (nullptr = none)
+size_t ImmediateCommandListSitesForTest();     // self-test: engine calls that agree on it (4 in build 19115871)
+void ImmediateCommandListOffsetsForTest(uint32_t* top, uint32_t* end);  // self-test: memory stack top / end (BeginFrame's, +0x98 / +0xA0)
+void ImmediateCommandListTestSet(uint8_t* list);  // self-test: use this list (not checked yet)
+// the list from the lea rcx,[list] of each engine call of RHIThreadFence: >= 2 must agree, none differ (why: the reason if not)
+uint8_t* PickImmediateCommandList(uint8_t* const* targets, size_t n, size_t* agreeing, const char** why);
+// 1: a command list's memory stack (readable, top <= end, writable heap); 0: empty (top = end = null, no proof yet); -1: not one
+int ImmediateCommandListPlausible(const uint8_t* list, uint32_t topOff, uint32_t endOff, const char** why);
+bool ImmediateFenceUnavailable();              // the list failed its check: no fence is queued (logged once)
+void* QueueImmediateFence();                   // render thread: RHIThreadFence(false) on the immediate list once checked; its event (one reference) or nullptr
+bool FenceEventDone(void* ev);                 // the RHI thread has run that fence (nullptr = done)
+void FenceEventRelease(void* ev);              // drops the reference QueueImmediateFence returned
 void SetRdgUseFrameFence(bool use);            // parallel_translate.cpp: [Fixes] RdgFrameFence
 // memory_monitor.cpp (the GPU crash report and MemoryRelief MemoryRelief)
 bool InstallGpuCrashReport();         // a vectored exception handler (UE's GPU-crash exception 0x8000); safe at any time
@@ -3520,6 +3875,34 @@ struct SharedGpuHost {
     bool ramInstalled = false;  // ramMB is the installed RAM (GetPhysicallyInstalledSystemMemory), not Windows' total
 };
 SharedGpuHost SharedGpuHostFacts();
+// Under Wine: ntdll's wine_get_version (the Wine version) and wine_get_host_version (the OS Wine runs on: sysname "Linux" =
+// Proton / Steam Deck, "Darwin" = macOS = CrossOver). hostKnown = the export answered with a non-empty sysname.
+struct WineHostInfo {
+    bool wine = false;
+    bool hostKnown = false;
+    char version[32] = {};
+    char sysname[32] = {};
+    char release[64] = {};
+};
+WineHostInfo WineHostFacts();  // asked once from the real ntdll
+// The same read from export addresses (nullptr = not exported; self-test: fakes). Never throws.
+WineHostInfo ReadWineHost(const void* wineGetVersion, const void* wineGetHostVersion);
+// RdgSubmitBatchMacOff's rule (S-128): true = RdgSubmitBatch acts as 0. Key 0 never; not Wine never (Windows);
+// Wine on "Darwin" or with an unknown host yes; Wine on "Linux" (Proton) or any other known host no.
+bool RdgSubmitBatchOffOnHost(int macOffKey, const WineHostInfo& host);
+// The start-up "[host]" line (core/host_info.cpp): Windows version, or under Wine the Wine version, host OS and route.
+struct HostEnv {
+    bool proton = false;       // STEAM_COMPAT_TOOL_PATHS / STEAM_COMPAT_DATA_PATH / PROTON_VERSION set
+    bool crossover = false;    // CX_ROOT / CX_BOTTLE set
+    bool steamDeck = false;    // SteamDeck=1
+    char protonName[48] = {};  // the Proton folder's or version's name only ("Proton 9.0", "GE-Proton9-20"); never a path
+};
+HostEnv ReadHostEnv();
+void HostPlainText(const char* text, char* out, size_t size);  // printable ASCII kept, the rest "?", at most size-1 long
+void HostNameTail(const char* text, char* out, size_t size);  // last path component if it is only name characters, else ""
+void HostWindowsVersion(unsigned* major, unsigned* minor, unsigned* build);  // ntdll RtlGetVersion
+void FormatHostLine(const WineHostInfo& h, unsigned osMajor, unsigned osMinor, unsigned osBuild, const HostEnv& env, char* out, size_t size);
+int RdgSubmitBatchEffective(int configured, bool hostOff);  // 0 when hostOff, else the configured value
 constexpr uint64_t kSharedGpuMaxRamMB = 20 * 1024;  // automatic mode only under this: 16 GB devices, not 24 GB+
 // SharedMemoryGpu's rule: 0 never, 1 always, 2 (automatic) when the GPU is UMA, not under Wine, RAM known and under 20 GB.
 bool SharedMemoryGpuWanted(int mode, GpuMemoryKind kind, bool wine, uint64_t ramMB);
@@ -3572,6 +3955,18 @@ int SaveThumbTestDeliverOrder(const bool* save, int n, int* order);  // self-tes
 bool InstallSaveRefIdIndex(bool beforeGameCode);  // start-up only (SaveGame entry, two lookup blocks)
 void SetSaveRefIdIndex(int mode, bool timers);    // live: 0 linear (the game's), 1 index, 2 index + verify
 void LogSaveRefIdStats();
+// saves/save_data_bulk.cpp (SaveDataBulk): the save-data objects' Serialize call reserves the writer's array to the previous
+// save's size and the proxy archive's FName writer reuses the bytes of a name already written in this save (same bytes)
+bool InstallSaveDataBulk(bool beforeGameCode);  // start-up only (the Serialize call site, the FName writer's vtable slot)
+void SetSaveDataBulk(int mode, bool timers);    // live: 0 the game's way, 1 on, 2 (lab) on + verify against the game's way
+void LogSaveDataBulkStats();
+void SaveDataBulkTestSetup(void* writerVtable, void* nameOrig, void* resizeTo);  // self-test only
+void SaveDataBulkTestCall(void* obj, void* proxy, int mode);                       // self-test only
+void* SaveDataBulkTestNameHook();                                                  // self-test only
+bool SaveDataBulkTestBroken();                                                     // self-test only
+uint8_t* SaveDataBulkTestSite();                                                   // self-test only
+void SaveDataBulkTestPeek(uint64_t& objects, uint64_t& hits, size_t& sizes);     // self-test only
+void SaveDataBulkTestNewSave();                                                    // self-test only
 void SaveRefIdTestSetup(void* append, int mode);                       // self-test only
 uint64_t SaveRefIdTestCall(void* saveLoad, uint32_t id, bool inSave);  // self-test only
 void SaveRefIdTestNewSave();                                            // self-test only
@@ -3986,6 +4381,16 @@ void StartPluginPrefetch(int key);  // start-up (both routes); starts a thread t
 void PluginPrefetchParse(const char* text, size_t len, std::vector<std::wstring>* out);  // Plugins.txt -> plain names
 std::wstring PluginPrefetchDataDir(const std::wstring& exePath, const wchar_t* literal);   // "" when it does not fit
 bool PluginPrefetchFindLiteral(const GameModule& game);  // the game's L"Dev/ObvData/Data/Plugins.txt" in .rdata
+// menus/menu_file_prefetch.cpp (MenuFilePrefetch, s050first; S-050 / S-051): the loose menu files read once at start-up
+struct MenuFilePrefetchResult {
+    int files = 0;
+    uint64_t bytes = 0;
+    double slowestMs = 0;
+    std::wstring slowest;
+};
+void StartMenuFilePrefetch(int key);  // start-up (both routes); starts a thread that exits when done
+std::wstring MenuFilePrefetchDir(const std::wstring& exePath, const wchar_t* literal);  // <data folder>\Menus; "" when it does not fit
+void MenuFilePrefetchRun(const std::wstring& dir, MenuFilePrefetchResult* r);  // the thread's work, synchronous (self-test)
 // loading/reset_loaders.cpp (ResetLoadersNoFlush; Epic UE 5.4.0 0d790f0ba5): no flush for a package without a linker
 bool InstallResetLoadersNoFlush(bool beforeGameCode, bool key);  // start-up only (key on; lab: always)
 void SetResetLoadersNoFlush(bool on);                   // monitor thread (live once installed)
@@ -4038,7 +4443,15 @@ uint8_t* MenuLoadKeepFindTryLoad(const GameModule& game);  // self-test: FSoftOb
 uint8_t* MenuLoadKeepFindLoopCall(const GameModule& game);  // the exe+0x491ED70 loop's LoadSynchronous call (fix1126)
 int MenuLoadKeepTestLogic();                     // self-test: class names, root / cluster / cap / unroot logic with a fake GUObjectArray
 bool InstallMapPopupSpread(bool beforeGameCode, int mode, bool pacingHooked);  // start-up only (native tables before registration)
-void SetMapPopupSpread(int mode);                 // live once installed: 0, 1 drop, 4 reuse, 5 both
+void SetMapPopupSpread(int mode);                 // live once installed: 0, 1 drop, 4 reuse, 5 both, + 16 once (with 4)
+void SetMapOnceShapeGuard(int on);               // lab maponce: 0 = ignore the hover Blueprint shape check
+void SetMapIconKeep(int mode);                    // MapIconKeep: 0 off, 1 on (install at start-up when != 0; a change applies at a frame end)
+int MapIconKeepMode(int raw);                     // the ini value -> internal mode (public: 0 / 21; lab bits, see map_spread.cpp)
+int MapIconKeepTestLogic();                       // self-test: keep / hand-out / drop on fakes (0 = passed)
+const char* MapIconKeepTestFind(const GameModule& game, uint8_t** rename, uint8_t** site, uint8_t** destructRet);  // self-test
+const char* MapIconKeepTestSlateFind(const GameModule& game, int* gc, int* sync, int* rebuilt, int* destruct, int* wobj);  // self-test
+uint8_t* MapIconKeepTestAddFind(const GameModule& game, uint8_t* createSite, int* canvasOff);  // self-test
+void SetMapOnceQuiet(int mask);                   // lab maponce: bit 16's quiet readers (-1 = the built-in set)
 void MapPopupSpreadFrameEnd(uint64_t frame);      // GT, NpcCreationPacing's frame end
 void MapPopupSpreadPairing(bool begin);           // GT, NpcCreationPacing's FrameRun: its main pairing run begins / ended
 void MapPopupSpreadPostTick();                    // GT, NpcCreationPacing's post-actor-tick end call
@@ -4100,6 +4513,31 @@ uint32_t GpuMenuShotServiceArm(int job, uint64_t weak, int32_t adj, void* weakGe
 void GpuMenuShotSetHandlers(int job, const uint64_t* weak, const int32_t* adj, int n);  // GT: the checked backdrop handlers (fallback)
 void GpuMenuShotServicePixels(uint32_t gen, uint32_t* pixels, int32_t w, int32_t h);  // helper thread: the read-back picture (ownership passes)
 void GpuMenuShotGameThreadFrame();              // GT, every frame (menu_open_flash.cpp's ProcessScreenShots hook)
+// menu_gpu_warm.cpp (MenuGpuWarm, S-108): the card kept busy while a player menu closes (needs MenuOpenFlashFix's hooks)
+constexpr int kMenuGpuWarmSignals = 6;          // close signals: player menu, pause menu, legacy CloseMenu (lab stamp), close press,
+                                                 // container exit, book close
+struct GameModule;
+bool MenuGpuWarmDiscover(const GameModule& game, uint8_t** closeAto, uint8_t** closePause, uint8_t** legacyClose);
+bool InstallMenuGpuWarm(bool beforeGameCode, bool perFrameHook);  // start-up (two function entries -> counting stubs)
+void SetMenuGpuWarm(int mode, int signalMask);  // monitor thread, live: 0 off, 1 whole menu (rests), 2 (lab) close signal, 3 close press
+void MenuGpuWarmMenuOpened();                   // GT: RequestCapture (a player menu with the preview box opened)
+void MenuGpuWarmGameThreadFrame();              // GT, every frame, after the frame's scene was sent
+void LogMenuGpuWarmStats();
+size_t MenuGpuWarmTestBuildStub(uint8_t* out, volatile uint64_t* counter, const uint8_t* moved, size_t movedLen, const void* resume);
+bool MenuGpuWarmTestPatch(uint8_t* fn, size_t patchLen, const uint8_t* moved, size_t movedLen, const void* resume,
+                          volatile uint64_t* counter, uint8_t* stubMem);
+void MenuGpuWarmTestSetup(void* fakeCvar);      // self-test: a fake IConsoleVariable, the state machine reset
+void MenuGpuWarmTestStep(int64_t nowUs, int state, int named, const uint64_t* sig, uint64_t input, uint32_t boxOpens, float gpuMs,
+                         int key, uint32_t mask);
+// self-test: fn != null patches fn's 7-byte entry with the input stub (close name closeName) and returns the stub's size;
+// fn == null reads the stub's press and input counters
+size_t MenuGpuWarmTestPressPatch(uint8_t* fn, uint8_t* stubMem, uint64_t closeName, uint64_t* press, uint64_t* input);
+uint8_t* MenuGpuWarmTestFindActionEvent(const GameModule& game);
+void MenuGpuWarmTestFindHandlers(const GameModule& game, uint8_t** exitH, uint8_t** bookH);
+uint64_t MenuGpuWarmTestRests();
+bool MenuGpuWarmTestWarm();
+void MenuGpuWarmTestCounts(uint64_t* closes, uint64_t* warmed, uint64_t* gated, uint64_t* aborted, uint64_t* leftAlone);
+void MenuGpuWarmTestReset();
 bool GpuMenuShotSkipping();                     // GT: inside the service call with a placeholder (menu_hdr_background.cpp)
 void* GpuMenuShotMarker(int job);
 void* GpuMenuShotProbeMarker();
@@ -4305,13 +4743,17 @@ struct RamSet;
 int StagingFront(void** list, int len, const RamSet& set);  // self-test
 bool StagingTestPartition();  // self-test: the set + partition on a fake list
 bool StagingTestProbe();      // self-test: the probe on a fake pool (hide above the floor with a free video-memory page, fences restored)
+int StagingBack(void** list, int len, const RamSet& set);  // self-test: LoadStagingRamGiveBack's partition (ours last)
+bool StagingTestGiveBack(char* why, size_t whyLen);  // self-test: 22 staging pages on a simulated pool, tight / not, screen / play
+void SetLoadStagingRamGiveBack(bool on, int tightFloor);  // monitor thread, live: LoadStagingRamGiveBack (tightFloor = UploadPagesToKeep)
 bool UploadPageAheadInstalled();
 bool UploadPagePreGrowReady();  // probe + OPF-PoolAhead work item installed
 uint32_t UploadPageAheadTestFenceOff();  // self-test
 void SetUploadPagePreGrow(bool on, int target, int quietMs, bool stats, bool tight);  // monitor thread, live
 int UploadPagePreGrowFloor(bool on, bool tight, int keepPages, int target);  // the page floor UploadMemoryKeep keeps
 bool UploadPagePreGrowDecide(bool on, int keptPages, int minPages, int target, int poolNum, int loading, bool tight, uint64_t sinceCreateMs,
-                             uint64_t sinceMadeMs, uint32_t quietMs, uint32_t* retryMs, int* why);  // self-test
+                             uint64_t sinceMadeMs, uint32_t quietMs, uint32_t* retryMs, int* why,
+                             int replaceUpTo = 0);  // self-test; replaceUpTo: LoadStagingRamGiveBack's tight floor while our pages are in the list
 uint64_t UploadPageLastCreateQpc();  // QPC of the last page the game made on demand (0 = none seen, or not installed)
 void LogUploadPageStats();
 extern "C" void* UploadPageRequestHook(void* pool);  // self-test: the probe

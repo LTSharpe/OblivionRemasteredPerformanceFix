@@ -25,6 +25,15 @@
 // length is never changed; fences are restored by page pointer. UploadPagePreGrow counts only video-memory pages against its
 // floor, so it makes the video-memory pages play needs on its own thread, outside the allocator's lock. The key stands down
 // while the OS-cache or shared-memory relief is active (system memory short; review S3).
+// LoadStagingRamGiveBack (s126build 2026-12-08, S-126; public default 0 until a release): the rule above needs the list above the
+// floor, and while video memory is tight (an 8 GB card after most loads) the floor is UploadPagesToKeep (24) and pre-grow stops,
+// so ~22 of ours stayed in a list of ~24 for the session and served most of play's uploads from system memory (findings
+// loadpeak2, s126repro). With the key, in play while tight and ours in the list: pre-grow makes the video-memory pages that
+// replace them (counted without ours as always, up to UploadPagesToKeep = what the game keeps when tight with LoadStagingRam off),
+// and while the list is at or below the floor ours go to its back, so the scan serves a free video-memory page first (order only,
+// nothing hidden: the scan never makes a page it would not make anyway). Once the list is above the floor the rule above gives
+// them back one a frame. Behind a loading screen and when not tight nothing changes. upload_page_ahead.cpp (StagingBack,
+// ReplaceUpTo; self-test StagingTestGiveBack).
 // Needs UploadPagePreGrow (its probe and floor); without it the key does nothing (one log line).
 // Identical results: the bytes the game writes into a page and copies out of it are the same; which page (and where it lives)
 // differs, nothing drawn or simulated depends on that. Cost: the GPU's copies of a load's data read system memory (about

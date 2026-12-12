@@ -9,6 +9,14 @@
     "description": "The default, quiet: 854x480 window, no upscaler (TAA at 100%), ray tracing on, no frame generation. CPU-bound with little GPU load (fan noise) while you work on the PC",
     "res": "854x480", "mode": "windowed", "upscaler": "none", "scale": 100, "fg": 0, "rt": 1
   },
+  "small-32x9": {
+    "description": "Lab (benchaspect, 2026-12-10): the small profile with a 32:9 window, to check the spectator camera on non-16:9 screens",
+    "res": "1280x360", "mode": "windowed", "upscaler": "none", "scale": 100, "fg": 0, "rt": 1
+  },
+  "small-21x9": {
+    "description": "Lab (benchaspect, 2026-12-10): the small profile with a 21:9 window, to check the spectator camera on non-16:9 screens",
+    "res": "1120x480", "mode": "windowed", "upscaler": "none", "scale": 100, "fg": 0, "rt": 1
+  },
   "small-fg": {
     "description": "Quiet, with FSR and frame generation (2026-10-06, alt-tab fix): 854x480 window, FSR performance (render 427x240), frame generation on, ray tracing on",
     "res": "854x480", "mode": "windowed", "upscaler": "fsr", "fsrQuality": 3, "fg": 1, "rt": 1

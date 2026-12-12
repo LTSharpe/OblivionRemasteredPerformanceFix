@@ -55,7 +55,7 @@ body:
     attributes:
       label: Fix version
       description: First line of `OblivionPerfFix.log`, or the version in the summary.
-      placeholder: 2.0.0
+      placeholder: 2.0.1
     validations:
       required: true
   - type: textarea

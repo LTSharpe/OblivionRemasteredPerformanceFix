@@ -1021,7 +1021,12 @@ void Verdict(const uint64_t* pc, int depth, bool fault, const char* rtNote = nul
         Out("verdict: %s inside OblivionPerfFix code%s%s%s\n", where, inStub ? " (a hook stub of " : route ? " (reached through the hook of " : "",
             inStub || route ? (route ? route : "?") : "", inStub || route ? ")" : "");
     else if (opfOnStack)
-        Out("verdict: OblivionPerfFix code on the stack (hook of %s), %s elsewhere\n", route ? route : "no named key", fault ? "the fault" : "the thread waits");
+    {
+        if (route)
+            Out("verdict: OblivionPerfFix code on the stack (hook of %s), %s elsewhere\n", route, fault ? "the fault" : "the thread waits");
+        else
+            Out("verdict: OblivionPerfFix pass-through frame (the game's own call goes through our hook, no key involved), %s elsewhere\n", fault ? "the fault" : "the thread waits");
+    }
     else if (rtNote && rtCausal)
         Out("verdict: no OblivionPerfFix code on the game thread; it waits for the render thread (next line)\n");
     else
@@ -1095,7 +1100,13 @@ bool RenderThreadNote(char* out, size_t cap, const uint64_t* pc, int depth, uint
         add("; inside AMD's frame generation configure (ffxConfigure, the game's frame generation %s from %s) for %.1f s, passed on by "
             "OblivionPerfFix's ffxConfigure redirection (FrameGenPacingTuning, FrameGenOffRaceFix %s)",
             on ? "\"on\"" : "\"off\"", f, nowQpc > since ? QSec(static_cast<int64_t>(nowQpc - since)) : 0.0,
-            FrameGenOffRaceFixOn() ? "on" : "off");
+            !FrameGenOffRaceFixOn()           ? "off"
+            : FrameGenOffRaceFixMode() != 2   ? "1"
+            : FrameGenLateOnCheckAvailable()  ? "2"
+                                              : "2 (late check unavailable: acts as 1)");
+        // S-076 (fgrace3): what came before it tells an "off" stuck after a late "on" from one stuck alone
+        char ring[1024];
+        if (FrameGenConfigureRingText(ring, sizeof ring, nowQpc, true)) add("\n%s", ring);
     } else if (ours >= 0) {
         FrameShort(pc[ours], f, sizeof f);
         add("; OblivionPerfFix code on its stack (%s%s%s)", f, route ? ", hook of " : "", route ? route : "");
@@ -2124,7 +2135,7 @@ void WriteHang(int stage, double openS, uint64_t frame, uint64_t rt0, uint64_t p
         }
         static const uint64_t none[1] = {0};
         // S-076: the render thread, when the game thread waits on it (no render frame begun during this game frame)
-        char rtNote[512] = "";
+        char rtNote[2048] = "";
         bool rtCausal = false;
         if (stage != 3) {
             const Row* rr = nullptr;
@@ -2152,6 +2163,10 @@ void WriteHang(int stage, double openS, uint64_t frame, uint64_t rt0, uint64_t p
     if (rtLast) Out("render thread: %llu frames begun since this frame began, the last %.2f s ago\n", static_cast<unsigned long long>(rt - rt0),
                     QSec(static_cast<int64_t>(now - rtLast)));
     else Out("render thread: frames not counted (the frame fence's hook is off)\n");
+    {  // S-076 (fgrace3): the last frame generation configures our ffxConfigure redirection saw
+        char ring[2560];
+        if (const size_t len = FrameGenConfigureRingText(ring, sizeof ring, now, false)) OutRaw(ring, len);
+    }
     const uint64_t pf = g_pacingLast.load();
     if (pf) Out("NpcCreationPacing frames: %llu since this frame began, the last %.2f s ago\n",
                 static_cast<unsigned long long>(g_pacingFrames.load() - pacing0), QSec(static_cast<int64_t>(now - pf)));

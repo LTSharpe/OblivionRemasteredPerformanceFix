@@ -128,7 +128,7 @@ we expect those rows to be unchanged or better now; we have not re-measured them
 | OBSE64, or another mod that already uses `version.dll` (some upscaler mods do) | don't overwrite that `version.dll`: download `OblivionPerfFix-<version>-OBSE.zip` instead and extract it into the game folder. It puts `OblivionPerfFix.dll` and its ini into `OblivionRemastered\Binaries\Win64\OBSE\Plugins\`, where OBSE64 loads it. The fixes work there as with `version.dll`, with a few exceptions ([which ones](#obse64-route-what-stays-off)); the log says so for each. If both are installed, the fix loads once |
 | Xbox / PC Game Pass (experimental) | download `OblivionPerfFix-<version>-GamePass.zip`; its files go into `OblivionRemastered\Binaries\WinGDK\` in the game's folder (usually `C:\XboxGames\The Elder Scrolls IV - Oblivion Remastered\`). Reported working by a few players; less tested than Steam: the log says which fixes found their code, and no log at all usually means it didn't load. A [test report](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/new/choose) helps everyone |
 | Steam Deck / Linux (one Linux report so far; Steam Deck untested) | as for Steam, then add `WINEDLLOVERRIDES="version=n,b" %command%` to the game's launch options |
-| Mac (CrossOver) (one report so far) | as for Steam, then in CrossOver open the bottle's **Wine Configuration**, tab **Libraries**: add `version` and set it to **Native then Builtin**. Without this, Wine uses its own `version.dll`, so the fix doesn't load and no log appears |
+| Mac (CrossOver) (two reports so far) | as for Steam, then in CrossOver open the bottle's **Wine Configuration**, tab **Libraries**: add `version` and set it to **Native then Builtin**. Without this, Wine uses its own `version.dll`, so the fix doesn't load and no log appears. One report of full-screen colour flashes (violet, white, rainbow) in some places was cured by `RdgSubmitBatch=0`; `RdgSubmitBatchMacOff=1` does that by itself on a Mac |
 
 **Check where the files landed** (a mod manager can put them in the wrong folder):
 
@@ -137,6 +137,8 @@ we expect those rows to be unchanged or better now; we have not re-measured them
 | `OblivionPerfFix-<version>.zip` | `version.dll`, `OblivionPerfFix.ini` | `OblivionRemastered\Binaries\Win64\`, next to `OblivionRemastered-Win64-Shipping.exe`. Not in `OBSE\Plugins`: the game never loads a `version.dll` from there |
 | `OblivionPerfFix-<version>-OBSE.zip` | `OblivionPerfFix.dll`, `OblivionPerfFix.ini` | `OblivionRemastered\Binaries\Win64\OBSE\Plugins\` |
 | `OblivionPerfFix-<version>-GamePass.zip` | `version.dll`, `OblivionPerfFix.ini` | `OblivionRemastered\Binaries\WinGDK\` |
+
+**Updating from an older version:** extract the new zip over the old files and let it replace `OblivionPerfFix.ini`. An old ini still works: keys it does not have take their defaults, but the values it has stay, including any you changed by hand. If you changed keys by hand, compare them with the new ini or start from the new one. With the OBSE version, the files are in `OBSE\Plugins`.
 
 The log, `OblivionPerfFix.log`, appears next to the DLL at the first start. No log usually means the fix was not loaded,
 but not always:
@@ -361,7 +363,7 @@ folder.
 
 **Game not in a Steam library** (a copy elsewhere)? Since 1.2.3 the benchmark starts it directly: set the environment
 variable `OBLIVION_GAME_DIR` to the game's folder (the one with `OblivionRemastered\` in it) before you start the kit
-(pull request #19 by cgisquet). A Steam install keeps its Steam launch.
+(pull request #19 by cgisquet). A Steam install keeps its Steam launch. If the copy has a `steam_api64.dll` but is not the one Steam starts (a second, separately modded copy next to the Steam one, for example), also set `OBLIVION_LAUNCH_METHOD` to `Direct` (with `OBLIVION_GAME_DIR`; the copy must start without Steam).
 
 "Stock" means the DLL is loaded with every fix switched off, so the game's own code runs, except the fix for the
 game's frame-cap bug (`FrameRateLimitAtStart`: with frame generation on, the game forgets the frame-rate limit you saved
@@ -410,7 +412,9 @@ to itself (at most 10 MB), opens the folder with the zip selected, and **copies 
    or a Nexus message. Only when asked; the summary is enough to start with.
 
 If the game has not crashed yet (you only want to report a problem), the summary holds your set-up instead: mod version,
-game build, processor, graphics card and the other DLLs the game loaded (OptiScaler, ReShade and the like).
+game build, processor, graphics card and the other DLLs the game loaded (OptiScaler, ReShade and the like). The first
+lines of `OblivionPerfFix.log` also say how the game runs: a `[host]` line with your Windows version, or on a Mac or Linux
+the Wine version, the system under it (Darwin or Linux) and Proton or CrossOver. It has names and versions only, no folder paths.
 
 What is in the zip:
 
@@ -493,7 +497,7 @@ with the count where we have one. Thin rows say **please report**: a
 | Frame generation | FSR frame generation and DLSS frame generation (2x to 4x) reported fine. `FrameGenAsyncCompute` was measured on an AMD card only: if FSR frame generation looks or paces worse on another card, set it to 0 and tell us |
 | Xbox / PC Game Pass version | works in three reports (for example [#4](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/4), and [#13](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/13): 92 -> 112 fps on an RTX 5080); one crash report without a log. Still less tested than Steam |
 | Handhelds | ROG Xbox Ally X: works (a few reports, stutter much reduced). ROG Ally (16 GB): one report of whole-device freezes with 1.2.1 (cause not proven). Since 1.2.4, on Windows handhelds and PCs whose graphics use the PC's RAM (integrated graphics, APUs) with under 20 GB of RAM (16 GB devices such as the ROG Ally, Legion Go or MSI Claw), the memory-keeping fixes act as the game by themselves (`SharedMemoryGpu=2`; the log says what it found). The 24 GB Ally X keeps every fix; `SharedMemoryGpu=1` gives it the shared-memory mode too (try it if it freezes), `0` keeps every fix on a 16 GB device. Legion Go: one report of stutter at start-up. Steam Deck: untested, **please report** |
-| Linux (Proton), Mac (CrossOver) | one report: works on CachyOS with the Windows files. Mac (CrossOver): one report, it loads once `version` is set to Native then Builtin in the bottle's Wine configuration (see [Install](#install-two-minutes)). `SharedMemoryGpu` leaves Proton, CrossOver and Wine alone (Linux and macOS handle low memory their own way) |
+| Linux (Proton), Mac (CrossOver) | one report: works on CachyOS with the Windows files. Mac (CrossOver): one report, it loads once `version` is set to Native then Builtin in the bottle's Wine configuration (see [Install](#install-two-minutes)). `SharedMemoryGpu` leaves Proton, CrossOver and Wine alone (Linux and macOS handle low memory their own way). The first lines of `OblivionPerfFix.log` say how the game runs (a `[host]` line: Wine version, Darwin or Linux, Proton or CrossOver); please include them in a report |
 | Windows 10 | should work (nothing in the fix needs Windows 11); no report yet |
 | VR (UEVR) | works ([#12](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/12)), with the `version.dll` and the OBSE64 route |
 | UE4SS, OBSE64 | compatible; the OBSE64 route works in several reports |

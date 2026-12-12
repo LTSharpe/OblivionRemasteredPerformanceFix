@@ -245,6 +245,7 @@ void Arm()
 void RequestCaptureHook(void* self)
 {
     if (g_enabled.load(std::memory_order_relaxed)) Arm();
+    MenuGpuWarmMenuOpened();  // MenuGpuWarm: a player menu with the preview box opened
     g_requestOrig(self);
 }
 
@@ -257,6 +258,7 @@ bool ProcessShotsHook(void* self, void* viewport)
         g_lastShotsQpc.store(Qpc(), std::memory_order_relaxed);
         g_shotsCalls.fetch_add(1, std::memory_order_relaxed);
         Restore(g_restoredByFrame);  // after this frame's scene went to the render thread
+        MenuGpuWarmGameThreadFrame();  // MenuGpuWarm: after this frame's scene went to the render thread
     }
     return r;
 }

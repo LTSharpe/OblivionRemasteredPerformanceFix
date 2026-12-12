@@ -31,6 +31,45 @@ void ExecOuter(void*, float, int, int, const void*)
 void* g_vtA[2] = {nullptr, reinterpret_cast<void*>(&ExecA)};
 void* g_vtB[2] = {nullptr, reinterpret_cast<void*>(&ExecB)};
 void* g_vtOuter[2] = {nullptr, reinterpret_cast<void*>(&ExecOuter)};
+// S-103 (2026-12-09): ProbeKind on tick functions whose target (FTickFunction + 0x28) is not a readable UObject. Three kinds (a kind =
+// the exec function): (0) an unmapped pointer, (1) a small integer, (2) a mapped fake object whose class pointer is unmapped.
+// Each must answer "no class" without an access violation on this thread; the old unchecked reads are shown to fault.
+int g_badRuns = 0;
+template<int N> void ExecBad(void*, float, int, int, const void*) { ++g_badRuns; }
+void* g_vtBad[3][2] = {{nullptr, reinterpret_cast<void*>(&ExecBad<0>)}, {nullptr, reinterpret_cast<void*>(&ExecBad<1>)},
+                       {nullptr, reinterpret_cast<void*>(&ExecBad<2>)}};
+FakeTf g_tfBad[3]{};
+uint8_t* g_badBase = nullptr;
+FakeObj* g_badObj = nullptr;
+bool g_badPending = false;
+int g_badAvs = -1;
+void BadProbes()
+{
+    npool::g_thread = GetCurrentThreadId();
+    npool::g_avs = 0;
+    void* const h = AddVectoredExceptionHandler(1, &npool::CountAv);
+    for (int rep = 0; rep < 2; ++rep)  // the second pass: the kinds are cached (state 2), nothing is read
+        for (auto& tf : g_tfBad) g_hook(&tf, 0.016f, 0, 0, nullptr);
+    RemoveVectoredExceptionHandler(h);
+    g_badAvs = npool::g_avs;
+}
+// what the old ProbeKind reads did on each kind: how many fault (caught)
+int OldReadsFault()
+{
+    int n = 0;
+    for (auto& tf : g_tfBad) {
+        __try {
+            const uint8_t* const o = static_cast<const uint8_t*>(tf.target);
+            const uint8_t* const c = *reinterpret_cast<const uint8_t* const volatile*>(o + 0x10);
+            static volatile uint8_t sink;
+            if (c) sink = *reinterpret_cast<const volatile uint8_t*>(c + 0x10);  // kind 2: the class's class is unmapped
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            ++n;
+        }
+    }
+    return n;
+}
+
 int g_ticksPerRelease = 0;
 void FakeTg(void*, int group, uint8_t)
 {
@@ -38,6 +77,10 @@ void FakeTg(void*, int group, uint8_t)
         for (int i = 0; i < g_ticksPerRelease; ++i) g_hook(&g_tfA, 0.016f, 0, 0, nullptr);
     if (group == 2) g_hook(&g_tfB, 0.016f, 0, 0, nullptr);
     if (group == 3) g_hook(&g_tfOuter, 0.016f, 0, 0, nullptr);
+    if (group == 3 && g_badPending) {
+        g_badPending = false;
+        BadProbes();
+    }
     g_now += 50;  // the release's own time
 }
 void Trivial(void*, float, int, int, const void*) {}
@@ -86,6 +129,21 @@ static void Run(const GameModule& game)
     g_tfA = FakeTf{g_vtA, 0, 0, 0, 1, 0, {}, g_internal, &g_objA};
     g_tfB = FakeTf{g_vtB, 0, 0, 0, 1, 0, {}, g_internal, &g_objB};
     g_tfOuter = FakeTf{g_vtOuter, 0, 0, 0, 1, 0, {}, g_internal, &g_objB};
+
+    // the bad-target kinds (see BadProbes): memory = [0, 1 page) committed (a fake object), [1, 2) reserved only (unmapped)
+    constexpr size_t kPg = 0x1000;
+    g_badBase = static_cast<uint8_t*>(VirtualAlloc(nullptr, 2 * kPg, MEM_RESERVE, PAGE_NOACCESS));
+    int oldFaults = -1;
+    if (g_badBase && VirtualAlloc(g_badBase, kPg, MEM_COMMIT, PAGE_READWRITE)) {
+        uint8_t* const unmapped = g_badBase + kPg + 0x20;
+        g_badObj = reinterpret_cast<FakeObj*>(g_badBase + 0x100);
+        g_badObj->cls = reinterpret_cast<FakeObj*>(unmapped);  // a mapped object with a class pointer that points nowhere
+        g_tfBad[0] = FakeTf{g_vtBad[0], 0, 0, 0, 1, 0, {}, g_internal, unmapped};
+        g_tfBad[1] = FakeTf{g_vtBad[1], 0, 0, 0, 1, 0, {}, g_internal, reinterpret_cast<void*>(0x42)};
+        g_tfBad[2] = FakeTf{g_vtBad[2], 0, 0, 0, 1, 0, {}, g_internal, g_badObj};
+        oldFaults = OldReadsFault();
+        g_badPending = true;
+    }
 
     const wchar_t* const path = L"selftest-ticksplit.csv";
     DeleteFileW(path);
@@ -151,12 +209,19 @@ static void Run(const GameModule& game)
     }
     Check(w.size() >= 4 && cols && seconds < 2.5, "tick split csv: 2-second window rows (W, 30 columns)");
     {
+        char msg[200];
+        sprintf_s(msg, "tick split ProbeKind: 3 non-UObject targets (unmapped, small integer, unmapped class): %d access violations "
+                       "(old reads faulted %d of 3), ticks ran %d of 6", g_badAvs, oldFaults, g_badRuns);
+        Check(g_badAvs == 0 && oldFaults == 3 && g_badRuns == 6, msg);
+        if (g_badBase) VirtualFree(g_badBase, 0, MEM_RELEASE);
+    }
+    {
         const double expectExec = frames * (10 * 0.3 + 0.7 + 0.2 + 0.3) + 60 * 0.3;  // the slow frame has 60 more A
         char msg[200];
         sprintf_s(msg, "tick split W: frames %llu, exec %.1f ms (expected %.1f), calls %llu (expected %llu)",
                   static_cast<unsigned long long>(frames), exec, expectExec, static_cast<unsigned long long>(calls),
-                  static_cast<unsigned long long>(frames * 13 + 60));
-        Check(frames >= 1001 && std::abs(exec - expectExec) < 0.5 && calls == frames * 13 + 60, msg);
+                  static_cast<unsigned long long>(frames * 13 + 60 + 6));
+        Check(frames >= 1001 && std::abs(exec - expectExec) < 0.5 && calls == frames * 13 + 60 + 6, msg);
         sprintf_s(msg, "tick split W: the ledger's TG_PrePhysics %.1f ms = A's ticks + the releases' own 0.05 ms", tg0);
         Check(std::abs(tg0 - (frames * 3.05 + 18.0)) < 0.5, msg);
     }

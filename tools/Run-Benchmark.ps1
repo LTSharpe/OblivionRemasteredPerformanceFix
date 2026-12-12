@@ -159,7 +159,8 @@ function Set-LiveFixIni {
         $list += [pscustomobject]@{ backup = (Join-Path $dir 'OblivionPerfFix.ini'); target = $fixIniPath }
         Save-PendingConfig $list
     }
-    Set-IniValues $fixIniPath 'Fixes' $FixIni
+    # 3 tries, ~200 ms apart: the game's monitor thread or Steam sometimes holds the ini for a moment ("file in use", 2026-12-09)
+    for ($try = 1; $try -le 3; $try++) { try { Set-IniValues $fixIniPath 'Fixes' $FixIni; break } catch { if ($try -eq 3) { throw }; Start-Sleep -Milliseconds 200 } }
     $have = @{}
     $inFixes = $false
     foreach ($l in Read-SharedLines $fixIniPath) {
@@ -865,6 +866,24 @@ function Start-IdleWatcher {
     Set-Content $idlePidFile $p.Id -Encoding ascii
 }
 
+<# Copies the DLL's crash / hang record (OblivionPerfFix-crash.txt: Win64 as version.dll, OBSE\Plugins as an OBSE64
+   plugin) into the attempt's folder and returns note lines: where it was copied from, and its "ended after" line when
+   the hang record says the stalled frame finished by itself (a slow load, not a dead game). #>
+function Save-CrashRecord([string]$win64, [string]$dir) {
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($rel in 'OblivionPerfFix-crash.txt', 'OBSE\Plugins\OblivionPerfFix-crash.txt') {
+        $src = Join-Path $win64 $rel
+        if (-not (Test-Path -LiteralPath $src)) { continue }
+        $to = Join-Path $dir (Split-Path $rel -Leaf)
+        if (Test-Path -LiteralPath $to) { $to = Join-Path $dir ('obse-' + (Split-Path $rel -Leaf)) }
+        if (-not (Copy-SharedFile $src $to)) { $out.Add("could not copy $rel (in use)"); continue }
+        $out.Add("DLL crash record kept: $rel")
+        $ended = @(Read-SharedLines $to | Where-Object { $_ -match 'ended after [0-9.]+ s' } | Select-Object -Last 1)
+        if ($ended.Count -and $ended[0]) { $out.Add("DLL record: $($ended[0].Trim())") }
+    }
+    return $out
+}
+
 <# After a crash, hang or driver timeout: keep the evidence, close what is left on screen, end the game. #>
 function Invoke-Recovery([string]$runDir, [int]$n, [string]$problem, [datetime]$gameStart) {
     $dir = Join-Path $runDir "crash-$n"
@@ -910,6 +929,9 @@ function Invoke-Recovery([string]$runDir, [int]$n, [string]$problem, [datetime]$
     # the DLL log (its [gpucrash] / [crash] blocks): the next game overwrites it
     $fixLog = Join-Path $script:GameWin64 $script:FixLogName
     if ((Test-Path $fixLog) -and -not (Copy-SharedFile $fixLog (Join-Path $dir $script:FixLogName))) { $notes.Add('could not copy the DLL log') }
+    # the DLL's crash / hang record (OblivionPerfFix-crash.txt, next to the DLL or as an OBSE plugin): the next game
+    # overwrites it, so each attempt keeps its own copy (issue #70, reported by MikalaiKryvusha)
+    foreach ($n2 in Save-CrashRecord $script:GameWin64 $dir) { $notes.Add($n2) }
     # close what the failure left on screen (crash reporter, error dialogs, AMD driver pop-ups), then the game
     foreach ($a in [OblvBench.GameWatch]::Dismiss()) { $notes.Add("dismissed: $a"); Step "dismissed: $a" }
     [OblvBench.GameWatch]::Stop()
@@ -1119,7 +1141,9 @@ function Invoke-Session([string]$kind, [string]$runDir, [object[]]$sceneList, [i
         if ($hwnd -eq [IntPtr]::Zero) { $hwnd = $game.MainWindowHandle }
         # next to the DLL: Win64 as version.dll, OBSE\Plugins as an OBSE64 plugin
         $fixLog = @('OblivionPerfFix.log', 'OBSE\Plugins\OblivionPerfFix.log' | ForEach-Object { Join-Path $script:GameWin64 $_ } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1)
-        if ($fixLog) { $session.perfFixLog = @(Read-SharedLines $fixLog | Select-Object -First 20) }
+        # the log's first lines: its PluginPrefetch line names the game folder, which a result must not carry (issue #70,
+        # reported by MikalaiKryvusha): paths of this PC become placeholders here, before they reach result.json
+        if ($fixLog) { $ps = Get-PathScrubs; $session.perfFixLog = @(Read-SharedLines $fixLog | Select-Object -First 20 | ForEach-Object { Protect-LocalText $_ $ps }) }
 
         # ---- settings: scenario defaults, the profile, then the change under test; record what is in effect
         $effective = [ordered]@{}

@@ -83,6 +83,7 @@ struct State {
     uint8_t* commandVtable = nullptr;
     uint8_t* rhiThreadFlag = nullptr;
     uint32_t refCount = 0;
+    uint32_t listTop = 0, listEnd = 0;  // the immediate list's memory stack top / end, as BeginFrame reads them (+0x98 / +0xA0)
     uint8_t completeShift = 0;
     bool found = false, installed = false;
     BeginFrameFn original = nullptr;  // the trampoline: the replaced instruction, then the rest of BeginFrame
@@ -98,6 +99,12 @@ void* g_first = nullptr;                 // the first fence's event since switch
 std::atomic<bool> g_needFirst{false};
 std::atomic<bool> g_ready{false};        // the first fence has run: every BeginFrame since is fenced
 std::atomic<uint64_t> g_fences{0}, g_noFence{0};
+
+// FrameGenOffRaceFix's late "on" check (below): the immediate command list found, and whether it has been checked to be one
+// (render thread: 0 not yet, 1 checked, -1 not a command list: no fence is ever queued on it)
+std::atomic<uint8_t*> g_immediate{nullptr};
+std::atomic<int> g_immediateState{0};
+void CheckImmediateList(void* beginFrameList);
 
 void ReleaseEvent(void* ev)
 {
@@ -116,6 +123,8 @@ void BeginFrameHook(void* cmdList)
 {
     g.original(cmdList);
     CrashReportRenderFrame();  // HangReport: the render thread's frames (one counter)
+    if (g_immediateState.load(std::memory_order_relaxed) == 0 && g_immediate.load(std::memory_order_relaxed))
+        CheckImmediateList(cmdList);  // BeginFrame's own list, its command just allocated: the strongest check there is
     if (!g_on.load(std::memory_order_acquire)) return;
     void* ev = nullptr;
     reinterpret_cast<ThreadFenceFn>(g.threadFence)(cmdList, &ev, true);
@@ -198,6 +207,8 @@ bool FindFrameFence()
     g.commandVtable = vtable;
     g.rhiThreadFlag = rhiCheck ? RipTarget(rhiCheck, 2, 6) : nullptr;
     g.refCount = refCount;
+    memcpy(&g.listTop, beginFrame + 13, 4);  // mov rdx,[rcx+top]
+    memcpy(&g.listEnd, beginFrame + 35, 4);  // cmp rax,[rcx+end]
     g.completeShift = shift;
     g.found = true;
     Log("[rdg] frame fence: BeginFrame exe+0x%X (command vtable exe+0x%X), RHIThreadFence exe+0x%X, event release +0x%X -> "
@@ -323,5 +334,162 @@ void FrameFenceTestFakes(void* fakeThreadFence, void* fakeRecycle)
     g.threadFence = static_cast<uint8_t*>(fakeThreadFence);
     g.recycle = static_cast<uint8_t*>(fakeRecycle);
 }
+
+// ---- an RHI thread fence on the immediate command list at any moment (FrameGenOffRaceFix 2, S-076) ----
+// FrameGenOffRaceFix queues one at every frame generation "off" the render thread sends, to tell the "on" commands the render
+// thread queued before that "off" (they run on the RHI thread before the fence) from those it queued after it. UE 5.3:
+// FRHICommandListBase::RHIThreadFence(false) on FRHICommandListExecutor::GetImmediateCommandList() (= GRHICommandList's
+// immediate list, a .data global) allocates a FRHICommandRHIThreadFence and returns its event (nullptr without a separate RHI
+// thread); with false the fence candidates of parallel translate are left alone. The immediate list is found where the engine
+// itself calls RHIThreadFence on it: lea rcx,[list]; call RHIThreadFence (build 19115871: exe+0x9206608, four such calls, e.g.
+// exe+0x2614736); at least two such calls must name it and none another global. Before the first fence the object is checked
+// to be a command list: its memory stack (top / end at the offsets BeginFrame reads, +0x98 / +0xA0) is readable and plausible,
+// and, when the BeginFrame hook runs, BeginFrame's own list is this one. Any failure: no fence is ever queued, one [fgrace]
+// line (the late "on" check is off: mode 2 acts as 1). Render thread only (the immediate list is the render thread's).
+namespace {
+bool g_immediateTried = false;
+size_t g_immediateSites = 0;
+
+void ImmediateListFailed(const char* why)
+{
+    if (g_immediateState.exchange(-1) != -1)
+        Log("[fgrace] late \"on\" check unavailable: %s (no RHI thread fence is queued; FrameGenOffRaceFix 2 acts as 1)", why);
+}
+}  // namespace
+
+uint8_t* PickImmediateCommandList(uint8_t* const* targets, size_t n, size_t* agreeing, const char** why)
+{
+    uint8_t* list = nullptr;
+    *agreeing = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (list && targets[i] != list) {
+            *why = "the engine's RHIThreadFence calls name two different command lists";
+            return nullptr;
+        }
+        list = targets[i];
+        ++*agreeing;
+    }
+    if (*agreeing < 2) {
+        *why = *agreeing ? "only one engine call of RHIThreadFence names a command list (two must agree)"
+                         : "the immediate command list was not found";
+        return nullptr;
+    }
+    return list;
+}
+
+namespace {
+bool WritableCommitted(const void* p)
+{
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(p, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) return false;
+    return (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0;
+}
+}  // namespace
+
+int ImmediateCommandListPlausible(const uint8_t* list, uint32_t topOff, uint32_t endOff, const char** why)
+{
+    *why = nullptr;
+    if (!list || topOff >= 0x1000 || endOff != topOff + 8) {
+        *why = "BeginFrame's memory stack offsets are not as expected";
+        return -1;
+    }
+    if (!ReadableRange(list + topOff, 16)) {
+        *why = "the immediate command list is not readable";
+        return -1;
+    }
+    const uint8_t* top;
+    const uint8_t* end;
+    memcpy(&top, list + topOff, sizeof top);
+    memcpy(&end, list + endOff, sizeof end);
+    if (!top && !end) return 0;  // an empty memory stack (just handed to the RHI thread): plausible, but no proof yet
+    const GameModule& game = Game();
+    const auto inImage = [&](const uint8_t* p) { return game.base && p >= game.base && p < game.base + game.sizeOfImage; };
+    if (!top || !end || top > end || static_cast<size_t>(end - top) > (size_t{1} << 30) || inImage(top) || inImage(end - 1) ||
+        !WritableCommitted(end - 1) || !WritableCommitted(top < end ? top : end - 1)) {
+        *why = "the object the engine's RHIThreadFence calls name has no plausible command memory stack";
+        return -1;
+    }
+    return 1;
+}
+
+namespace {
+// render thread: before the first fence (and from the BeginFrame hook, with BeginFrame's own list); true = checked
+bool ImmediateListChecked(const void* beginFrameList)
+{
+    const int state = g_immediateState.load(std::memory_order_relaxed);
+    if (state) return state > 0;
+    uint8_t* const list = g_immediate.load(std::memory_order_relaxed);
+    if (!list) return false;
+    if (beginFrameList && beginFrameList != list) {
+        ImmediateListFailed("BeginFrame's command list is not the one the engine's RHIThreadFence calls name");
+        return false;
+    }
+    const char* why = nullptr;
+    const int r = ImmediateCommandListPlausible(list, g.listTop, g.listEnd, &why);
+    if (r < 0) {
+        ImmediateListFailed(why);
+        return false;
+    }
+    if (r == 0) return false;  // not yet: no fence this time (nothing counts late), checked again at the next one
+    g_immediateState = 1;
+    Log("[fgrace] late \"on\" check: the immediate command list checked (memory stack +0x%X / +0x%X%s)", g.listTop, g.listEnd,
+        beginFrameList ? ", BeginFrame's own list" : "");
+    return true;
+}
+void CheckImmediateList(void* beginFrameList) { ImmediateListChecked(beginFrameList); }
+}  // namespace
+
+bool FindImmediateCommandList()
+{
+    if (g_immediate.load()) return g_immediateState.load() >= 0;
+    if (g_immediateTried) return false;
+    g_immediateTried = true;
+    if (!g.found && !FindFrameFence()) {
+        Log("[fgrace] late \"on\" check unavailable: RHIThreadFence was not found (see the [rdg] frame fence line)");
+        return false;
+    }
+    const GameModule& game = Game();
+    std::vector<uint8_t*> targets;
+    for (uint8_t* at : FindAll(game.text, ParsePattern("48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ??")))
+        if (RipTarget(at + 7, 1, 5) == g.threadFence) targets.push_back(RipTarget(at, 3, 7));
+    const char* why = "the immediate command list was not found";
+    size_t sites = 0;
+    uint8_t* const list = PickImmediateCommandList(targets.data(), targets.size(), &sites, &why);
+    if (!list || !game.data.Contains(list)) {
+        Log("[fgrace] late \"on\" check unavailable: %s", list ? "the immediate command list is not in the game's data" : why);
+        return false;
+    }
+    g_immediateSites = sites;
+    g_immediateState = 0;
+    g_immediate = list;
+    Log("[fgrace] late \"on\" check: RHIThreadFence exe+0x%X on the immediate command list exe+0x%X (%zu engine calls agree); "
+        "checked before the first fence", static_cast<unsigned>(g.threadFence - game.base), static_cast<unsigned>(list - game.base), sites);
+    return true;
+}
+
+uint8_t* ImmediateCommandListForTest() { return g_immediate.load(); }
+size_t ImmediateCommandListSitesForTest() { return g_immediateSites; }
+void ImmediateCommandListOffsetsForTest(uint32_t* top, uint32_t* end)
+{
+    *top = g.listTop;
+    *end = g.listEnd;
+}
+void ImmediateCommandListTestSet(uint8_t* list)
+{
+    g_immediate = list;
+    g_immediateState = 0;
+}
+bool ImmediateFenceUnavailable() { return g_immediateState.load() < 0; }
+
+void* QueueImmediateFence()
+{
+    if (!g.threadFence || !ImmediateListChecked(nullptr)) return nullptr;
+    void* ev = nullptr;
+    reinterpret_cast<ThreadFenceFn>(g.threadFence)(g_immediate.load(std::memory_order_relaxed), &ev, false);
+    return ev;
+}
+
+bool FenceEventDone(void* ev) { return !ev || EventComplete(ev); }
+void FenceEventRelease(void* ev) { ReleaseEvent(ev); }
 
 }  // namespace opf

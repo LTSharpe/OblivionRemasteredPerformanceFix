@@ -168,7 +168,9 @@ bool Writable(const void* p, size_t n)
 void OnBank(int which, const void* data, uint32_t size)
 {
     g_calls[which].fetch_add(1, std::memory_order_relaxed);
-    if (!g_on.load(std::memory_order_relaxed) || !data || size < 16) return;
+    if (!data || size < 16) return;
+    if (SwimSoundPositionOn()) SwimSoundOnBank(data, size);  // SwimSoundPositionFix (S-123, guards/swim_sound_position.cpp)
+    if (!g_on.load(std::memory_order_relaxed)) return;
     g_banks.fetch_add(1, std::memory_order_relaxed);
     WorldSoundBankResult r{};
     bool readOnly = false;
@@ -262,6 +264,8 @@ bool Redirect(uint8_t* fn, uint8_t* slot, bool beforeGameCode)
 }
 
 }  // namespace
+
+bool WwiseBankWritable(const void* p, size_t n) { return Writable(p, n); }  // SwimSoundPositionFix
 
 // Walks a bank's chunks; for every listed object checks its bytes and, with `out` (the same buffer, writable), changes the
 // 3D flags byte. Never reads outside [data, data + size).
@@ -397,11 +401,11 @@ bool WorldSoundPositionInfo(uint8_t* const** fns, int* n)
     return g_installed;
 }
 
-void WorldSoundPositionTestCall(int which, void* data, uint32_t size, LoadFn_t fake)
+void WorldSoundPositionTestCall(int which, void* data, uint32_t size, LoadFn_t fake, bool worldOn)
 {
     LoadFn const keep = g_orig[which];
     g_orig[which] = reinterpret_cast<LoadFn>(fake);
-    const bool on = g_on.exchange(true);
+    const bool on = g_on.exchange(worldOn);  // worldOn false: the swim key's path alone (SwimSoundPositionFix self-test)
     kHooks[which](reinterpret_cast<uint64_t>(data), size, 0, 0, 0, 0, 0, 0, 0, 0);
     g_on = on;
     g_orig[which] = keep;
