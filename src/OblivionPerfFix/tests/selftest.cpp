@@ -659,6 +659,7 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_starlightload.h" // StarlightLoadFix: discovery, fail-closed copies, install, the hooks with fakes (#58)
 #include "selftest_persub.h"        // PersuasionSubtitleFix: discovery, fail closed, install, the override with fakes
 #include "selftest_perswheel.h"      // PersuasionWheelResetFix: discovery, fail closed, install, the hook with fakes (S-130)
+#include "selftest_persline.h"       // PersuasionReturnLineFix: discovery, fail closed, install, the stub with fake setters
 #include "selftest_gpuwarm.h"        // MenuGpuWarm: discovery, the counting stubs on fakes, the state machine with a fake cvar (S-108)
 #include "selftest_drywater.h"      // WaterVolumeDryGroundFix: discovery, pins, fail closed, install, the hook with fakes (S-122 / #64)
 #include "selftest_pairedref.h"     // PairedRefLoadedGuard: discovery, fail closed, install, the stub
@@ -3298,6 +3299,8 @@ int wmain(int argc, wchar_t** argv)
     persub::Run(game);
     // PersuasionWheelResetFix (selftest_perswheel.h): S-130, the persuasion wheel readied after a net-zero round.
     perswheel::Run(game);
+    // PersuasionReturnLineFix (selftest_persline.h): the line after a persuasion also hides the topic tile.
+    persline::Run(game);
     // MenuGpuWarm (selftest_gpuwarm.h): S-108, the card kept busy while a player menu closes.
     gpuwarm::Run(game);
     // WaterVolumeDryGroundFix (selftest_drywater.h): S-122 / issue #64, PR #75.

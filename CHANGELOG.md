@@ -9,6 +9,19 @@ Downloads, checksums and build attestations: https://github.com/LTSharpe/Oblivio
 Bug fixes say whose bug it was: **game bug** = also happens without OblivionPerfFix (in the game, its engine or a
 driver library); **our bug** = caused by an earlier version of OblivionPerfFix.
 
+## Unreleased
+
+### Game bug fixes
+- **Persuasion: the line said when you leave the minigame ends by itself** (`PersuasionReturnLineFix`; game bug, #94):
+  after a round of the persuasion minigame, the character's line when you leave the persuasion screen ("Are you
+  serious?", "I like you" ...) stayed on screen with the "Skip" prompt until you pressed Skip, however long you
+  waited; every other line of a conversation ends by itself and gives the topic list back. The old engine's dialogue
+  menu advances a line only while its topic list is hidden; the routine that starts this line is the only one of four
+  that does not hide it. It now does what the other three do. Measured with one persuasion round and no input
+  afterwards: the line was still there after 29 s without the mod and after 40 s with 2.0.1; with the fix it ends with
+  its voice (about 2 s on screen for this short line, three rounds) and the topics are back.
+  `PersuasionReturnLineFix=0`: as before. Installed when the game starts, then live.
+
 ## 2.0.1
 2026-12-12. For Oblivion Remastered, Steam build 19115871 (Game Pass experimental).
 

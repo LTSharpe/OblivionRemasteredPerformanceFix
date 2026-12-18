@@ -210,6 +210,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetStarlightLoadFixEnabled(cfg.starlightLoadFix);  // StarlightLoadFix: no-op unless installed at start-up
         SetPersuasionSubtitleFixEnabled(cfg.persuasionSubtitleFix);  // PersuasionSubtitleFix: no-op unless installed at start-up
         SetPersuasionWheelResetFixEnabled(cfg.persuasionWheelResetFix);  // PersuasionWheelResetFix: no-op unless installed at start-up
+        SetPersuasionReturnLineFixEnabled(cfg.persuasionReturnLineFix);  // PersuasionReturnLineFix: no-op unless installed at start-up
         SetRiddenHorseRemovalFix(cfg.riddenHorseRemovalFix);  // RiddenHorseRemovalFix: no-op unless installed at start-up
         SetEffectShaderAfterLoadFix(cfg.effectShaderAfterLoadFix);  // EffectShaderAfterLoadFix: no-op unless installed at start-up
         SetBowSneakAttackFixEnabled(cfg.bowSneakAttackFix);  // BowSneakAttackFix: no-op unless installed at start-up
@@ -489,6 +490,7 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogStarlightLoadFixStats();
             LogPersuasionSubtitleFixStats();
             LogPersuasionWheelResetFixStats();
+            LogPersuasionReturnLineFixStats();
             LogBowSneakAttackFixStats();
             LogGateParentStateStats();  // GateParentStateFix (a line when a gate chain was corrected)
             LogStuckEffectLookStats();
@@ -1274,6 +1276,15 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         else if (OPF_INSTALL("PersuasionWheelResetFix", ApplyPersuasionWheelResetFix()))
             SetPersuasionWheelResetFixEnabled(cfg.persuasionWheelResetFix);
     } else Log("[perswheel] PersuasionWheelResetFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+
+    // PersuasionReturnLineFix (a game bug fix: the line a character says when the persuasion screen is left stays until
+    // Skip; the dialogue menu's routine for that line now also hides the topic tile, as its sibling routines do, so the
+    // menu's update ends the line). One call in the game's code, start-up only; then live.
+    if (cfg.persuasionReturnLineFix) {
+        if (!beforeGameCode) Log("[persline] can only be installed at start-up (loaded late here), not installed");
+        else if (OPF_INSTALL("PersuasionReturnLineFix", ApplyPersuasionReturnLineFix()))
+            SetPersuasionReturnLineFixEnabled(cfg.persuasionReturnLineFix);
+    } else Log("[persline] PersuasionReturnLineFix off in OblivionPerfFix.ini (takes a restart to switch on)");
     // PairedRefLoadedGuard (#65: the crash after an arrest's jail transfer): the old engine's
     // ReverseAltarRefLoadedState calls its reference getter through a stub that returns a scratch block of ours for a
     // released (null) reference, so its one write cannot crash; NotifyPrePlacedActorLoadedOnAltar's getter call gets a

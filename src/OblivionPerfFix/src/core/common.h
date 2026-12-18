@@ -143,6 +143,7 @@ struct Config {
     bool persuasionWheelResetFix = true;  // PersuasionWheelResetFix (S-130, s130fix 2026-12-09; game bug fix; default 0 until a
                                        // release): guards/persuasion_wheel_reset.cpp, the persuasion wheel readied for the
                                        // next round also after a round that left the disposition unchanged (start-up, then live)
+    bool persuasionReturnLineFix = true;  // PersuasionReturnLineFix (game bug fix: the line said after a persuasion stays until Skip)
     bool switchLookRestoreFix = true;  // SwitchLookRestoreFix (S-120, GitHub #48 follow-up; game bug fix; gh48build 2026-12-07;
                                        // default 0 until a release): guards/switch_look_restore.cpp, the Chameleon /
                                        // Invisibility look left on a character after two such effects overlapped is
@@ -1823,6 +1824,33 @@ void SetPersuasionWheelResetFixEnabled(bool enabled);  // switchable live; off =
 void LogPersuasionWheelResetFixStats();
 bool PersuasionWheelResetFixInfo(PersuasionWheelResetInfo* out);
 void PersuasionWheelResetTestSetup(void* fakeSetter);  // self-test only (nullptr = the real setter back)
+
+// guards/persuasion_return_line.cpp (PersuasionReturnLineFix: the line a character says when the persuasion screen is
+// left never ended by itself, because the dialogue menu's routine for it leaves the topic tile visible and the menu's
+// update advances a line only while that tile is hidden; the routine's text call now also hides the tile, as its three
+// sibling routines do).
+struct PersuasionReturnLineSites {
+    uint8_t* site;        // the persuasion routine's `call SetString` (the line's text)
+    uint8_t* setString;
+    uint8_t* setFloat;    // the old menus' tile float setter, as the siblings call it
+    const uint8_t* one;   // the siblings' 1.0 ("false") in .rdata
+    uint8_t tile;         // the topic tile's offset in the dialogue menu, from the siblings
+    int siblings;         // sibling routines found (3 in build 19115871)
+};
+struct PersuasionReturnLineInfo {
+    uint8_t* site;
+    uint8_t* stub;
+    uint8_t* setFloat;
+    uint8_t* setString;
+    uint8_t tile;
+    bool enabled;
+    uint64_t lines;  // lines after a persuasion while on
+};
+bool PersuasionReturnLineDiscover(const GameModule& game, PersuasionReturnLineSites* out, const char** why = nullptr);  // patterns only
+bool ApplyPersuasionReturnLineFix();                   // start-up (one call in the game's code)
+void SetPersuasionReturnLineFixEnabled(bool enabled);  // switchable live; off = the game's call alone
+void LogPersuasionReturnLineFixStats();
+bool PersuasionReturnLineFixInfo(PersuasionReturnLineInfo* out);
 // guards/gate_parent_state.cpp (S-113): GateParentStateFix (Oblivion-gate enable chains: SetDisabled replaced by the same
 // steps plus notes, the HUD map-marker loop's disabled test, the HUD update's vtable slot for the corrections)
 struct GateParentStateInfo {
