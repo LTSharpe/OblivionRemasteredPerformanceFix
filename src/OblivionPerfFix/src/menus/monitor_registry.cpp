@@ -4,7 +4,8 @@
 // EDID_OVERRIDE subkey (an EDID override from a monitor INF or a tool: Windows' preferred mode follows it, the raw EDID
 // value does not change); a kept preferred mode is used only while these bytes are unchanged. Empty = not all of it could
 // be read (a device or value limit reached, a key that does not open, a value that does not fit, more than 256 KB): then
-// Windows is asked. Not in it (untested whether it would add anything): a monitor's last-arrival time.
+// Windows is asked (also when a device id cannot be read, #84). Not in it (untested whether it would add anything): a
+// monitor's last-arrival time.
 
 #include "common.h"
 
@@ -82,6 +83,8 @@ const RegApis& Apis()
 
 constexpr size_t kMaxBytes = 256 * 1024;
 
+RegApis g_testApis;  // self-test fakes (MonitorRegistryTestSetup); used while g_testApis.ok
+
 // Every value of an open key (false: not all read)
 bool PutValues(std::vector<uint8_t>& o, const RegApis& a, HKEY key)
 {
@@ -108,7 +111,7 @@ bool PutValues(std::vector<uint8_t>& o, const RegApis& a, HKEY key)
 void SampleMonitorRegistry(std::vector<uint8_t>& o)
 {
     o.clear();
-    const RegApis& a = Apis();
+    const RegApis& a = g_testApis.ok ? g_testApis : Apis();
     if (!a.ok) return;
     static const GUID kMonitorClass = {0x4d36e96e, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
     const HDEVINFO di = a.classDevs(&kMonitorClass, nullptr, nullptr, DIGCF_PRESENT, nullptr, nullptr, nullptr);
@@ -125,6 +128,7 @@ void SampleMonitorRegistry(std::vector<uint8_t>& o)
         }
         wchar_t id[MAX_DEVICE_ID_LEN] = {};
         const CONFIGRET cr = a.deviceId(d.DevInst, id, MAX_DEVICE_ID_LEN, 0);
+        if (cr != CR_SUCCESS) break;  // no device id: not all read (#84: two equal failures must not make an equal key)
         PutV(o, cr);
         PutStr(o, id, MAX_DEVICE_ID_LEN);
         const HKEY key = a.openKey(di, &d, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
@@ -146,6 +150,22 @@ void SampleMonitorRegistry(std::vector<uint8_t>& o)
     }
     a.destroy(di);
     if (!complete || o.size() > kMaxBytes) o.clear();  // not all of it read: no key
+}
+
+void MonitorRegistryTestSetup(void* classDevs, void* enumInfo, void* openKey, void* destroy, void* deviceId, void* enumValue,
+                              void* closeKey, void* openSubKey)
+{
+    RegApis r;
+    r.classDevs = reinterpret_cast<RegApis::ClassDevsFn>(classDevs);
+    r.enumInfo = reinterpret_cast<RegApis::EnumInfoFn>(enumInfo);
+    r.openKey = reinterpret_cast<RegApis::OpenKeyFn>(openKey);
+    r.destroy = reinterpret_cast<RegApis::DestroyFn>(destroy);
+    r.deviceId = reinterpret_cast<RegApis::DeviceIdFn>(deviceId);
+    r.enumValue = reinterpret_cast<decltype(r.enumValue)>(enumValue);
+    r.closeKey = reinterpret_cast<decltype(r.closeKey)>(closeKey);
+    r.openSubKey = reinterpret_cast<decltype(r.openSubKey)>(openSubKey);
+    r.ok = r.classDevs && r.enumInfo && r.openKey && r.destroy && r.deviceId && r.enumValue && r.closeKey && r.openSubKey;
+    g_testApis = r;  // all nullptr: the real functions again
 }
 
 }  // namespace opf

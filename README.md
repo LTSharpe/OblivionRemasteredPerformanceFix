@@ -54,7 +54,11 @@ holds the game back (towns, crowds, travel, frame generation). [Measure it on yo
    right-click *Oblivion Remastered* > *Properties* > *Launch options*).
 5. Play, then check that `OblivionPerfFix.log` appeared next to the mod's `.dll` file. If it didn't, the fix isn't loaded.
 
-**To uninstall,** delete those two files. Your saves never depend on the fix.
+**NVIDIA with DLSS and you see ghosting** (trails behind your character or moving things, most in rain, by water or in the
+dark)? That is DLSS, not the fix: add `r.NGX.DLSS.AutoExposure=1` under `[ConsoleVariables]` in the game's `Engine.ini`
+([how](docs/guide.md#faq)).
+
+**To uninstall,** delete those two files (and, if you have them from 2.0.1 or earlier, `OblivionPerfFix-CollectReport.bat` and `.ps1`). Your saves never depend on the fix.
 
 **To update,** extract the new zip over the old files and let it replace `OblivionPerfFix.ini`. An old ini still works: keys it
 doesn't have take their defaults, and the values it has stay, including any you changed by hand. If you changed keys by
@@ -81,7 +85,8 @@ about 20 minutes. Your saves are never touched. [More](docs/guide.md#check-it-on
 
 See [if the game crashes or hangs](docs/guide.md#if-the-game-crashes-or-hangs) and the [FAQ](docs/guide.md#faq), then
 [open an issue](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/new/choose) with
-`OblivionPerfFix.log` (next to `version.dll`) attached. Reports from new hardware help a lot.
+`OblivionPerfFix.log` (next to `version.dll`) attached. Reports from new hardware help a lot. For a crash or hang, the optional
+`OblivionPerfFix-<version>-ReportTool.zip` (same page) gathers everything a report needs into one zip; you don't need it otherwise.
 
 ## Built by Claude
 

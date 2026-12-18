@@ -950,6 +950,8 @@ void SetDrawBehindLoading(int mode)
             mode, mode ? " (the frozen world is drawn for this many frames behind the loading screen once its loading is idle)" : " (off)");
 }
 
+bool StreamBehindDestinationUp() { return g.installed && g.lcd && g.started; }
+
 void StreamBehindLoadingFrameEnd()
 {
     if (g.installed && !g.loadHookTried) InstallLoadGameHook();

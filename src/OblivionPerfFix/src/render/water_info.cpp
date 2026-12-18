@@ -176,8 +176,10 @@ struct WaterScope {
 
 // UpdateWaterInfoRendering's entry (game thread): WaterInfoSkip first (water/water_info_skip.cpp: true = the zone's inputs are
 // those of its last redraw, the call is skipped), then the game's function (lab: through WaterInfoProbe's timing).
+std::atomic<uint64_t> g_gtSeen{0};  // game thread: calls that reached the detour, the skipped ones too
 void GtHook(void* scene, const uint8_t* ctx)
 {
+    g_gtSeen.fetch_add(1, std::memory_order_relaxed);
     if (WaterInfoSkipGt(ctx)) return;
     g_gt(scene, ctx);
 }
@@ -198,6 +200,7 @@ void FsrHook(void* self, void* graphBuilder, void* views, void* sceneUniforms, u
         g_fsrSkipped.fetch_add(1, std::memory_order_relaxed);
         return;
     }
+    if (CaptureFsrSkipNow(views)) return;  // CaptureFsrCopySkip: a scene capture that FSR3 does not upscale (capture_fsr_skip.cpp)
     g_fsr(self, graphBuilder, views, sceneUniforms, allowGpuParticles);
 }
 
@@ -576,6 +579,15 @@ bool InstallWaterCapture(bool beforeGameCode, bool gtDetour)
         return false;
     }
     g_sites = FindSites();
+    if (g_sites.fsrSlot) {  // first: CaptureFsrCopySkip needs this hook only
+        g_fsr = reinterpret_cast<FsrFn>(g_sites.fsrFn);
+        if (WritePointer(g_sites.fsrSlot, reinterpret_cast<void*>(&FsrHook)))
+            Log("[water] WaterCaptureFsrSkip: FFXFSR3FXSystem::PostRenderOpaque slot exe+0x%llX hooked",
+                static_cast<unsigned long long>(reinterpret_cast<uint8_t*>(g_sites.fsrSlot) - Game().base));
+        else { g_fsr = nullptr; Log("[water] WaterCaptureFsrSkip: could not write the slot, unavailable"); }
+    } else {
+        Log("[water] WaterCaptureFsrSkip: unavailable");
+    }
     void* rt = nullptr;
     if (!Detour(g_sites.rt, kRtPro, sizeof kRtPro, reinterpret_cast<void*>(&RtHook), &rt, "UpdateWaterInfoRendering_RenderThread")) {
         Log("[water] the water-info render was not found: WaterCaptureFsrSkip, WaterCaptureNoRhiFlush, WaterCaptureNoOcclusionWait and "
@@ -596,15 +608,6 @@ bool InstallWaterCapture(bool beforeGameCode, bool gtDetour)
         } else {
             Log("[water] UpdateWaterInfoRendering (game thread) unavailable: WaterInfoSkip off");
         }
-    }
-    if (g_sites.fsrSlot) {
-        g_fsr = reinterpret_cast<FsrFn>(g_sites.fsrFn);
-        if (WritePointer(g_sites.fsrSlot, reinterpret_cast<void*>(&FsrHook)))
-            Log("[water] WaterCaptureFsrSkip: FFXFSR3FXSystem::PostRenderOpaque slot exe+0x%llX hooked",
-                static_cast<unsigned long long>(reinterpret_cast<uint8_t*>(g_sites.fsrSlot) - Game().base));
-        else { g_fsr = nullptr; Log("[water] WaterCaptureFsrSkip: could not write the slot, unavailable"); }
-    } else {
-        Log("[water] WaterCaptureFsrSkip: unavailable");
     }
     if (InstallEndFlushDetour(g_sites.endFlush))
         Log("[water] WaterCaptureNoRhiFlush: FRDGBuilder::EndFlushResourcesRHI exe+0x%llX detoured",
@@ -633,8 +636,13 @@ bool InstallWaterCapture(bool beforeGameCode, bool gtDetour)
     return true;
 }
 
+// CaptureFsrCopySkip: FSR3's PostRenderOpaque (the game's function), once its slot goes through FsrHook; else null
+uint8_t* FsrPreAlphaHooked() { return g_fsr ? g_sites.fsrFn : nullptr; }
 // UpdateWaterInfoRendering when its game-thread detour is in (WaterInfoSkip checks its layout in that function), else null.
 uint8_t* WaterInfoGtSite() { return g_gt ? g_sites.gt : nullptr; }
+// Has the engine's water view extension done queued work? It does so in the SetupView of the frame's first view (a scene capture's too):
+// the water bodies' material values, then this call per zone. Read before and after a capture (MapLocalCaptureOnce).
+uint64_t WaterInfoGtCalls() { return g_gtSeen.load(std::memory_order_relaxed); }
 
 bool WaterInfoTestPatched()  // self-test: the sites carry our patches (lab: the game-thread one only when the probe asked)
 {
@@ -997,7 +1005,7 @@ void SetWaterCaptureFastMeshScan(int mode)
 
 void SetWaterCaptureFsrSkip(bool on)
 {
-    if (!g_fsr) return;
+    if (!g_fsr || !g_rt) return;
     if (g_fsrSkip.exchange(on) != on) Log("[water] WaterCaptureFsrSkip=%d", on ? 1 : 0);
 }
 

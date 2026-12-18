@@ -251,7 +251,10 @@ void RequestCaptureHook(void* self)
 
 bool ProcessShotsHook(void* self, void* viewport)
 {
-    if (OnGameThread()) GpuMenuShotGameThreadFrame();  // GpuMenuShot: the screenshot service's picture, once read back
+    if (OnGameThread()) {
+        GpuMenuShotGameThreadFrame();     // GpuMenuShot: the screenshot service's picture, once read back
+        GpuMenuShotProbeAhead(viewport);  // GpuMenuShotProbeAhead: the back buffer's format learned before any menu (no-op unless on)
+    }
     const bool r = g_shotsOrig(self, viewport);
     if (!g_gtId.load(std::memory_order_relaxed)) g_gtId.store(GetCurrentThreadId());
     if (OnGameThread()) {

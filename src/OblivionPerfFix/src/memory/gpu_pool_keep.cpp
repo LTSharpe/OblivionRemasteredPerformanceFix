@@ -372,6 +372,9 @@ bool g_tight = false;  // video memory plus the budget over the DXGI budget (Gpu
 
 }  // namespace
 
+// for TransientHeapKeepMB, whose lock must be the same recursive one
+bool GameImportIsEnterCriticalSection(const GameModule& game, const uint8_t* slot) { return ImportIsEnterCriticalSection(game, slot); }
+
 bool InstallGpuPoolKeep(bool beforeGameCode)
 {
     if (g_installed) return true;

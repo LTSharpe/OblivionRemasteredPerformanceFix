@@ -296,6 +296,33 @@ inline void SaveDataBulkSelfTest(const opf::GameModule&)
         SaveDataBulkTestPeek(o0, h0, z);
         Check(z == 1, "savedata: objects not written in the last save are dropped from the previous-size map");
     }
+    // #84 (MikalaiKryvusha): with the timers off (the public build always) nothing is counted, and the fix still runs: same
+    // bytes, names reused, the array reserved from the previous save (the save boundary's clock reads stay)
+    {
+        Obj c;
+        c.vtable = objVt;
+        c.ops = {990020, 990021, 990020, 990021, (1ull << 41) | 55, 990020};
+        SaveDataBulkTestTimers(false);
+        SaveDataBulkTestNewSave();
+        const std::vector<uint8_t> stock = WriteOnce(c, 0, writerVt);
+        uint64_t o0, h0, o1, h1;
+        size_t z;
+        SaveDataBulkTestPeek(o0, h0, z);
+        const uint64_t r0 = g_resizes;
+        bool ok = WriteOnce(c, 1, writerVt) == stock;
+        SaveDataBulkTestNewSave();
+        ok &= WriteOnce(c, 1, writerVt) == stock;
+        SaveDataBulkTestPeek(o1, h1, z);
+        const bool quiet = o1 == o0 && h1 == h0;
+        const bool reserved = g_resizes > r0;
+        SaveDataBulkTestTimers(true);
+        SaveDataBulkTestNewSave();
+        ok &= WriteOnce(c, 1, writerVt) == stock;
+        uint64_t o2, h2;
+        SaveDataBulkTestPeek(o2, h2, z);
+        Check(ok && quiet && reserved && o2 == o1 + 1 && h2 > h1,
+              "savedata: timers off: no statistics counted, same bytes, the previous save's size still reserved; timers on: counted (#84)");
+    }
     SaveDataBulkTestSetup(nullptr, nullptr, nullptr);
     Log("[savedata] self-test: %d object writes compared, %llu reserves", cases, static_cast<unsigned long long>(g_resizes));
 }

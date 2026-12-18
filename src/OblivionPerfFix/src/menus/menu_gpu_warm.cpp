@@ -601,14 +601,14 @@ bool MenuGpuWarmDiscover(const GameModule& game, uint8_t** closeAto, uint8_t** c
     *closeAto = *closePause = *legacyClose = nullptr;
     const auto hits = FindAll(game.text, ParsePattern(kCloseAto));
     if (hits.size() != 1) {
-        Log("[gpuwarm] the player menu's close handler not found (%zu matches): MenuGpuWarm not installed", hits.size());
+        Log("[gpuwarm] the player menu's close handler not found (%zu matches): the menus' close messages are not counted", hits.size());
         return false;
     }
     uint8_t* const h = hits[0];
     const uint8_t* const scope = RipTarget(h + kScopeLea, 3, 7);
     if (!game.rdata.Contains(scope) || !game.rdata.Contains(scope + sizeof kScopeName - 1) ||
         memcmp(scope, kScopeName, sizeof kScopeName) != 0) {
-        Log("[gpuwarm] the close handler's scope name is not \"%s\": MenuGpuWarm not installed", kScopeName);
+        Log("[gpuwarm] the close handler's scope name is not \"%s\": the menus' close messages are not counted", kScopeName);
         return false;
     }
     const uint8_t* const close = RipTarget(h + kCloseCall, 1, 5);
@@ -622,7 +622,7 @@ bool MenuGpuWarmDiscover(const GameModule& game, uint8_t** closeAto, uint8_t** c
         ++n;
     }
     if (n != 1) {
-        Log("[gpuwarm] the pause menu's close handler not found (%d candidates): MenuGpuWarm not installed", n);
+        Log("[gpuwarm] the pause menu's close handler not found (%d candidates): the menus' close messages are not counted", n);
         return false;
     }
     const auto legacy = FindAll(game.text, ParsePattern(kLegacyClose));
@@ -631,6 +631,49 @@ bool MenuGpuWarmDiscover(const GameModule& game, uint8_t** closeAto, uint8_t** c
     *legacyClose = legacy.size() == 1 ? legacy[0] : nullptr;  // stamp only: optional
     return true;
 }
+
+// The old engine's four close messages counted (player menu, pause menu, container / barter exit, book): MenuGpuWarm and
+// MenuCloseCapSkip (npc_pacing.cpp) both read the counters, so they are installed once, by whichever key comes first.
+// The first two are required, the other two optional (their site stays null).
+bool InstallMenuCloseMessages(bool beforeGameCode)
+{
+    static bool tried = false;
+    if (tried) return g_sites[0] != nullptr;
+    if (!beforeGameCode) return false;
+    tried = true;
+    const GameModule& game = Game();
+    uint8_t *ato = nullptr, *pause = nullptr, *legacy = nullptr;
+    if (!MenuGpuWarmDiscover(game, &ato, &pause, &legacy)) return false;
+    uint8_t* const mem = AllocNearGame(0x100);
+    if (!mem) {
+        Log("[gpuwarm] no free memory near the game's code: the menus' close messages are not counted");
+        return false;
+    }
+    const uint8_t* const close = RipTarget(pause + 2, 1, 5);
+    uint8_t movedAto[kCloseMoved], movedPause[2] = {0x33, 0xC9};
+    memcpy(movedAto, ato, kCloseMoved);
+    bool ok = PatchEntry(ato, kCloseMoved, movedAto, kCloseMoved, ato + kCloseMoved, &g_sig[0], mem);
+    if (ok) ok = PatchEntry(pause, kPauseLen, movedPause, 2, close, &g_sig[1], mem + 0x40);
+    if (!ok) {
+        Log("[gpuwarm] could not patch the close handlers: the menus' close messages are not counted");
+        return false;
+    }
+    g_sites[0] = ato;
+    g_sites[1] = pause;
+    uint8_t* const exitH = FindScopeHandler(game, kExitName, sizeof kExitName - 1);
+    uint8_t* const bookH = FindScopeHandler(game, kBookName, sizeof kBookName - 1);
+    uint8_t movedExit[kCloseMoved], movedBook[kCloseMoved];
+    if (exitH) memcpy(movedExit, exitH, kCloseMoved);
+    if (bookH) memcpy(movedBook, bookH, kCloseMoved);
+    if (exitH && PatchEntry(exitH, kCloseMoved, movedExit, kCloseMoved, exitH + kCloseMoved, &g_sig[4], mem + 0x80)) g_sites[4] = exitH;
+    if (bookH && PatchEntry(bookH, kCloseMoved, movedBook, kCloseMoved, bookH + kCloseMoved, &g_sig[5], mem + 0xC0)) g_sites[5] = bookH;
+    return true;
+}
+
+// The four counters' sum (any thread): a change is a new close message.
+uint64_t MenuCloseMessages() { return g_sig[0] + g_sig[1] + g_sig[4] + g_sig[5]; }
+// Which are counted: 1 player menu, 2 pause menu, 4 container / barter exit, 8 book
+int MenuCloseMessageSites() { return (g_sites[0] ? 1 : 0) | (g_sites[1] ? 2 : 0) | (g_sites[4] ? 4 : 0) | (g_sites[5] ? 8 : 0); }
 
 bool InstallMenuGpuWarm(bool beforeGameCode, bool perFrameHook)
 {
@@ -648,33 +691,18 @@ bool InstallMenuGpuWarm(bool beforeGameCode, bool perFrameHook)
         return false;
     }
     const GameModule& game = Game();
-    uint8_t *ato = nullptr, *pause = nullptr, *legacy = nullptr;
-    if (!MenuGpuWarmDiscover(game, &ato, &pause, &legacy)) return false;
-    uint8_t* const mem = AllocNearGame(0x280);
+    if (!InstallMenuCloseMessages(beforeGameCode)) {
+        Log("[gpuwarm] the menus' close messages are not counted: MenuGpuWarm not installed");
+        return false;
+    }
+    uint8_t* const ato = g_sites[0];
+    uint8_t* const pause = g_sites[1];
+    uint8_t* const mem = AllocNearGame(0x1C0);
     if (!mem) {
         Log("[gpuwarm] no free memory near the game's code: MenuGpuWarm not installed");
         return false;
     }
-    const uint8_t* const close = RipTarget(pause + 2, 1, 5);
-    uint8_t movedAto[kCloseMoved], movedPause[2] = {0x33, 0xC9}, movedLegacy[kLegacyMoved];
-    memcpy(movedAto, ato, kCloseMoved);
-    memcpy(movedLegacy, legacy ? legacy : movedLegacy, legacy ? kLegacyMoved : 0);
-    bool ok = PatchEntry(ato, kCloseMoved, movedAto, kCloseMoved, ato + kCloseMoved, &g_sig[0], mem);
-    if (ok) ok = PatchEntry(pause, kPauseLen, movedPause, 2, close, &g_sig[1], mem + 0x40);
-    if (!ok) {
-        Log("[gpuwarm] could not patch the close handlers: MenuGpuWarm not installed");
-        return false;
-    }
-    g_sites[0] = ato;
-    g_sites[1] = pause;
     // the container / barter exit and the book's close: their close messages end the load and the box state; optional
-    uint8_t* const exitH = FindScopeHandler(game, kExitName, sizeof kExitName - 1);
-    uint8_t* const bookH = FindScopeHandler(game, kBookName, sizeof kBookName - 1);
-    uint8_t movedExit[kCloseMoved], movedBook[kCloseMoved];
-    if (exitH) memcpy(movedExit, exitH, kCloseMoved);
-    if (bookH) memcpy(movedBook, bookH, kCloseMoved);
-    if (exitH && PatchEntry(exitH, kCloseMoved, movedExit, kCloseMoved, exitH + kCloseMoved, &g_sig[4], mem + 0x1C0)) g_sites[4] = exitH;
-    if (bookH && PatchEntry(bookH, kCloseMoved, movedBook, kCloseMoved, bookH + kCloseMoved, &g_sig[5], mem + 0x200)) g_sites[5] = bookH;
     if (!g_sites[4] || !g_sites[5])
         Log("[gpuwarm] the container exit (%s) / book close (%s) handler not found: those closes end the load at the world instead",
             g_sites[4] ? "found" : "not found", g_sites[5] ? "found" : "not found");

@@ -248,6 +248,8 @@ std::atomic<uint32_t> g_uploadGateLag{0};  // LoadPeakKeepsBack: the lag kept in
 std::atomic<LONG> g_uploadPages{0};        // 0 = the game's MinPagesToRetain
 std::atomic<uint64_t> g_uploadCleanups{0};
 std::atomic<uint32_t> g_uploadFrames{0};      // big-block clean-ups so far (one per frame, from FD3D12Adapter::EndFrame)
+std::atomic<uint32_t> g_uploadFreeing{0};     // spareup (S-051): big-block clean-ups run with a lag other than the session's keep
+                                              // (an empty kept pool may have been freed: the game's lag, a ramp, a hand-back, a forced free)
 std::atomic<uint32_t> g_uploadRampFrames{900}; // UploadReleaseRampFrames; 0 = everything at once, as the game
 std::atomic<uint32_t> g_uploadRampStart{0};   // frame the release ramp started (0 = none)
 std::atomic<uint64_t> g_uploadRampFrom{0};    // frame lag at the start of the ramp
@@ -539,12 +541,15 @@ void UploadBuddyClean(void* allocator, uint64_t frameLag)
 void UploadPoolClean(void* allocator, uint64_t frameLag, bool forceFree)
 {
     if (forceFree) {
+        g_uploadFreeing.fetch_add(1, std::memory_order_relaxed);
         reinterpret_cast<PoolCleanFn>(g.poolClean)(allocator, frameLag, forceFree);
         return;
     }
     g_uploadFrames.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t lag = UploadLag(frameLag);
+    if (lag != kKeepForSession) g_uploadFreeing.fetch_add(1, std::memory_order_relaxed);  // spareup: kept pools may go
     const uint64_t t0 = UploadMicroseconds();
-    reinterpret_cast<PoolCleanFn>(g.poolClean)(allocator, UploadLag(frameLag), false);
+    reinterpret_cast<PoolCleanFn>(g.poolClean)(allocator, lag, false);
     UploadTimed(UploadMicroseconds() - t0);
 }
 
@@ -996,6 +1001,18 @@ uint32_t UploadKeepLagFor(int keepFrames)
 uint64_t UploadLagTest(uint64_t gameLag) { return UploadLag(gameLag); }
 
 uint32_t UploadCleanupFrames() { return g_uploadFrames.load(std::memory_order_relaxed); }
+bool UploadPoolFreeingCleanups(uint32_t* n)
+{
+    *n = g_uploadFreeing.load(std::memory_order_relaxed);
+    return g.uploadInstalled;
+}
+// spareup2 (S-051): UploadMemoryKeep keeps empty upload pools for the session in play now (its own lag, or LoadPeakKeepsBack's gate lag
+// outside loading frames), so a pool held for the menu spare is no more than what the keep holds
+bool UploadKeepIsSession()
+{
+    return g.uploadInstalled && (g_uploadLag.load(std::memory_order_relaxed) == kKeepForSession ||
+                                 g_uploadGateLag.load(std::memory_order_relaxed) == kKeepForSession);
+}
 
 // UploadPagePreGrow (s083build): the fast allocator's page floor now (d3d12.FastAllocator.MinPagesToRetain; -1 = not found), and
 // whether UploadMemoryKeep's page floor is ours now (0 = the game's: key off, MemoryRelief)

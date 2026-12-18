@@ -218,17 +218,21 @@ if ($Mode -eq 'Benchmark') {
     Say '  apply your saved frame-rate limit (a game bug), so both sides run at your cap. Your saves are never touched.'
     $out = Invoke-Bench (Join-Path $tools 'Bench-Report.ps1') "-Scenario showcase -Profile own$(if (-not $Hidden) { ' -Watch' }) -Rounds $Rounds -Session fresh -MenuPsoWait -Label icflight -Plain" -Plain
     $res = @($out | Where-Object { $_ -like 'REPORT-RESULT*' })[-1]
-    if ("$res" -notmatch '^REPORT-RESULT ok (.+)$') {
+    if ("$res" -notmatch '^REPORT-RESULT (ok|not-comparable) (.+)$') {
         $why = @($out | Where-Object { $_ -match 'benchmark run .* failed|BENCH-RESULT (?!ok)' } | Select-Object -Last 1)
         Stop-Kit "The benchmark did not finish$(if ($why) { ": $($why[0] -replace '^.*?(benchmark run|BENCH-RESULT)', '$1')" }). Your settings were put back. The run folders under captures\bench say why (report.md in each)."
     }
-    $report = Join-Path $Matches[1].Trim() 'report.md'
+    $notComparable = $Matches[1] -eq 'not-comparable'
+    $report = Join-Path $Matches[2].Trim() 'report.md'
     Head '4. The report'
+    if ($notComparable) { Say '  NOT COMPARABLE: the runs were measured at different game window sizes (see the table at the top of the report). Please do not share this one: check the game''s resolution and window mode, then run it again.' }
     Say "  Report: $report"
-    Say '  To share it: open a "Benchmark result" issue at https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/new/choose,'
-    Say '  paste report.md into it and attach the result-*.json files from the same folder (they hold no user or PC name).'
+    if (-not $notComparable) {
+        Say '  To share it: open a "Benchmark result" issue at https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/new/choose,'
+        Say '  paste report.md into it and attach the result-*.json files from the same folder (they hold no user or PC name).'
+    }
     if (-not $NoOpen) { try { Start-Process notepad.exe -ArgumentList "`"$report`"" } catch { } }
-    Say 'KIT-RESULT ok'
+    Say $(if ($notComparable) { 'KIT-RESULT not-comparable' } else { 'KIT-RESULT ok' })
     exit 0
 }
 

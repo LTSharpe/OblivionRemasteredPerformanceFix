@@ -126,7 +126,7 @@ we expect those rows to be unchanged or better now; we have not re-measured them
 | Steam, no mod manager | the four steps above |
 | Vortex or Mod Organizer 2 | install the same zip as a mod: it has the game's folder layout. In Mod Organizer 2 the files must land in the game's folder, not in `Data` (use its Root Builder plugin, or extract by hand) |
 | OBSE64, or another mod that already uses `version.dll` (some upscaler mods do) | don't overwrite that `version.dll`: download `OblivionPerfFix-<version>-OBSE.zip` instead and extract it into the game folder. It puts `OblivionPerfFix.dll` and its ini into `OblivionRemastered\Binaries\Win64\OBSE\Plugins\`, where OBSE64 loads it. The fixes work there as with `version.dll`, with a few exceptions ([which ones](#obse64-route-what-stays-off)); the log says so for each. If both are installed, the fix loads once |
-| Xbox / PC Game Pass (experimental) | download `OblivionPerfFix-<version>-GamePass.zip`; its files go into `OblivionRemastered\Binaries\WinGDK\` in the game's folder (usually `C:\XboxGames\The Elder Scrolls IV - Oblivion Remastered\`). Reported working by a few players; less tested than Steam: the log says which fixes found their code, and no log at all usually means it didn't load. A [test report](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/new/choose) helps everyone |
+| Xbox / PC Game Pass | download `OblivionPerfFix-<version>-GamePass.zip`; its files go into `OblivionRemastered\Binaries\WinGDK\` in the game's folder (usually `C:\XboxGames\The Elder Scrolls IV- Oblivion Remastered\Content\`; the right folder holds `OblivionRemastered-WinGDK-Shipping.exe`). Players confirm it works. A few fixes cannot find their code in the Xbox build and switch themselves off: the log says which fixes found their code, and no log at all usually means it didn't load. A [test report](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/new/choose) helps everyone |
 | Steam Deck / Linux (one Linux report so far; Steam Deck untested) | as for Steam, then add `WINEDLLOVERRIDES="version=n,b" %command%` to the game's launch options |
 | Mac (CrossOver) (two reports so far) | as for Steam, then in CrossOver open the bottle's **Wine Configuration**, tab **Libraries**: add `version` and set it to **Native then Builtin**. Without this, Wine uses its own `version.dll`, so the fix doesn't load and no log appears. One report of full-screen colour flashes (violet, white, rainbow) in some places was cured by `RdgSubmitBatch=0`; `RdgSubmitBatchMacOff=1` does that by itself on a Mac |
 
@@ -137,8 +137,9 @@ we expect those rows to be unchanged or better now; we have not re-measured them
 | `OblivionPerfFix-<version>.zip` | `version.dll`, `OblivionPerfFix.ini` | `OblivionRemastered\Binaries\Win64\`, next to `OblivionRemastered-Win64-Shipping.exe`. Not in `OBSE\Plugins`: the game never loads a `version.dll` from there |
 | `OblivionPerfFix-<version>-OBSE.zip` | `OblivionPerfFix.dll`, `OblivionPerfFix.ini` | `OblivionRemastered\Binaries\Win64\OBSE\Plugins\` |
 | `OblivionPerfFix-<version>-GamePass.zip` | `version.dll`, `OblivionPerfFix.ini` | `OblivionRemastered\Binaries\WinGDK\` |
+| `OblivionPerfFix-<version>-ReportTool.zip` (optional) | `OblivionPerfFix-CollectReport.bat` and `.ps1`, `README.txt` | anywhere (not the game folder); only needed when we ask for a crash or hang report, see [If the game crashes or hangs](#if-the-game-crashes-or-hangs) |
 
-**Updating from an older version:** extract the new zip over the old files and let it replace `OblivionPerfFix.ini`. An old ini still works: keys it does not have take their defaults, but the values it has stay, including any you changed by hand. If you changed keys by hand, compare them with the new ini or start from the new one. With the OBSE version, the files are in `OBSE\Plugins`.
+**Updating from an older version:** extract the new zip over the old files and let it replace `OblivionPerfFix.ini`. An old ini still works: keys it does not have take their defaults, but the values it has stay, including any you changed by hand. If you changed keys by hand, compare them with the new ini or start from the new one. With the OBSE version, the files are in `OBSE\Plugins`. Up to 2.0.1 the zips also held `OblivionPerfFix-CollectReport.bat` and `.ps1`; the report tool is now its own download, so you may delete those two files from the game folder.
 
 The log, `OblivionPerfFix.log`, appears next to the DLL at the first start. No log usually means the fix was not loaded,
 but not always:
@@ -398,9 +399,14 @@ rain, and little for the CPU to do, so it shows what your graphics card can carr
 
 OblivionPerfFix writes a short report when the game crashes or stops responding: `OblivionPerfFix-crash.txt`, next to
 `OblivionPerfFix.log` (the previous one is kept as `OblivionPerfFix-crash.1.txt`). It says where the crash happened and
-whether any of the mod's code was involved. To send it, double-click `OblivionPerfFix-CollectReport.bat` in the same folder
-(`OblivionRemastered\Binaries\Win64`; `WinGDK` on Game Pass; `OBSE\Plugins` on the OBSE route). It makes one zip file next
-to itself (at most 10 MB), opens the folder with the zip selected, and **copies a short summary to your clipboard**. Then:
+whether any of the mod's code was involved. To send it, use the **report tool**, an optional download:
+`OblivionPerfFix-<version>-ReportTool.zip` (Nexus Files tab, optional files; or the
+[Releases](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/releases/latest) page). It is separate because some
+antivirus programs flag any PowerShell script on reflex, and most players never need it. Extract it **anywhere** (the
+Desktop is fine) and double-click `OblivionPerfFix-CollectReport.bat` (or right-click `OblivionPerfFix-CollectReport.ps1`
+> *Run with PowerShell*). It finds the game itself (Steam, Game Pass, the OBSE route); if it cannot, give it the folder
+that holds `version.dll` as an argument. It also still works when it sits next to the DLL. It makes one zip file next to
+itself (at most 10 MB), opens the folder with the zip selected, and **copies a short summary to your clipboard**. Then:
 
 1. **Nexus:** open the mod's Bugs tab, first write what you were doing when it happened, then paste (Ctrl+V) the
    summary. Nexus bug reports take no files, so there is nothing to upload there; if the cause needs more, we will ask
@@ -442,6 +448,15 @@ writes the one zip: it changes nothing, needs no administrator rights, and sends
 code; read it, it is plain text) except that it deletes older `OblivionPerfFix-report-<date>.zip` files in its own folder:
 only the newest report is kept, and the screen says so. You may look inside the zip before you share it.
 
+**Without the tool,** attach these by hand (paste the `%USERPROFILE%` paths into the Explorer address bar):
+
+1. `OblivionPerfFix.log` next to `version.dll` (`OblivionRemastered\Binaries\Win64`; `WinGDK` on Game Pass; `OBSE\Plugins` on
+   the OBSE route), and `OblivionPerfFix-crash.txt` in the same folder if it exists. That folder is where the mod writes
+   its crash report.
+2. The game's own log, `%USERPROFILE%\Documents\My Games\Oblivion Remastered\Saved\Logs\OblivionRemastered.log`.
+3. After a crash, the newest folder in `%USERPROFILE%\Documents\My Games\Oblivion Remastered\Saved\Crashes` (zip it). On Game
+   Pass the `Saved` folder can be under `%LOCALAPPDATA%\Packages\` instead: look there for a folder called `Saved`.
+
 For a GPU crash ("GPU crashed or D3D device removed" in the log), two settings in `OblivionPerfFix.ini` help the report
 and are **off by default**: `GpuPassMarkers=1` makes the report name the render pass the graphics card stopped in (on Radeon
 cards only), and `GpuMemoryRecord=1` keeps a list of the graphics memory the game makes and frees (about 9 MB and a little
@@ -452,9 +467,9 @@ afterwards.
 ## Uninstall
 
 Delete `version.dll`, `OblivionPerfFix.ini`, the `OblivionPerfFix*.log` files, `OblivionPerfFix-gpu.txt`, `OblivionPerfFix-crash*.txt`,
-`OblivionPerfFix-CollectReport.bat` and `.ps1` and any `OblivionPerfFix-report-*.zip` from
+and, if you have them from 2.0.1 or earlier, `OblivionPerfFix-CollectReport.bat` and `.ps1` from
 `OblivionRemastered\Binaries\Win64\` (Game Pass: `Binaries\WinGDK\`; OBSE route: your file in `OBSE\Plugins\`), and any
-`OblivionPerfFix.<number>.log` in `%TEMP%` (there only if the normal log could not be written). That's all: the fix changes nothing on disk, and your saves don't depend on it.
+`OblivionPerfFix.<number>.log` in `%TEMP%` (there only if the normal log could not be written). That's all: the fix changes nothing on disk, and your saves don't depend on it. The report tool, if you downloaded it, is a folder of its own: delete that folder and its report zips.
 
 ## Is it safe?
 
@@ -560,6 +575,23 @@ without the mod: in 1.2.0-1.2.1 it applied it there too, and then NVIDIA Reflex'
 hold the frame rate far below the limit (our bug, fixed in 1.2.2). If you play with DLSS frame generation on 1.2.0 or
 1.2.1, set `FrameRateLimitAtStart=0`.
 
+**Ghosting with DLSS on NVIDIA (trails behind your character or moving things).** That comes from DLSS, with or without
+the fix, and shows most in rain, by water and in dark places, and with the newer DLSS models that the NVIDIA app or a
+DLSS override tool can put in. DLSS builds each frame partly from the previous ones and uses the game's exposure value
+to judge how bright they are; when that value is off, it keeps old pixels too long. Letting DLSS measure the brightness
+itself cures it for players: open `Documents\My Games\Oblivion Remastered\Saved\Config\Windows\Engine.ini` (with the
+game closed) and add at the end
+
+```ini
+[ConsoleVariables]
+r.NGX.DLSS.AutoExposure=1
+```
+
+(if the file already has a `[ConsoleVariables]` section, add only the second line under it). It changes nothing in the
+picture's brightness, as the value is only used inside DLSS. Switching to DLSS preset M also helped one player. It may
+also help with sky or clouds that flicker with DLSS until you change the DLSS mode; we cannot test that on our AMD card,
+so tell us if it does. It does nothing with FSR, XeSS or TSR. Thanks to deadman666zx3 and XxDeexX on Nexus.
+
 **The first minute feels slower than later.** For a while after every start the game compiles graphics pipelines in the
 background. The fix runs that at full speed while you are in the main menu and loading screens; if you start playing
 straight away, the rest of it runs at the game's slower pace during your first minutes.
@@ -611,7 +643,9 @@ contributions by [Mishu117](https://github.com/Mishu117) (pull requests #33-#36)
 thank you; everyone who reported results and problems is thanked in [CHANGELOG.md](../CHANGELOG.md). Some fixes bring
 improvements from later Unreal Engine versions to the game's Unreal Engine 5.3, written here as our own hook code: the
 approach is Epic's, credited in each fix's description (e.g. `LumenScanCull`, from Unreal Engine 5.6.0; the parallel
-command translation, as Unreal Engine 5.5 does it). MIT licence: see
+command translation, as Unreal Engine 5.5 does it). The division in the game's cloud shaders was found and first corrected by
+[viktor2097](https://github.com/viktor2097/CloudCoverageFix) (CloudCoverageFix, MIT licence; kernel0010 on Nexus);
+`CloudEmptyLayerFix` contains none of its code. MIT licence: see
 [LICENSE](../LICENSE).
 
 Not affiliated with or endorsed by Bethesda Softworks, ZeniMax, Virtuos, Epic Games or AMD. *The Elder Scrolls*,

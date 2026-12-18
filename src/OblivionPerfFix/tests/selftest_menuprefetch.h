@@ -42,4 +42,21 @@ static void MenuPrefetchRun()
     MenuFilePrefetchResult none;
     MenuFilePrefetchRun(root, &none);
     Check(none.files == 0 && none.bytes == 0, "MenuFilePrefetch: a missing folder: nothing read");
+
+    // The 64 MiB total budget is never exceeded (GitHub #84, MikalaiKryvusha's row): five files of 16 MiB - 1 byte leave
+    // 4 bytes after the fourth; 2.0.1 then read a whole 256 KiB buffer (67,371,004 bytes in all). Must be 67,108,864.
+    CreateDirectoryW(root.c_str(), nullptr);
+    std::vector<std::wstring> big;
+    bool madeBig = true;
+    for (int i = 0; i < 5; ++i) {
+        big.push_back(root + L"\\big" + std::to_wstring(i) + L".bin");
+        madeBig = madeBig && put(big.back(), (16u << 20) - 1);
+    }
+    MenuFilePrefetchResult capped;
+    MenuFilePrefetchRun(root, &capped);
+    Check(madeBig && capped.bytes == (64ull << 20) && capped.files == 5,
+          "MenuFilePrefetch: five files of 16,777,215 bytes: 67,108,864 bytes read in all (the 64 MiB budget, #84)");
+    if (capped.bytes != (64ull << 20)) printf("    files %d bytes %llu\n", capped.files, static_cast<unsigned long long>(capped.bytes));
+    for (const std::wstring& b : big) DeleteFileW(b.c_str());
+    RemoveDirectoryW(root.c_str());
 }

@@ -680,6 +680,22 @@ int FrameGenPresentsQuiet()
     if (!g_configureWatched.load()) return GetModuleHandleW(kLibrary) ? -1 : 1;  // no library: no presenter of AMD's
     return g_fgEnabled.load() != 1 && g_fgInConfigure.load() == 0 ? 1 : 0;
 }
+// Whether another maker's frame generation is switched on cannot be read here, only whether its library is loaded (Streamline loads DLSS-G's on
+// a card that can run it, whatever the player chose): then "off" is not claimed. Generation by the driver or by another program is not seen at all.
+int FrameGenStateRule(bool watched, bool amdLoaded, bool quiet, bool otherLoaded, int layer)
+{
+    if (watched && !quiet) return 0;
+    if (!watched && amdLoaded) return -1;
+    return watched && !otherLoaded && layer == 0 ? 1 : 2;
+}
+int FrameGenState()
+{
+    const bool watched = g_configureWatched.load();
+    bool other = false;
+    for (const wchar_t* lib : {L"sl.dlss_g.dll", L"nvngx_dlssg.dll", L"libxess_fg.dll", L"dlssg_to_fsr3_amd_is_better.dll"})
+        other = other || GetModuleHandleW(lib);
+    return FrameGenStateRule(watched, GetModuleHandleW(kLibrary) != nullptr, FrameGenPresentsQuiet() == 1, other, GpuMenuShotLayerSeen());
+}
 uint32_t FrameGenSwitches() { return g_fgSwitches.load(); }
 
 bool FrameGenOffRaceFixOn() { return g_raceFix.load(); }

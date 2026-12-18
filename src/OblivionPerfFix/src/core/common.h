@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-#define OPF_VERSION "2.0.1"
+#define OPF_VERSION "2.0.2"
 // The release label after the version (the tag is v<OPF_VERSION><OPF_RELEASE_SUFFIX>): in the log's first line and the DLL's
 // version resource (build.ps1 reads both lines; CI checks the tag against OPF_VERSION).
 #define OPF_RELEASE_SUFFIX ""
@@ -143,6 +143,9 @@ struct Config {
     bool persuasionWheelResetFix = true;  // PersuasionWheelResetFix (S-130, s130fix 2026-12-09; game bug fix; default 0 until a
                                        // release): guards/persuasion_wheel_reset.cpp, the persuasion wheel readied for the
                                        // next round also after a round that left the disposition unchanged (start-up, then live)
+    bool mapTitleFix = true;          // MapTitleFix (maptitle, mapmargin 2026-12-15; game bug fix; default on
+                                       // since 2.0.2): guards/map_title.cpp, the map's title line (area / date) sent again when
+                                       // a map page follows the quest log (start-up, then live)
     bool switchLookRestoreFix = true;  // SwitchLookRestoreFix (S-120, GitHub #48 follow-up; game bug fix; gh48build 2026-12-07;
                                        // default 0 until a release): guards/switch_look_restore.cpp, the Chameleon /
                                        // Invisibility look left on a character after two such effects overlapped is
@@ -159,6 +162,7 @@ struct Config {
                                        // pr75fix2/3: characters only, and walking with under 2 uu of the capsule in the sea's volume is dry
     int waterVolumeDryGroundShallow = 0;  // lab key WaterVolumeDryGroundShallow: the sea-level band in tenths of a uu (0 = built-in 2.0), live
     int waterVolumeDryGroundBandBody = 0;  // lab key WaterVolumeDryGroundBandBody: 1 = the band also needs no water body around, live
+    int waterVolumeDryGroundFoot = 1;     // lab key WaterVolumeDryGroundFoot: 0 = footsteps part off (2.0.1's answer), live (s122step)
     bool arrowHitSoundFix = true;     // ArrowHitSoundFix (game bug fix GitHub #52; default off until tested in
                                        // play): guards/arrow_hit_sound.cpp, an NPC's arrow hit is heard once, at
                                        // the hit (posted on the arrow, not on the shooter's weapon); player shots stock
@@ -299,6 +303,8 @@ struct Config {
     int repathEarly = 0;               // RepathEarly: npcs/repath_parallel.cpp, a navigation change's queued repaths start their A* on
                                        // RepathParallel's helpers at the change (navmesh writers fenced), served at TickActor only on
                                        // identical inputs; start-up install when != 0 (needs RepathParallel), then live 0/1
+    int menuCloseCapSkip = 1;          // MenuCloseCapSkip: npcs/npc_pacing.cpp, no frame-rate-cap wait before the frame in which a closing
+                                       // menu gives the world back (S-039); start-up install when != 0 (lab: always), then live
     int capSleepSkip = 0;              // CapSleepSkip: npcs/npc_pacing.cpp, the frame-rate cap's wait before a frame known to carry a
                                        // GC pass (1) or a cell removal step (2) is shortened by up to CapSleepSkipMaxMs (NOT exact cap
                                        // for that frame); start-up install when != 0 (needs NpcCreationPacing, GcPassAfterBusy), live
@@ -343,6 +349,10 @@ struct Config {
                                        // (0-10) of the ridden horse's turn dead band on the stick's angle (game bug: the horse
                                        // zigzagged with a gamepad's stick noise); public default 2 since 2.0.0 (lab builds:
                                        // always installed); live
+    int cloudEmptyLayerFix = 1;        // CloudEmptyLayerFix (cloudfix 2026-12-16, S-118): guards/cloud_empty_layer.cpp, the clouds' empty
+                                       // second layer stays empty (a veil, mostly NVIDIA + DLSS frame generation; untested there); 1 = on,
+                                       // 2 = for tests: below 0 becomes 0 only; public default 0 until reviewed and tested (lab
+                                       // builds: always installed); start-up install, then live
     bool compassMountedHeadingFix = true;  // CompassMountedHeadingFix (s105 2026-12-02, S-105): guards/compass_heading.cpp, mounted
                                        // in third person the compass heading from the camera at the offset's moment (game bug: it
                                        // shook with analog steering); public default 1 since 2.0.0 (lab builds: always
@@ -386,6 +396,9 @@ struct Config {
     int npcBodiesOneLock = 1;          // NpcBodiesOneLock: npcs/npc_bodies.cpp, a character's physics bodies and constraints
                                        // (InitArticulated's InstantiatePhysicsAsset_Internal) made under one hold of the scene's
                                        // write lock (start-up install, then live): 0 off, 1 on
+    int menuInputContextCache = 1;     // MenuInputContextCache (mapzero 2026-12-15; S-051; default on since 2.0.2):
+                                       // menus/menu_load_keep.cpp, the menus' input-context list keeps what its soft pointers resolved
+                                       // to (needs MenuLoadKeep on at the start; live; lab 2 = verify)
     int menuLoadPreload = 1;           // MenuLoadPreload (dlgedge 2026-11-26; S-050): menus/menu_load_keep.cpp, the first dialogue's and
                                        // persuasion's classes and the menus' input contexts loaded behind the session's first loading
                                        // screen and kept (needs MenuLoadKeep 1; live)
@@ -594,6 +607,80 @@ struct Config {
     int itemSortMemo = 1;              // ItemSortMemo (oldmenufix 2026-12-11; S-051): menus/item_sort_memo.cpp, the container item list
                                        // sort's condition (health %) per item worked out once per list build; start-up install when
                                        // != 0, then live 0/1 (lab: 2 = verify every remembered answer against the game's)
+    int mapPopupSpreadMouseQuiet = 1;  // MapPopupSpreadMouseQuiet (mapspreadrace 2026-12-13; S-051; default on
+                                       // since 2.0.2): with MapPopupSpread + 16, the open map's per-frame pointer events (no-op events,
+                                       // the MapImage's two bound events of the audited shape, HandleMouseMove) leave a held list
+                                       // reusable; live
+    int mapIconBuildOnce = 1;          // MapIconBuildOnce (mapbuild4 2026-12-13; S-051; default on since 2.0.2):
+                                       // menus/map_icon_build_once.cpp, the old engine's three world-map marker builds per map open
+                                       // reduced to one (builds 2 and 3 keep build 1's tiles; mapfourth 2026-12-14: the fourth build of
+                                       // the next old-engine frame too, under a tile hash and trait-write check); start-up install when
+                                       // != 0, then live 0/1 (lab: 2 = verify, re-using builds run again as stock and are compared;
+                                       // 3 = the block's builds only)
+    int mapTileCarry = 1;              // MapTileCarry (tilecarry 2026-12-14; S-051; user decision D4; default on
+                                       // since 2.0.2): menus/map_icon_build_once.cpp, the marker tiles kept after one map open's last
+                                       // build serve the next open's first build and the page builds in between (the fourth build's
+                                       // full check, no age limit); needs MapIconBuildOnce 1 (or lab 2) with its fourth-build pieces;
+                                       // live 0/1 (lab: 2 = verify the carried re-uses as MapIconBuildOnce 2 does)
+    int mapOpenSplit = 1;              // MapOpenSplit (mapopensplit 2026-12-14; S-051 D5; default on since 2.0.2):
+                                       // menus/map_open_split.cpp, the map open's marker attach run at the next frame's start
+                                       // (frame 1 = world without HUD as stock, frame 2 the same, frame 3 = the page) when that
+                                       // removes a red frame; start-up install when != 0 (needs NpcCreationPacing), then live 0/1
+                                       // (lab: 2 = every eligible open, 3 = verify, every other open)
+    int mapPlayerTurnReuse = 1;        // MapPlayerTurnReuse (mapcold 2026-12-15; S-051; default on since 2.0.2): a second
+                                       // marker list that differs only in the player marker's rotation keeps the icons
+    int mapIconAhead = 7;              // MapIconAhead (mapcold 2026-12-15; S-051; default on since 2.0.2): marker icons
+                                       // made behind loading screens for the next map open (needs MapIconKeep; start-up, then live)
+                                       // 1 on; + 2 spares for the local list too, the split's test per page (mapsplitfirst L1);
+                                       // + 4 the missing ones after the screen in frames with room, up to 4 short (C2)
+    int mapHiddenListLater = 5;        // MapHiddenListLater (mapcold 2026-12-15; S-051; default 0 until reviewed and measured): the
+                                       // markers of the map page that is not on screen are built a few frames after the open
+    int mapOpenSplitIcons = 1;         // MapOpenSplitIcons (mapzero 2026-12-15; S-051; default on since 2.0.2): a split
+                                       // open's markers are built with the held marker attach (after frame 1's draw), not in frame 1
+    int mapOpenSplitMarginMs = 2;      // MapOpenSplitMarginMs: a split that removes the red frame leaves both frames this far under 28 ms (0-10); live
+    int menuPreviewRefreshOnce = 0;    // MenuPreviewRefreshOnce (mapplay 2026-12-15; S-051; default 0 until reviewed and measured):
+                                       // menus/preview_refresh_once.cpp, the menu character's refreshes of one page opening: only
+                                       // the last one run; start-up install when != 0 (needs NpcCreationPacing), then live 0/1
+                                       // (lab: 2 = one line per menu activation)
+    int menuPreviewRefreshLater = 0;   // MenuPreviewRefreshLater (mapmargin 2026-12-15; S-051; default 0 until reviewed and measured):
+                                       // that last refresh at the end of the open's frame when the page does not show the character;
+                                       // needs MenuPreviewRefreshOnce; live 0/1
+    int captureShadowPoolKeep = 1;     // CaptureShadowPoolKeep (maplocal 2026-12-15; S-051; default on since 2.0.2):
+                                       // render/capture_shadow_pool.cpp, the world view's shadow page texture kept over a
+                                       // scene capture (the local map's pictures); start-up install when != 0, then live 0/1
+    int screenshotReadbackKeep = 0;    // ScreenshotReadbackKeep (maplocal3 2026-12-16; S-051; default 0 until reviewed and measured):
+                                       // saves/save_thumb.cpp, the memory a menu's or save's screenshot is copied into kept for the next
+                                       // one; needs SaveThumbnailAsync; live 0/1
+    int captureFsrCopySkip = 0;        // CaptureFsrCopySkip (maplocal3; S-051; default 0 as above): render/capture_fsr_skip.cpp, no colour
+                                       // copy for FSR 3 in scene captures it does not upscale; start-up install when != 0, then live 0/1
+    int transientHeapKeepMB = 0;       // TransientHeapKeepMB (maplocal3; S-051; default 0 as above, 128 meant): memory/transient_heap_keep.cpp,
+                                       // free transient heaps kept up to this; start-up install when > 0, then live 0..1024
+    int mapCaptureAnimWakeFix = 1;     // MapCaptureAnimWakeFix (menuanim 2026-12-13; S-051; game bug; default on
+                                       // since 2.0.2): menus/map_capture_anim.cpp, the local map's scene captures leave the drawn
+                                       // components' render times as they were; start-up install when != 0, then live 0/1
+    bool mapOpenPageFirst = true;     // MapOpenPageFirst (maptouch 2026-12-16; S-051; default on since 2.0.2):
+                                       // menus/map_open_page.cpp, the map opened after another tab of the menu: its page is set
+                                       // before the player menu is built, as on the game's other openings (start-up, then live)
+    int mapLocalCaptureLazy = 1;       // MapLocalCaptureLazy (mapcapbuild 2026-12-13; S-051; default on since 2.0.2):
+                                       // menus/map_local_capture.cpp, the local-map capture pairs of a map open (the map pages'
+                                       // two set-up pairs and the map menu's own) run placement-only while the world page is
+                                       // shown, one full pair run just before the local page's next read; start-up install when
+                                       // != 0, then live 0/1
+    int mapLocalCaptureOnce = 0;       // MapLocalCaptureOnce (maplocal2 2026-12-15; S-051; default 0 until reviewed and measured):
+                                       // menus/map_local_capture.cpp, an open on the local page: one set-up pair instead of two,
+                                       // the activation pair's depth picture a few frames later; needs MapPopupSpread and WaterInfoSkip
+                                       // (its detour counts the water work; without it nothing is left out, one log line); start-up
+                                       // install when != 0, then live 0/1 (lab: 2 set-up pairs only, 3 activation only)
+    int mapLocalCaptureInsideLater = 1;  // MapLocalCaptureInsideLater (mapinframe 2026-12-16; S-051; default on since 2.0.2):
+                                       // menus/map_local_capture.cpp, an open on the local page in an interior: the opening frame's two
+                                       // set-up pairs without material swap and captures, one pair at that frame's end; needs
+                                       // NpcCreationPacing, MapPopupSpread and WaterInfoSkip; start-up install when != 0, then live 0/1
+    int mapLocalShadersAhead = 1;      // MapLocalShadersAhead (mapinframe 2026-12-17; S-051; default on since 2.0.2):
+                                       // menus/map_local_capture.cpp, behind a loading screen into an interior the game's own map
+                                       // Trigger (captures stubbed) + Quit once, so the pieces' shaders for the map's material are
+                                       // asked for before the first map opening, never once the fade to the game has begun; needs
+                                       // NpcCreationPacing (its frame hook) and PrepareCollisionBehindLoadingScreen (the fade hook); installs
+                                       // the module's hooks; start-up install when != 0, then live 0/1
     int itemTileFast = 1;              // ItemTileFast (tilefastbuild 2026-12-11; S-051): menus/item_tile_fast.cpp, the container item list
                                        // build's re-use walk skipped when the list starts empty and its scroll-bar name search
                                        // remembered within one build; start-up install when != 0, then live 0/1 (lab: 2 = verify)
@@ -601,15 +688,54 @@ struct Config {
                                        // mesh rebuild asked only by the water visibility callback (every player-menu open / close) taken
                                        // back when the zone's mesh inputs equal its last rebuild's (Epic's UE 5.5 idea, narrower); start-up
                                        // install when != 0, then live 0/1 (lab: 2 = verify, the rebuild runs and its tree is compared)
-    int menuGpuWarm = 0;               // MenuGpuWarm (S-108, gpuwarm 2026-12-10; default 0 until measured and reviewed):
+    int menuGpuWarm = 3;               // MenuGpuWarm (S-108, gpuwarm 2026-12-10; default on since 2.0.2; the ini offers 3):
                                        // menus/menu_gpu_warm.cpp, r.AOGlobalDistanceFieldForceFullUpdate held while a player
                                        // menu is open, so the card's clock is up when the world returns (1 the whole menu,
                                        // resting after 5 s without input; 3 from the close press; lab 2 = from the old
                                        // engine's close request, measured too late); start-up, then live
+    int menuPrebuildLoad = 0;          // MenuPrebuildLoad (S-051 P2, menuprebuild 2026-12-11; default 0 until reviewed and measured):
+                                       // menus/menu_prebuild.cpp, the player menu's Slate built behind each loading screen so the
+                                       // first open after it does not build it (1 on, 2 on + verify log); start-up, then live
+    int menuPrebuildMB = 32;           // MenuPrebuildMB: the RAM cap of a tree built ahead (private bytes across the build)
+    int menuPageAhead = 0;             // MenuPageAhead (S-051 stage 2, menupageahead 2026-12-11; default 0 until built, reviewed and
+                                       // measured): menus/menu_pageahead.cpp, a spare inventory / magic / character page made behind
+                                       // each loading screen and handed out at the open's CreateInstanceInternal (1 on, 2 on + verify
+                                       // log); start-up (needs MenuPrebuildLoad's TakeWidget_Private detour, installed with it), then live
+    int menuPageAheadMB = 32;          // MenuPageAheadMB: RAM cap of all spares together (log-only for now)
+    int menuPageAheadIdle = 0;         // lab MenuPageAheadIdle: also make spares in idle open-menu frames (user decision 1b; NOT built yet)
+    int menuPageAheadTabs = 0;         // lab MenuPageAheadTabs: bit 1 hand out at tab switches too, bit 2 no G16 closing mark
+    int mapPageAhead = 1;              // MapPageAhead (S-051 2b, mappageahead 2026-12-14; default on since 2.0.2): a
+                                       // spare map page (MenuPageAhead's machinery, kind map) made behind loading screens and in idle
+                                       // frames of the open map; binds held, fresh-image check, class allow-list; 2 = verify log
+    int mapPageAheadIdle = 2;          // MapPageAheadIdle: 1 also in idle frames of the open map (user D2), 0 loading screens only
+    int mapPageSlateAhead = 1;         // MapPageSlateAhead (S-051 2b P2, mappagep2 2026-12-14; default on since 2.0.2):
+                                       // the held map spare's nested widgets get their Slate ahead (Construct held, replayed at the
+                                       // open's take); needs MapPageAhead; 2 = verify log
+    int menuOldHintDrop = 1;           // MenuOldHintDrop (S-051, mapmargin 2026-12-15; default on since 2.0.2): the button
+                                       // hints the last menu left are taken out before the player menu is built (same detour); live 0/1
+    int menuUnusedPageDrop = 1;        // MenuUnusedPageDrop (S-051, mapfirst 2026-12-15; default on since 2.0.2): the
+                                       // session's first player-menu open does not build the unused character page the start of the
+                                       // process left in the menu (menu_prebuild.cpp's TakeWidget_Private detour); 2 = log only (lab)
+    int menuPrebuildMap = 0;           // lab MenuPrebuildMap (mapshell 2026-12-14): MenuPrebuildLoad also builds the shell with the map page (NOT equivalence-checked)
+    int menuHintAhead = 1;             // MenuHintAhead (S-051, mapshell 2026-12-14; default on since 2.0.2): the player
+                                       // menu's footer hints made ahead as objects in calm frames, handed out at the open's creates
+                                       // (MenuPageAhead's CreateInstanceInternal detour); 2 = verify log, 3 = timing log (lab)
+    int menuPageAheadSlate = 0;        // lab MenuPageAheadSlate: stage 2b, the page's Slate / Construct ahead (needs the router hold; NOT built)
     int menuGpuWarmSignals = 3;        // lab MenuGpuWarmSignals: which close signals start mode 2 (1 player menu, 2 pause, 4 legacy)
     int gpuMenuShot = 1;               // GpuMenuShot (gpushot; public 1.3.0): menus/gpu_menu_shot.cpp, the menu backdrop's screenshot made
                                        // on the GPU; start-up install when != 0, then live 0/1; 3 = compare the next 4 with the
                                        // game's own picture (slow; lab: 2 = compute only + compare)
+    int gpuMenuShotSpare = 1;          // [Fixes] GpuMenuShotSpare (menushotspare, S-051 stage 1d; public default on since 2.0.2): menus/gpu_menu_shot.cpp, the
+                                       // takeover's zero placeholder texture is made ahead in a calm menu frame and handed out at the
+                                       // next takeover (needs GpuMenuShot); live 0/1
+    int gpuMenuShotSpareUploadAhead = 1;  // hidden [Fixes] GpuMenuShotSpareUploadAhead (spareup, S-051; default 1, live): the spare's
+                                       // 32 MB upload pool made ahead on OPF-PoolAhead when its make is being prepared in a menu
+                                       // (needs GpuPoolSpareAhead); 0 = as before (the render thread makes it at the make)
+    int gpuMenuShotBuffersAhead = 1;   // [Fixes] GpuMenuShotBuffersAhead (firstbuild 2026-12-17, S-051; default 0, the lab ini too unless a test sets
+                                       // it): menus/gpu_menu_shot.cpp, the takeover's two buffers (~63 MB at 4K) made behind a loading screen; live
+    int gpuMenuShotProbeAhead = 0;     // [Fixes] GpuMenuShotProbeAhead (mapbuild13, S-051 design L1; public default 0): menus/gpu_menu_shot.cpp,
+                                       // the back buffer's format learned during play by GpuMenuShot's own probe, so the session's first
+                                       // menu screenshot is taken over too (needs GpuMenuShot); live 0/1
     int menuLoadKeep = 1;              // [Fixes] MenuLoadKeep (menus/menu_load_keep.cpp, menubuild): what a menu / dialogue loads synchronously
                                        // (widget classes, item classes, textures) stays loaded across garbage collections; start-up
                                        // install when != 0, then live 0 off / 1 keep (lab 2: observe, log each load, keep nothing)
@@ -621,6 +747,13 @@ struct Config {
                                        // widgets, with their Slate trees, kept for the next open (1 = on; the lab's values: see
                                        // MapIconKeepMode). Start-up install when != 0 (needs MapPopupSpread != 0), then live
                                        // (applied at a frame end)
+    int mapIconKeepInOpen = 1;         // MapIconKeepInOpen (maplocal 2026-12-15; S-051; default on since 2.0.2): the
+                                       // same for markers the game clears and makes anew while the map is open (the local map's,
+                                       // 0.1 s after its open); needs MapIconKeep; live
+    int mapLocalListOnce = 0;          // MapLocalListOnce (maplocal2 2026-12-15; S-051; default 0 until reviewed and measured):
+                                       // menus/map_spread.cpp, an open on the local map page: its markers wait while the game sets
+                                       // up the other map and are built once, not twice; needs MapPopupSpread with 1 + 4 + 16
+                                       // (the second part also MapLocalCaptureLazy or MapLocalCaptureOnce at the start); live
     int drawBehindLoading = 3;         // DrawBehindLoadingScreen (loadreveal; public 1.3.0): the still-frozen world is drawn for
                                        // this many frames behind the opaque loading screen from StreamBehindLoadingScreen's
                                        // start (no unfreeze, no gate hold; 0 off, 2..10; live; needs StreamBehindLoadingScreen,
@@ -1214,6 +1347,13 @@ void SetCapSleepSkip(int bits, int maxMs, int addBack);  // monitor thread, each
 void LogCapSleepSkipStats();                             // stats interval (no line when nothing ran)
 bool CapSleepSkipTestSite(const GameModule& game);                             // self-test: the engine's GetMaxTickRate call it patches
 int CapSleepSkipTest(int which);                         // self-test: rate hook and decision on fakes (1 = as expected)
+bool InstallMenuCloseCapSkip(bool beforeGameCode);       // npc_pacing.cpp (MenuCloseCapSkip): start-up, after NpcPacing
+void SetMenuCloseCapSkip(bool on);                       // monitor thread, each second (live once installed)
+void LogMenuCloseCapSkipStats();                         // stats interval (no line without a new close message)
+int MenuCloseCapSkipTest(int which);                     // self-test: the rules and the engine's clock on fakes (1 = as expected)
+bool InstallMenuCloseMessages(bool beforeGameCode);      // menu_gpu_warm.cpp: the old engine's four close handlers counted (once, start-up)
+uint64_t MenuCloseMessages();                            // the counters' sum: a change is a new close message (any thread)
+int MenuCloseMessageSites();                             // 1 player menu, 2 pause, 4 container / barter, 8 book
 
 // collision_prepare.cpp (PrepareCollisionBehindLoadingScreen; called from the fade-to-game hook in fade_hook.cpp)
 struct CollisionPrepareFixInfo {
@@ -1809,6 +1949,61 @@ bool BowSneakAttackFixInfo(BowSneakInfo* out);
 void BowSneakAttackFixTestSetup(void* fakeThunk, void* const* fakePlayer, uint64_t (*clock)());  // self-test only
 // guards/persuasion_wheel_reset.cpp (PersuasionWheelResetFix, S-130: the persuasion wheel readied for the next round also
 // after a round that left the wheel data unchanged; the handler's call to SetWheelInitializingData goes to a hook)
+// ---- menus/map_open_page.cpp (MapOpenPageFirst) ----
+struct MapOpenPageSites {
+    uint8_t* refresh = nullptr;  // the open block's call of the map's on-show refresh (exe+0x65D95BD)
+    uint8_t* post = nullptr;     // the post of Show_Map_Menu (exe+0x656333B)
+    uint8_t* read = nullptr;     // its handler's GetCurrentPage call (exe+0x4734F6A)
+    uint8_t* update = nullptr;   // Map_Update_Page's jump into SetCurrentPage with a quest page (exe+0x473928A)
+    uint8_t* page = nullptr;     // Set_Map_Page's (exe+0x4733D46)
+    uint8_t* set = nullptr;      // VMapMenuViewModel::SetCurrentPage (exe+0x492D0B0)
+    uint8_t* handler = nullptr;  // exe+0x4734F00
+    void** player = nullptr;     // the old engine's player (exe+0x941F708), asked for its cell as the open block does
+    bool (*pause)() = nullptr;   // the pause menu is closing (exe+0x6727D50)
+    int32_t pageOff = 0, lastOff = 0;
+    // the map widget's RequestMapPositionUpdateWithGeometryValidation (exe+0x492A1D0) and its only call, in its exec thunk (exe+0x46A6E29);
+    // from its code: the canvas container (+0x4D0), its SetVisibility slot (+0x2C8), the waiting flag (+0x780) and position (+0x770)
+    uint8_t* request = nullptr;
+    uint8_t* requestFn = nullptr;
+    int32_t reqContainer = 0, reqVisSlot = 0, reqFlag = 0, reqPos = 0;
+};
+struct MapOpenPageInfo {
+    uint8_t* mem;
+    MapOpenPageSites s;
+    uint64_t posts, early, right, unread, dropped;
+    uint64_t notMap;  // the map asked for, but the open block would not go on to Set_Map_Page: left to the game
+    uint64_t waited;  // map position requests made to wait behind an earlier one (the page set early)
+    uint64_t lost;    // Set_Map_Page did not follow an early set
+};
+const char* MapOpenPageDiscover(const GameModule& game, MapOpenPageSites* out);  // patterns only; nullptr = all found, else what not
+bool InstallMapOpenPageFirst(bool beforeGameCode);  // six call / jump sites, after MapIconBuildOnce (one site is shared: ours calls its hook)
+void SetMapOpenPageFirst(bool enabled);             // live; off = the game's order
+void LogMapOpenPageFirstStats();
+bool MapOpenPageFirstInfo(MapOpenPageInfo* out);
+void* MapOpenPageTestSwapRequest(void* fn);         // self-test: the position request hook's onward call (returns the one before)
+// ---- guards/map_title.cpp (MapTitleFix) ----
+struct MapTitleSites {
+    uint8_t* setPage;   // VMapMenuViewModel::SetCurrentPage
+    uint8_t* setTitle;  // ... ::SetTitleProperties
+    const uint8_t* id1; // the title's two field ids (the property, its getter function)
+    const uint8_t* id2;
+    int32_t pageOff;
+    const uint8_t* menuRet[2];  // return addresses inside the open menu's two ways to the setter: the page change that asks for a new
+                                // title right after it (RegisterSendCurrentPageUpdatedHandler), the Blueprint-callable setter
+};
+struct MapTitleInfo {
+    uint8_t* fn;
+    uint8_t* mem;
+    void* hook;
+    uint64_t changes, sent, unread, inMenu;
+};
+void MapTitleTestCallers(const uint8_t** inOut);  // self-test: swaps the two return addresses
+const char* MapTitleDiscover(const GameModule& game, MapTitleSites* out);  // patterns only; nullptr = all found, else what not
+bool ApplyMapTitleFix();             // start-up (one entry detour)
+void SetMapTitleFix(bool enabled);   // switchable live; off = the game's call
+void LogMapTitleFixStats();
+bool MapTitleFixInfo(MapTitleInfo* out);
+
 struct PersuasionWheelResetInfo {
     uint8_t* call;   // Send_Wheel_Initialize_Data_Handler's call (now to the stub)
     uint8_t* stub;
@@ -2026,16 +2221,27 @@ struct WaterVolumeDryGroundInfo {
     void** firstSlot;
     void* hook;
     uint8_t* walkable = nullptr;   // CurrentFloor.IsWalkableFloor() in the movement code (pins +0x428 and its bits)
+    // footsteps part (s122step): the movement component's +0xC80 / +0xC70, the surface picker's return address, the slots
+    uint8_t* nearFn = nullptr;
+    uint8_t* deepFn = nullptr;
+    uint8_t* surfaceRet = nullptr;
+    int numFootSlots = 0;
+    void** firstFootSlot = nullptr;
+    void* footHook = nullptr;
+    uint64_t dryFoot = 0;          // footstep answers changed (State only)
 };
 bool WaterVolumeDryGroundDiscover(const GameModule& game, WaterVolumeDryGroundInfo* out);  // self-test (no writes, no log)
 bool InstallWaterVolumeDryGroundFix();           // start-up (vtable slots; safe at any time)
 void SetWaterVolumeDryGroundFix(bool enabled);   // switchable live; off = the game's answer
 void SetWaterVolumeDryGroundShallow(int tenths); // lab key WaterVolumeDryGroundShallow: the sea-level band, tenths of a uu (0 = 2.0), live
 void SetWaterVolumeDryGroundBandBody(bool needNoBody);  // lab key WaterVolumeDryGroundBandBody (default 0), live
+void SetWaterVolumeDryGroundFoot(bool on);       // lab key WaterVolumeDryGroundFoot (default 1): the footsteps part, live
 void WaterVolumeDryGroundTick();                 // monitor thread: finds the FName pool, a [drywater] line when the count grew
 bool WaterVolumeDryGroundState(WaterVolumeDryGroundInfo* out, uint64_t* dry, uint64_t* dryLow = nullptr);
 bool WaterVolumeDryGroundTestCall(void* fakeOrig, void* fakeWeakGet, const uint8_t* fakePool, const void* volume,
                                   const void* component);  // self-test only
+bool WaterVolumeDryGroundFootTestCall(const void* mover, bool in, const void* ret);  // self-test: the footsteps rule (ret nullptr = the picker)
+bool WaterVolumeDryGroundFootHookCall(void* fakeOrig, const void* mover);           // self-test: the hook, called from elsewhere
 // saves/save_thumb_leftover.cpp (SaveThumbLeftoverFix, shot130q; a game bug fix, also without the mod)
 struct SaveThumbLeftoverSites { uint8_t* serviceBind; uint8_t* addRawCall; uint8_t* callback; uint8_t* removeCall; uint8_t* engineDelegate; uint8_t* rawExec; };
 const char* SaveThumbLeftoverDiscover(const GameModule& game, SaveThumbLeftoverSites* out);  // nullptr = all found (self-test too)
@@ -2109,6 +2315,10 @@ void LogFrameGenPacingStats();
 // S-060 (CmdMemPregrow): 1 = AMD's frame generation presenter can have no presents pending (generation configured off, or never
 // configured, and no configure under way); 0 = it can; -1 = can't be seen (the library is loaded, its ffxConfigure not watched).
 int FrameGenPresentsQuiet();
+// MapOpenSplit: 0 = AMD's frame generation is on; 1 = off: AMD's seen off and no library of another maker's loaded; 2 = another maker's
+// may be on (one of those libraries loaded, or AMD's not loaded: whether theirs is switched on is not known); -1 = not seen
+int FrameGenState();
+int FrameGenStateRule(bool watched, bool amdLoaded, bool quiet, bool otherLoaded, int layer);  // pure (self-tested); layer = GpuMenuShotLayerSeen()
 uint32_t FrameGenSwitches();                 // changes of the configured frame generation state seen so far
 // FrameGenOffRaceFix (S-076): frame generation configures reach AMD one at a time, and an "on" (RHI thread) that overlaps the
 // game's "off" (render thread) returns OK without reaching AMD. Live; acts only once AMD's ffxConfigure is watched
@@ -2189,6 +2399,8 @@ bool MonitorNativeCacheTestPreferred(int32_t x, int32_t y, uint32_t* w, uint32_t
 void MonitorNativeCacheTestHook(void* getMonitorsInfo, void* monitors);  // self-test: the redirected call with a fake GetMonitorsInfo
 size_t MonitorNativeCacheTestEntries();  // self-test: kept answers
 void SampleMonitorRegistry(std::vector<uint8_t>& out);  // menus/monitor_registry.cpp: every monitor device's id + registry values (empty = not all read)
+void MonitorRegistryTestSetup(void* classDevs, void* enumInfo, void* openKey, void* destroy, void* deviceId, void* enumValue,
+                              void* closeKey, void* openSubKey);  // self-test: fake setupapi/cfgmgr32/advapi32 calls (all nullptr = real)
 
 // SeparableSkinAbove4K (trade-off): separable skin scattering while the render is wider than 4K (skin_separable.cpp).
 void SetSeparableSkinAbove4K(bool on);            // once per second from the monitor; live
@@ -2532,6 +2744,252 @@ void ItemTileFastBuildBegins(DWORD tid);
 void ItemTileFastBuildEnds();
 int ItemTileFastTestLogic();          // self-test: a fake tile tree, every look-up against the game's search re-written; 0 = pass
 int ItemTileFastTestThunks();         // self-test: the two machine-code thunks run on real memory; 0 = pass
+// map_icon_build_once.cpp (MapIconBuildOnce, mapbuild4 2026-12-13, S-051): the old engine's world-map marker build runs three
+// times in one map open; builds 2 and 3 keep build 1's marker tiles (teardown skipped, template calls answered from build 1)
+struct MapIconBuildOnceSites {
+    uint8_t* ui = nullptr;         // the old interface update (exe+0x65D74D0): entry detour (7 bytes) = the window
+    uint8_t* show = nullptr;       // its open block: the map's on-show refresh call (exe+0x65D95BD -> exe+0x66FB900)
+    uint8_t* page2 = nullptr;      // Set_Map_Page calls (exe+0x65D96F8 / exe+0x65D9704 -> exe+0x6563550)
+    uint8_t* page4 = nullptr;
+    uint8_t* all = nullptr;        // "update all player pages" (exe+0x65D9779 -> exe+0x656C200)
+    uint8_t* showFn = nullptr;
+    uint8_t* pageFn = nullptr;
+    uint8_t* allFn = nullptr;
+    uint8_t* build = nullptr;      // the marker build exe+0x6565BC0
+    uint8_t* buildPage = nullptr;  // its call in Set_Map_Page (exe+0x6563690)
+    uint8_t* buildCur = nullptr;   // its call in Update_Current_Page (exe+0x65638A0)
+    uint8_t* tear = nullptr;       // the teardown's `mov rbx,[rax+68h]; test rbx,rbx` (exe+0x65661C3, 7 bytes)
+    uint8_t* resume = nullptr;     // past the teardown's list clear (exe+0x65661FE)
+    uint8_t* inst[4] = {};         // the four map_world_icon template calls (exe+0x6566271, 0x65669FD, 0x6566D02, 0x65673D1)
+    uint8_t* instFn = nullptr;     // exe+0x66F9590
+    uint8_t* post = nullptr;       // the icon list's post call (exe+0x6567A37)
+    uint8_t* postFn = nullptr;     // exe+0x655B3B0
+    // phase b, the fourth build (mapfourth 2026-12-14): found when all of these are (else only the block's builds take part)
+    bool fourth = false;
+    const char* fourthWhy = nullptr;  // why not found (log line)
+    uint8_t* upd = nullptr;        // the page update exe+0x65633B0 (VMapMenuHandlers::UpdatePage's callee)
+    uint8_t* updBuild = nullptr;   // its call of the marker build (exe+0x65634ED)
+    uint8_t* setF = nullptr;       // the float trait setter exe+0x66F55C0 (entry detour, 6 bytes)
+    uint8_t* setS = nullptr;       // the string trait setter exe+0x66F5630 (entry detour, 6 bytes)
+    uint8_t* buildEnd = nullptr;   // the build's .pdata end (its own trait writes' return addresses)
+};
+bool MapIconBuildOnceFind(const GameModule& game, MapIconBuildOnceSites* out);  // all by byte pattern, cross-checked
+bool InstallMapIconBuildOnce(bool beforeGameCode);  // thirteen sites + four for the fourth build (start-up only; late: refused)
+void SetMapIconBuildOnce(int mode);   // live (next interface update): 0 off, 1 on (lab 2 verify, lab 3 block builds only)
+void SetMapTileCarry(int mode);       // MapTileCarry (tilecarry): live, 0 off, 1 on (lab 2 verify); no effect without the fourth build
+int MapTileCarryTestLogic();          // self-test: MapTileCarry's carried re-use and refusals with the same fakes; 0 = pass
+void LogMapIconBuildOnceStats();
+int MapIconBuildOnceTestLogic();      // self-test: a fake menu and build through the hooks; 0 = pass
+int MapIconBuildOnceTestThunk();      // self-test: the teardown thunk on real memory; 0 = pass
+// map_open_split.cpp (MapOpenSplit, mapopensplit 2026-12-14, S-051 D5): the map open's marker attach (the shell show's UI
+// context push) held to the next frame's start, the session ended at the open command, the shell's fades held one frame
+struct MapIconWork {  // map icon lists built so far by MapPopupSpread's hooks (counts and time), and lists that reused their icons
+    uint64_t lists = 0, entries = 0, us = 0, reused = 0;
+};
+struct MapIconCarry {  // MapOpenSplitIcons: what happened to the lists that waited for the replay
+    int waiting = 0;             // lists still waiting when the replay began
+    int readers = 0;             // calls let through without building (their answer does not depend on the icons)
+    int early = 0, earlyWhy = 0;  // lists built before the replay, and the first reason
+    int gone = 0;                // lists whose map widget was gone
+};
+struct MapOpenSplitSites {
+    uint8_t* exec = nullptr;       // the handler-call command's Execute exe+0x4590DA0
+    void** execSlot = nullptr;     // ... its vtable slot (exe+0x8613408)
+    uint8_t* handler = nullptr;    // the map open handler exe+0x4734F00
+    uint8_t* show = nullptr;       // the shell show it calls exe+0x470F320
+    uint8_t* siteCall = nullptr;   // the push's call in it exe+0x470F4B8 (the held call; return address +5)
+    uint8_t* push = nullptr;       // the UI context push exe+0x45B46C0 (entry detour, 6 bytes)
+    uint8_t* pop = nullptr;        // the UI context pop exe+0x45B8950 (entry detour, 5 bytes)
+    uint8_t* menuMode = nullptr;   // menu mode exe+0x48CE8E0
+    uint8_t* set[3] = {};          // HUD / reticle IsMenuMode, menu visibility setters (entry detours, 10 bytes)
+    uint32_t setOff[3] = {};       // ... their byte fields (+0x151 / +0x129 / +0x112)
+    uint8_t* tick = nullptr;       // UUMGSequencePlayer::Tick exe+0x2B559E0 (entry detour, 6 bytes)
+    uint32_t tickComp = 0, tickFlags = 0, tickStatus = 0;  // BlockedDeltaTimeCompensation, the flag byte, PlayerStatus
+};
+const char* MapOpenSplitFindSites(const GameModule& game, MapOpenSplitSites* out);  // nullptr = all found; else what not
+bool InstallMapOpenSplit(bool beforeGameCode, bool pacingHooked);  // start-up only; needs NpcCreationPacing
+void SetMapOpenSplit(int mode, int marginMs);  // live: 0 off, 1 on (lab 2 every eligible open, lab 3 verify)
+void SetMapOpenSplitIcons(int on);             // MapOpenSplitIcons: live 0 / 1 (needs MapOpenSplit and MapPopupSpread with 1)
+void LogMapOpenSplitStats();
+void MapOpenSplitFrameEdge();      // npc_pacing.cpp: MaxTickRateHook's entry, game thread (frame bookkeeping)
+void MapOpenSplitEdgeReplay(uint64_t movedUs = 0, uint64_t picturesUs = 0);  // npc_pacing.cpp: MaxTickRateHook, after LedgerSleepBegin, before the cap's wait (the
+                                                   // replay; movedUs: the menu character's refresh that ran right before it)
+const void* NpcPacingRunHookCode();   // npc_pacing.cpp: RunSessionHook (MapOpenSplit self-test: its call lines)
+const void* NpcPacingFrameRunCode();  // npc_pacing.cpp: FrameRun
+bool NpcPacingCapHooked();            // npc_pacing.cpp: the frame-rate cap hook (MaxTickRateHook) is installed
+void MapOpenSplitFrameStart();     // npc_pacing.cpp: FrameRun's start (fallback replay)
+void MapOpenSplitBeforeSession();  // npc_pacing.cpp: another pairing session runs on the game thread (replay first)
+struct MapOpenSplitTestFakes {
+    void* handler;                 // the value [cmd+18h] must hold
+    void *exec, *push, *pop, *set[3], *tick;  // the "originals"
+    uint32_t setOff[3], tickComp, tickFlags, tickStatus;
+    int identity, input;           // -1 real; identity 0/1 = refuse / pass; input = keys held
+    int (*frameClock)(uint64_t* elapsed);
+};
+struct MapOpenSplitTestState {
+    bool held, disarmed;
+    uint64_t fadeFrame;
+    int fadeHeld, lastPoint;
+    uint64_t opens;
+    uint64_t iconsF1, iconsReplay;  // MapOpenSplitIcons: markers built in frame 1 / in the replay (the last held open)
+    int iconsEarly;
+};
+void MapOpenSplitTestSetup(const MapOpenSplitTestFakes& f);  // self-test: fakes instead of the game (installed state)
+void MapOpenSplitTestSetIdentity(int identity, int input);
+void* MapOpenSplitTestHook(int which);  // 0 Execute, 1 push, 2 pop, 3-5 setters, 6 tick
+MapOpenSplitTestState MapOpenSplitTestRead();
+struct MapOpenSplitPrediction {
+    uint64_t f1, f2, f3, f4, stock;  // the split's frames 1-4 and the stock open frame, us
+};
+MapOpenSplitPrediction MapOpenSplitTestPredict(uint64_t t1, bool afterLoad);
+bool MapOpenSplitTestWorth(const MapOpenSplitPrediction& p, uint64_t marginUs, int fg);  // the arm rule on a prediction
+uint64_t MapOpenSplitTestIconUsLoad(int need, int have, bool local);  // frame 2's icon estimate of a first open after a load (markers ready)
+bool MapOpenSplitTestCounts(const MapOpenSplitPrediction& p, uint64_t marginUs, int fg);  // self-test: the refusal counts toward forgetting (review S2-3)
+bool MapOpenSplitTestPrint(uint64_t shell, uint64_t page, uint64_t map);                 // the allow-list
+uint64_t MapOpenSplitTestStockMapPrint();
+void MapOpenSplitTestMoved(uint64_t* replayUs, uint64_t* movedUs);  // the last open's replay time and the character refresh in it
+void MapOpenSplitTestMovedSample(uint64_t us);
+void MapOpenSplitTestFg(int fg);  // what FrameGenState() is taken to say (-2 = ask it)
+int MapOpenSplitTestWhy();        // the last open's refusal (0 = split)
+void MapOpenSplitTestSample(bool split, uint64_t rest, uint64_t push, uint64_t icons);  // one measured kept open, us
+void MapOpenSplitTestRefused(bool byPrediction);
+void MapOpenSplitTestRefusedLoad(bool byPrediction);                    // the same for the first opens after a loading screen
+void MapOpenSplitTestAfterLoad(int ready, int need, int have);          // the next open is the first after a load; ready -1 = ask MapIconsReady
+void MapOpenSplitTestShown(int shown, bool local);                      // the map page the next first open shows (-2 = read it); local: its need is the local list's
+const char* MapOpenSplitTestNotReady();                                 // the last open: why its markers were not ready (nullptr = ready)
+void MapOpenSplitTestSampleLoad(uint64_t rest, uint64_t push, uint64_t icons, uint64_t b2);
+// self-test: an entry detour built by the key's own builder on test memory (fn: the function, steal: whole instructions);
+// returns the trampoline or nullptr
+void* MapOpenSplitTestDetour(uint8_t* fn, size_t steal, void* hook, uint8_t* mem);
+void MapOpenSplitTestOff();
+// render/capture_shadow_pool.cpp (CaptureShadowPoolKeep, maplocal 2026-12-15, S-051)
+struct CaptureShadowPoolSites {
+    uint8_t* call = nullptr;        // the deferred renderer's call of the shadow map set-up (exe+0x1D5C07E)
+    uint8_t* initialize = nullptr;  // ... its target, FVirtualShadowMapArray::Initialize (exe+0x242FB10)
+    uint32_t field = 0;             // the cache manager's page texture (0xB0)
+};
+const char* CaptureShadowPoolFind(const GameModule& game, CaptureShadowPoolSites* out);  // nullptr = all found
+bool InstallCaptureShadowPool(bool beforeGameCode);
+void SetCaptureShadowPool(int mode);
+void CaptureShadowPoolFrameEnd();  // GT, NpcCreationPacing's frame end: a texture no world view came back for
+void LogCaptureShadowPoolStats();
+int CaptureShadowPoolTestLogic();  // self-test: the wrapper on a fake texture pool; 0 = all passed
+bool SceneCaptureFlagOffset(const GameModule& game, uint32_t* out);  // FSceneView::bIsSceneCapture's place in a view, from the same call
+// render/capture_fsr_skip.cpp (CaptureFsrCopySkip, maplocal3 2026-12-16, S-051)
+struct CaptureFsrSites {
+    uint32_t capture = 0;           // FSceneView::bIsSceneCapture (0x1ABA)
+    uint32_t viewInfo = 0;          // ... bIsViewInfo, right before it (0x1AB9)
+    uint32_t family = 0;            // ... Family (0x10)
+    uint32_t upscaler = 0;          // FSceneViewFamily::TemporalUpscalerInterface (0x118)
+    uint8_t* passConfig = nullptr;  // GetMainTAAPassConfig (exe+0x21DA8B0)
+};
+const char* CaptureFsrFind(const GameModule& game, uint8_t* postRenderOpaque, CaptureFsrSites* out);  // nullptr = all found
+bool InstallCaptureFsrSkip(uint8_t* postRenderOpaque, bool slotHooked);
+void SetCaptureFsrSkip(int on);
+bool CaptureFsrSkipNow(const void* views);  // render thread, from water_info.cpp's FsrHook
+void LogCaptureFsrSkipStats();
+int CaptureFsrSkipTestLogic();              // self-test: fake views; 0 = all passed
+// memory/transient_heap_keep.cpp (TransientHeapKeepMB, maplocal3 2026-12-16, S-051)
+struct TransientHeapKeepSites {
+    uint8_t* collect = nullptr;  // FRHITransientHeapCache::GarbageCollect (exe+0x1CBFB00)
+    uint8_t* acquire = nullptr;  // ... Acquire's walk over the free list (exe+0x1CBD632)
+    void** slots[8] = {};        // the vtable slots that hold GarbageCollect
+    int slotCount = 0;
+};
+const char* TransientHeapKeepFind(const GameModule& game, TransientHeapKeepSites* out);  // nullptr = all found
+bool InstallTransientHeapKeep(bool beforeGameCode);
+void SetTransientHeapKeep(int mb, bool relief);  // monitor thread, once a second
+int TransientHeapKeepBudgetStep(int mb, bool relief, uint64_t vram, uint64_t vramBudget);
+void LogTransientHeapKeepStats();
+int TransientHeapKeepTestLogic();  // self-test: a fake cache and the engine's clean-up and Acquire; 0 = all passed
+// preview_refresh_once.cpp (MenuPreviewRefreshOnce, mapplay 2026-12-15, S-051)
+struct PreviewRefreshOnceSites {
+    uint8_t* call = nullptr;         // the virtual call in RefreshAppearance's exec thunk (exe+0x46B2B7E)
+    uint32_t slot = 0;               // its vtable offset (0xAA8)
+    uint8_t* activated = nullptr;    // the player menu shell's NativeOnActivated (exe+0x48EBDD0)
+    void** activatedSlot = nullptr;  // ... its vtable slot (exe+0x7C81E10)
+    uint32_t effect = 0;             // the character's running status effect (0xCF0), from its texture-effect relay exe+0x484EA90
+};
+const char* PreviewRefreshOnceFind(const GameModule& game, PreviewRefreshOnceSites* out);  // nullptr = all found
+bool InstallPreviewRefreshOnce(bool beforeGameCode, bool pacingHooked);
+void SetPreviewRefreshOnce(int mode);
+void SetPreviewRefreshLater(int mode);   // MenuPreviewRefreshLater (mapmargin, S-051): monitor thread, live once the key above is installed
+uint64_t PreviewRefreshFrameEdge();         // npc_pacing.cpp, game thread: the frame is handed over (or the next one's first pairing run)
+void LogPreviewRefreshOnceStats();
+size_t PreviewRefreshOnceStub(uint8_t* stub, void* hook);  // the call site's stub (self-test: run on test memory)
+void PreviewRefreshOnceTestSetup(void (*(*pick)(void*))(void*, uint8_t), void (*activated)(void*), void* fname);
+void PreviewRefreshOnceTestRefresh(void* self, uint8_t flags, const void* stack);
+void PreviewRefreshOnceTestActivate(void* shell);
+bool PreviewRefreshOnceTestDisarmed();
+bool PreviewRefreshOnceTestWaiting();
+void PreviewRefreshOnceTestController(void* pc);
+bool PreviewRefreshLaterFind(const GameModule& game, uint8_t** owner, uint8_t** service);  // the screenshot service's two getters
+void PreviewRefreshOnceTestService(uint8_t* (*owner)(), uint8_t* (*service)(uint8_t*));
+void PreviewRefreshOnceTestOff();
+// map_local_capture.cpp (MapLocalCaptureLazy, mapcapbuild 2026-12-13, S-051): the local map's two scene captures
+// (ULocalMapManager TriggerLocalMapMode / QuitLocalMapMode)
+struct MapLocalCaptureSites {
+    void** trigEntry = nullptr;    // TriggerLocalMapMode's code slot in the manager's native table (exe+0x7B44D68)
+    void** quitEntry = nullptr;    // QuitLocalMapMode's (exe+0x7B44D48; found for its impl, not written)
+    void** readEntry[5] = {};      // the map widget's Load/Get texture natives (LoadSecondPassRenderTarget first)
+    uint8_t* trigImpl = nullptr;   // exe+0x48445A0
+    uint8_t* quitImpl = nullptr;   // exe+0x483A290
+    void** initEntry = nullptr;    // the map widget's InitializeMapWidget_LocalMap code slot (exe+0x7CD4088)
+    uint8_t* initTrigCall = nullptr;  // InitializeMapWidget_LocalMap's own call of the Trigger impl (exe+0x4920DF2)
+    uint8_t* initQuitCall = nullptr;  // ... and of the Quit impl right after it (exe+0x4920DFA; checked, not written)
+    uint8_t* swapCall = nullptr;   // Trigger's per-primitive material swap call (exe+0x48446FF -> exe+0x483FA40)
+    uint8_t* capCall[2] = {};      // Trigger's CaptureScene calls on the depth / base-colour component (exe+0x4844930 / +0x4844984)
+    uint8_t* swapFn = nullptr;     // exe+0x483FA40
+    uint8_t* restoreFn = nullptr;  // exe+0x483FD40 (the swap's way back, also QuitLocalMapMode's; per map entry)
+    uint8_t* captureFn = nullptr;  // USceneCaptureComponent2D::CaptureScene (exe+0x30691B0)
+    float* posX = nullptr;         // the player position Trigger reads (exe+0x8FAA488 / +0x8FAA48C)
+    float* posY = nullptr;
+    uint8_t* angOn = nullptr;      // its angle flag and value (exe+0x941DA39 / +0x941DA3C)
+    float* ang = nullptr;
+    uint32_t pageOff = 0;          // VMapMenuViewModel's current page byte (+0xE0, from GetCurrentPage's getter)
+    // how Trigger tells an interior: the manager's world +0xB0, its game instance +0x1B8, exe+0x4702970 of it, the level +0x78, its byte +0xBB
+    uint32_t placeWorld = 0, placeGame = 0, placeLevel = 0, placeByte = 0;
+    uint8_t* placeFn = nullptr;
+    uint8_t* openRet = nullptr;    // the map key's open handler after its "show" call (exe+0x4735027)
+};
+// nullptr = all found, else what is missing; live = also accept table entries another fix already wrapped
+const char* MapLocalCaptureFind(const GameModule& game, MapLocalCaptureSites* out, bool live);
+bool InstallMapLocalCapture(bool beforeGameCode);  // seven native-table entries + four call sites (start-up only; late: refused)
+void SetMapLocalCapture(int lazy);    // live once installed
+void SetMapLocalCaptureOnce(int mode);  // MapLocalCaptureOnce (maplocal2): live once installed
+void SetMapLocalCaptureInsideLater(int on);  // MapLocalCaptureInsideLater (mapinframe): live once installed
+void SetMapLocalShadersAhead(int on);  // MapLocalShadersAhead (mapinframe 2026-12-17): live once installed
+void MapLocalShadersAheadFrame();      // npc_pacing.cpp, game thread, each frame's end: behind a loading screen into an interior, the map's material asked for once
+uint64_t MapLocalCaptureEdge(bool cap);        // npc_pacing.cpp: the frame is handed over, before its wait: the pair the opening frame left out; its time (us)
+// MapPopupSpread's window around each main pairing run (game thread): MapLocalCaptureOnce settles there what it left out
+void MapLocalCaptureStep(bool begin, uint64_t frame, double busyMs, bool room);
+uint64_t MapLocalPlacement();  // what the local map's marker positions are projected through, as one number (0 = not known)
+void LogMapLocalCaptureStats();
+int MapLocalCaptureTestLogic();       // self-test: the decisions with fake objects; 0 = pass
+int MapLocalCaptureTestInside();      // ... MapLocalCaptureInsideLater, run by it; 0 = pass
+int MapLocalShadersAheadTest();       // ... MapLocalShadersAhead, run by it; 0 = pass
+const char* MapLocalShadersAheadNaniteProbe(const GameModule& game, const uint8_t* const* collect, int n, int* calls, uint64_t out[4]);  // review4 S3-1
+const char* MapLocalShadersAheadAuditProbe(const GameModule& game, const uint8_t* const* collect, int n, uint64_t* pick, uint64_t out[20]);  // nanite ask
+const char* MapLocalShadersAheadImplProbe(const GameModule& game, const uint8_t* const* collect, int n, uint64_t* impl, uint64_t out[5]);  // nancover
+int MapLocalShadersAheadDirectTest(); // ... its direct ask after the fade-in (firstbuild2): code reading and asks on fakes; 0 = pass
+const char* MapLocalShadersAheadDirectProbe(const GameModule& game, const uint8_t* swapFn, const uint8_t* setFn, const uint8_t* preFn, uint64_t out[8]);  // self-test
+int MapLocalCaptureTestStubs();       // self-test: the call-site stubs on executable memory; 0 = pass
+// map_capture_anim.cpp (MapCaptureAnimWakeFix, menuanim 2026-12-13, S-051; game bug): the local map's scene captures do not
+// mark the characters they draw as rendered (no 1 s animation burst behind the paused map)
+struct MapCaptureAnimSites {
+    uint8_t* lrt = nullptr;       // FPrimitiveSceneInfo::UpdateComponentLastRenderTime (exe+0x21E8EB0; entry -> our stub)
+    uint8_t* rtCall = nullptr;    // UpdateSceneCaptureContent_RenderThread's call of the deferred path (exe+0x22EA96C)
+    uint8_t* deferred = nullptr;  // UpdateSceneCaptureContentDeferred_RenderThread (exe+0x22E9BE0)
+    uint8_t* capture = nullptr;   // USceneCaptureComponent2D::CaptureScene (exe+0x30691B0; entry detour)
+    uint8_t* trigCall[2] = {};    // TriggerLocalMapMode's two CaptureScene calls (exe+0x4844930 / +0x4844984; read, not written)
+    uint32_t worldOff = 0, timeOff = 0, lastOff = 0;  // component WorldPrivate +0xB0, UWorld::TimeSeconds +0x6C0, LastRenderTime +0x384
+};
+const char* MapCaptureAnimFind(const GameModule& game, MapCaptureAnimSites* out);  // nullptr = all found, else what is missing
+bool InstallMapCaptureAnim(bool beforeGameCode);  // start-up only (three sites)
+void SetMapCaptureAnim(int on);                   // live once installed
+void LogMapCaptureAnimStats();
+int MapCaptureAnimTestStub();                     // self-test: the entry stub on executable memory; 0 = pass
+int MapCaptureAnimTestLogic();                    // self-test: CaptureScene's note and the render wrapper with fakes; 0 = pass
 // water_rebuild_skip.cpp (WaterRebuildSkip, waterskip 2026-11-25, S-039): the visibility callback's needless water-mesh rebuilds
 struct WaterRebuildSkipSites {
     uint8_t* notify = nullptr;   // UWaterSubsystem::NotifyWaterVisibilityChangedInternal (detoured)
@@ -3110,6 +3568,13 @@ void LogSceneClockCarryStats();                    // one line when the clock wa
 bool SceneClockCarryDiscover(const GameModule& game, SceneClockCarryInfo* out);  // self-test (no writes)
 size_t SceneClockCarryBuildStub(uint8_t* code, void* data, float* t);  // a site's stub (131 bytes; called, ends in ret)
 bool SceneClockCarryInstalledInfo(uint8_t** sites, uint8_t** stub, float** t, void** data);
+// guards/cloud_empty_layer.cpp (CloudEmptyLayerFix, S-118): the clouds' second layer with a coverage of 0 stays empty
+bool InstallCloudEmptyLayerFix(bool beforeGameCode);  // start-up only (installed off; SetCloudEmptyLayerFix switches it)
+void SetCloudEmptyLayerFix(int mode);                 // live: 0 = the game's values, bit for bit; 1; 2 (for tests)
+void CloudEmptyLayerTick();                           // monitor thread, every second: a few log lines per session
+const char* CloudLayerFind(const GameModule& game, uint8_t** fill);  // nullptr = found (no writes)
+uint64_t CloudLayerTestFingerprint();                 // self-test: of a set made in the test
+int CloudLayerTestLogic();                            // self-test: the rule on that set; 0 = all passed
 // guards/compass_heading.cpp (CompassMountedHeadingFix, S-105): mounted in third person, the HUD compass's heading is taken
 // from the camera at the moment the controller sets the compass offset (the game mixes the old engine's horse heading with
 // the Unreal horse's yaw, two samples of a turning horse: the compass shook).
@@ -3354,6 +3819,7 @@ bool InstallGpuPoolKeep(bool beforeGameCode);  // the 20-frame CleanUpAllocation
 void SetGpuPoolKeep(int mb);                    // live budget; 0 = give kept pools back (one per allocator per frame)
 void LogGpuPoolKeepStats();
 // the budget to apply now: 0 under MemoryRelief or while video memory + the budget is over the DXGI budget (512 MB hysteresis)
+bool GameImportIsEnterCriticalSection(const GameModule& game, const uint8_t* slot);  // the exe's import entry of that name
 int GpuPoolKeepBudgetNow(int mb, bool relief);  // monitor thread, once a second (LatestGameVram)
 int GpuPoolKeepBudgetStep(int mb, bool relief, uint64_t vram, uint64_t vramBudget);  // the same step on given values (self-test)
 bool GpuPoolKeepTestDefrag(const GameModule& game, uint32_t* entry, uint32_t* step);  // self-test only: Defrag's +24h / +60h checks
@@ -3412,6 +3878,25 @@ bool GpuPoolSpareTestEndTimedOut();              // self-test only: the end's wa
 void GpuPoolSpareTestEndWait(uint32_t ms);       // self-test only: the end's longest wait
 bool GpuPoolSpareTestUntouched(void* pool, uint32_t size, uint32_t type);  // self-test only
 void GpuPoolSpareTestCounts(uint64_t* taken, uint64_t* made, uint64_t* under, uint64_t* back, uint64_t* noRoom, bool* broken);
+// spareup (S-051): the menu spare's 32 MB upload pool made ahead on OPF-PoolAhead (GpuMenuShotSpareUploadAhead, hidden, live)
+void SetGpuPoolSpareUploadAhead(bool on, bool relief, bool loadPeak);  // monitor thread; relief = MemoryRelief's own (+ VramDemote);
+                                                          // loadPeak = LoadPeakKeepsBack's episode (spareup2)
+int GpuPoolSpareUploadBehindScreen(uint64_t bytes);       // spareup2, game thread: behind a loading screen after its load work; answers
+                                                          // as below, 5 = UploadMemoryKeep does not keep pools for the session
+int GpuPoolSpareUploadAhead(uint64_t bytes);              // game thread: 0 requested, 1 one pending/made, 2 size not seen yet, 3 off,
+                                                          // 4 not needed (the game holds a pool of that size: review S2-1)
+void GpuPoolSpareUploadDone();                            // game thread: the menu's make issued or its run ended (held one back 2 s later)
+int GpuPoolSpareUploadState();                            // 0 none, 1 pending or being made, 2 ready
+int GpuPoolSpareUploadScreenFade(double* madeBeforeMs);   // spareup2 fixes, game thread: the requesting screen's fade-in began (S2-1);
+                                                          // 0 none, 1 pending (dropped), 2 being made, 3 ready (made that long before)
+void GpuPoolSpareUploadScreenBack();                      // game thread: the use climbed back toward the screen's highest (S1-1)
+void GpuPoolSpareUploadScreenBegan();                     // game thread: a new loading screen began (S2-2: our thread looks now)
+void GpuPoolSpareTestUpCounts(uint64_t* taken, uint64_t* under, uint64_t* made, uint64_t* back);  // self-test only
+void GpuPoolSpareTestUpAge(uint64_t ms);                  // self-test only
+void GpuPoolSpareTestUpKeep(int hooked, uint32_t freeing);  // self-test only: UploadMemoryKeep's clean-up as if hooked; -1 real
+void GpuPoolSpareTestUpMaking(bool making);              // self-test only: a pending upload spare as if being made
+void GpuPoolSpareTestUpScreen(int64_t sinceMs, int keepSession);  // self-test only: loading screen up since (ms; 0 none; -1 real); keep 0/1/-1
+uint64_t GpuPoolSpareTestUpScreenMade();                  // self-test only: pools made behind a loading screen
 int GpuPoolSpareTestReady(const void* allocator);  // self-test only: ready spares (nullptr = all)
 void GpuPoolSpareTestEnd();                      // self-test only
 void SetAllocatorTrimCopyFloor(int floor);            // copy pool kept at >= floor outside over-budget mode; 0 = off; live
@@ -3597,8 +4082,11 @@ void NpcPacingTestSetup(const NpcPacingTestFakes& fakes);  // self-test only
 NpcPacingTestState NpcPacingTestRead();                    // self-test only
 bool NpcPacingPlayerPos(double* x, double* y, double* z);  // game thread: the player's position (UE units), if known
 double NpcPacingCapPeriodUs();                              // the engine's frame-rate cap period in us (0 = uncapped / not known)
+uint64_t NpcPacingLastSleepUs();
+int64_t NpcPacingSinceCapEndUs();  // this frame's game-thread time so far (since the cap's wait ended); -1 unknown                            // the frame-rate cap's last wait in us (0 = not installed / no wait)
 void* NpcPacingPlayerController();                          // game thread: the play world's first player controller, or null
 bool NpcPacingOnGameThread();                              // this is NpcCreationPacing's game thread (known after its first frame)
+uint32_t NpcPacingTestGameThread(uint32_t id);               // self-test: sets that thread id, returns the one it replaces
 bool NpcPacingLastPlayerPos(double* x, double* y, double* z);  // any thread: the last one the game thread saw (crash report)
 int NpcPacingActorLocationSelfTest(char* why, size_t cap);    // self-test: ActorLocation's class check against the old reads
 // ClothBuildDefer (game thread): inside a unit of a far, unseen actor in a frame that defers: true, that unit's owner
@@ -3661,6 +4149,7 @@ void HitchLedgerDrain();                           // monitor thread, once a sec
 void LedgerPreActorTick();                         // game thread (NpcCreationPacing's hooks and the fade hook)
 void LedgerPostActorTick();
 void LedgerSleepBegin();
+void LedgerSleepWork(uint64_t us);  // ... this much after it was our own work (MapPageAheadIdle's build), not the cap's wait
 void LedgerFrameEnd(const LedgerPacing& p);
 void LedgerFadeToGame(uint64_t us);
 uint64_t LedgerClockUs();                          // the ledger's clock (QPC in us; 0 when not installed)
@@ -3743,6 +4232,8 @@ void SetUnfreezeBehindLoadingFastTravel(int ms);            // ... its hold for 
 void SetDrawBehindLoading(int mode);                        // DrawBehindLoadingScreen (0 = off, 2..10 frames); monitor thread, live
 bool DrawBehindLoadingSelfTest(char* err, size_t n);         // self-test on a fake viewport field and transition (stream_behind_loading.cpp)
 void StreamBehindLoadingFrameEnd();                         // game thread, once per frame (NpcCreationPacing's frame hook)
+bool StreamBehindDestinationUp();                           // game thread: this loading screen's area is in (the fade gate is armed, no travel
+                                                            // or async loading left) and the fade has not begun; false without the fix
 void LogStreamBehindLoadingStats();
 // an exec function (UFunction thunk) by its registered name, checked against a byte pattern (stream_behind_loading.cpp);
 // nullptr unless the name, its native-table pair and the match are each exactly one
@@ -3946,6 +4437,9 @@ bool SaveCallSiteValid(const GameModule& game, const uint8_t* call);  // an E8 h
 // saves/save_thumb.cpp (SaveThumbnailAsync): the save's thumbnail read back without the game / render thread waiting
 bool InstallSaveThumbAsync(uint8_t* readBackCall, void* getViewportScreenShot);  // start-up, from InstallSaveBytes
 void SetSaveThumbAsync(int mode, bool timers);
+void SetScreenshotReadbackKeep(bool on, bool relief);    // ScreenshotReadbackKeep (S-051): monitor thread, live
+bool SaveThumbTestReuse(const uint8_t* enqueueCopy);     // the engine's EnqueueCopy uses the staging texture it has (start-up check, self-test)
+int SaveThumbTestReadbackKeep();                         // self-test only: the keep with a fake read-back class; 0 = all passed
 bool SaveThumbTakeOver(void* viewport, const void* rect, bool hdr = false);  // game thread, in place of the read-back (hdr: the HDR route's); true = taken over
 bool SaveThumbHdrInfo(uint8_t** readCall, void** toFColorSrgb);           // self-test: the HDR route's redirected read call and the quantiser (false: not installed)
 void SaveThumbTestHdrConvert(const uint32_t* r10, uint32_t n, uint32_t* out);  // self-test: the HDR route's tables on R10G10B10A2 pixels
@@ -3967,6 +4461,7 @@ bool SaveDataBulkTestBroken();                                                  
 uint8_t* SaveDataBulkTestSite();                                                   // self-test only
 void SaveDataBulkTestPeek(uint64_t& objects, uint64_t& hits, size_t& sizes);     // self-test only
 void SaveDataBulkTestNewSave();                                                    // self-test only
+void SaveDataBulkTestTimers(bool on);                                              // self-test only: counting on / off
 void SaveRefIdTestSetup(void* append, int mode);                       // self-test only
 uint64_t SaveRefIdTestCall(void* saveLoad, uint32_t id, bool inSave);  // self-test only
 void SaveRefIdTestNewSave();                                            // self-test only
@@ -4417,7 +4912,9 @@ bool WaterInfoSkipInstalled();
 void SetWaterInfoSkip(int mode);                     // live: 0 off, 1 skip same-input redraws (lab: 2 proof)
 bool WaterInfoSkipGt(const uint8_t* ctx);            // game thread, before UpdateWaterInfoRendering: true = skip the call
 void LogWaterInfoSkipStats();
+uint8_t* FsrPreAlphaHooked();                        // water_info.cpp: FSR3's PostRenderOpaque once its slot is hooked (CaptureFsrCopySkip)
 uint8_t* WaterInfoGtSite();                          // water_info.cpp: UpdateWaterInfoRendering when its game-thread detour is in
+uint64_t WaterInfoGtCalls();                         // ... and how often that detour was called (skipped calls too)
 int WaterInfoSkipTestLogic();                        // self-test: 0 = all checks passed
 const char* WaterInfoSkipTestPins(const GameModule& game, uint8_t* fn);  // self-test: nullptr = every layout read matches
 // render/water_spread.cpp (WaterInfoSpread): water-info updates spread over frames / merged (equivalent; port130k)
@@ -4441,20 +4938,58 @@ void MenuLoadKeepTick();                         // monitor thread, about once a
 void LogMenuLoadKeepStats();                     // stats interval
 uint8_t* MenuLoadKeepFindTryLoad(const GameModule& game);  // self-test: FSoftObjectPath::TryLoad on the mapped exe
 uint8_t* MenuLoadKeepFindLoopCall(const GameModule& game);  // the exe+0x491ED70 loop's LoadSynchronous call (fix1126)
+void SetMenuInputContextCache(int mode);         // MenuInputContextCache: live 0 / 1 (lab 2 = on + compare)
+int MenuInputContextCacheTestLogic();            // self-test: 0 = all checks passed
 int MenuLoadKeepTestLogic();                     // self-test: class names, root / cluster / cap / unroot logic with a fake GUObjectArray
 bool InstallMapPopupSpread(bool beforeGameCode, int mode, bool pacingHooked);  // start-up only (native tables before registration)
 void SetMapPopupSpread(int mode);                 // live once installed: 0, 1 drop, 4 reuse, 5 both, + 16 once (with 4)
 void SetMapOnceShapeGuard(int on);               // lab maponce: 0 = ignore the hover Blueprint shape check
+void SetMapLocalListOnce(int mode);                // MapLocalListOnce (maplocal2): live
+void SetMapIconKeepInOpen(bool on);               // MapIconKeepInOpen (maplocal): live; acts only while MapIconKeep is on
 void SetMapIconKeep(int mode);                    // MapIconKeep: 0 off, 1 on (install at start-up when != 0; a change applies at a frame end)
+void SetMapColdKeys(int playerTurnReuse, int iconAhead, int hiddenListLater);  // mapcold (S-051): MapPlayerTurnReuse, MapIconAhead
+                                                 // (start-up when != 0, then live), MapHiddenListLater (live)
+// map_marker_count.cpp (S-051, mapfirst): how many markers the world map will show, read from the old engine's own lists, for
+// the spares MapIconAhead makes before the session's first map opening. Reads only.
+struct MapMarkerSites {
+    uint8_t *tes = nullptr, *worlds = nullptr;  // globals: TES; the holder of the world list
+    int32_t world = 0, parent = 0, refs = 0, extras = 0;  // TES's current world; a world's parent; a cell's reference list; a reference's extra data
+    uint8_t name = 0, cell = 0, head = 0, type = 0, data = 0;  // a world's name and persistent cell; the list's first node; the marker's extra-data type, its data
+    uint32_t fallback = 0;                       // the form id of the world the map shows without a current world
+};
+bool MapMarkerCountDiscover(const GameModule& game, MapMarkerSites* out);  // patterns and checks only, nothing written
+const char* MapMarkerCountInstall();             // start-up (no code changed); nullptr, or what was not found
+bool MapMarkerGameUp();                          // GT: a game is loaded (not the title screen)
+int MapMarkerCount(const char** why);            // GT: the count; < 0 = not known (why)
+int MapMarkerCountTestSteps();                   // self-test on fake worlds (0 = passed)
+const char* MapIconsReady(int* need, int* have);  // the next map open's markers are ready (spares): nullptr, else why not (MapOpenSplit)
+// the same for the map page the open shows (0 world, 1 local, -1 not known = the world list); *local: the local list's count was asked
+// (MapIconAhead bit 2 with MapHiddenListLater on); MapIconAhead bit 4: up to 4 missing. usedByOpen: spares handed out since the open
+// command began when a local list was built in it (they count as had on the local page)
+const char* MapIconsReadyFor(int shown, int usedByOpen, int* need, int* have, bool* local);
+bool MapHiddenListLaterPasses();   // MapHiddenListLater + 4 (L2) can act: bit 4, MapPopupSpread + 16, both natives' ids known (review revL2 S2-1)
+uint64_t MapHiddenListOwedBuilt(); // L2: passed lists built before their clear so far ("owed")
+uint64_t MapSpreadListsBuilt(int kind);          // GT: outermost map lists built so far: 0 world, 1 local (neither MapHiddenListLater's calm builds), 2 all
+uint64_t MapSpreadSparesHanded();                // GT: MapIconAhead spares handed out so far
+int MapSpreadHiddenPage(const void* w);           // GT: 1 = w is on a widget switcher's page that is not the active one, 0 = not, -1 = not readable
+int MapColdTestLogic();                          // self-test: the three levers on fakes (0 = passed)
+const char* MapIconAheadTestFind(const GameModule& game, uint8_t** create, uint8_t** take);  // self-test
 int MapIconKeepMode(int raw);                     // the ini value -> internal mode (public: 0 / 21; lab bits, see map_spread.cpp)
 int MapIconKeepTestLogic();                       // self-test: keep / hand-out / drop on fakes (0 = passed)
+int MapIconKeepPropCacheTest();                   // self-test (mapbuild13 L2): the property-offset cache on fake keys (0 = passed)
 const char* MapIconKeepTestFind(const GameModule& game, uint8_t** rename, uint8_t** site, uint8_t** destructRet);  // self-test
 const char* MapIconKeepTestSlateFind(const GameModule& game, int* gc, int* sync, int* rebuilt, int* destruct, int* wobj);  // self-test
 uint8_t* MapIconKeepTestAddFind(const GameModule& game, uint8_t* createSite, int* canvasOff);  // self-test
 void SetMapOnceQuiet(int mask);                   // lab maponce: bit 16's quiet readers (-1 = the built-in set)
+void SetMapPopupSpreadMouseQuiet(int on);         // MapPopupSpreadMouseQuiet (mapspreadrace): 0 / 1, live (needs MapPopupSpread + 16)
 void MapPopupSpreadFrameEnd(uint64_t frame);      // GT, NpcCreationPacing's frame end
 void MapPopupSpreadPairing(bool begin);           // GT, NpcCreationPacing's FrameRun: its main pairing run begins / ended
 void MapPopupSpreadPostTick();                    // GT, NpcCreationPacing's post-actor-tick end call
+// MapOpenSplitIcons (mapzero 2026-12-15, S-051): a split open's kept icon lists wait for MapOpenSplit's replay. GT only.
+void MapPopupSpreadCarryArm(const uint8_t* objArray);  // the open's push is held: this pairing run's end leaves the lists
+MapIconCarry MapPopupSpreadCarryEnd(bool drop);        // the replay begins: kept work again (drop = none comes: let it go)
+MapIconWork MapPopupSpreadWork();                      // every icon list built / reused so far
+const char* MapPopupSpreadReaderName(int why);         // MapIconCarry::earlyWhy for the log
 void LogMapPopupSpreadStats();
 struct MapSpreadFound {
     int tableCounts[3];
@@ -4469,6 +5004,15 @@ struct MapSpreadFound {
 };
 const char* MapSpreadTestDiscover(const GameModule& game, MapSpreadFound* out);  // self-test: nullptr = every site found (no writes)
 int MapSpreadTestLogic();                                                        // self-test: 0 = all checks passed
+int MapSpreadCarryTestLogic();                                                   // self-test: MapOpenSplitIcons, 0 = all checks passed
+int MapSpreadTestFinderRule(const GameModule& game);
+bool MapSpreadTestHitFns(const GameModule& game, uint32_t rva[3]);  // self-test: the hover finder's helper and its three calls
+void MapSpreadTestBegin(void (*built)(int entries));  // self-test seam for the pacing simulator: a fake map widget and its lists
+void MapSpreadTestList(int entries);
+void MapSpreadTestClear();
+void MapSpreadTestReader(int id);
+int MapSpreadTestPending();
+void MapSpreadTestEnd();
 // menus/gpu_menu_shot.cpp (GpuMenuShot, worker gpushot; public since 1.3.0, port130k): the menu backdrop made on the GPU
 struct GpuMenuShotSites {
     uint8_t* copyTexture; void** copySlot; uint8_t* handler; uint8_t* createTexCall; uint8_t* createTex;
@@ -4477,6 +5021,34 @@ struct GpuMenuShotSites {
 };
 const char* GpuMenuShotDiscover(const GameModule& game, GpuMenuShotSites* out);  // nullptr = all sites found (self-test too)
 bool InstallGpuMenuShot();                                   // start-up (after SaveThumbnailAsync's and the resize hooks)
+void SetGpuMenuShotSpare(int on);                            // live 0/1 once GpuMenuShot is installed (menushotspare)
+bool GpuMenuShotViewBuildFound(const uint8_t* handler);         // the handler's FImageView construction (self-test too)
+int GpuMenuShotSpareTestLogic();                             // self-test: rooting, liveness, hand-out and make rules on a fake GUObjectArray
+// GpuMenuShotProbeAhead (mapbuild13, S-051 design L1): the back buffer's format learned ahead (game thread, every frame)
+struct GpuMenuShotProbeAheadView {
+    bool keyOn = false, installed = false;
+    int mode = 0, setup = -1;          // GpuMenuShotMode(); gh54 setup: -1 not decided, 0 allowed, 1 not on this setup
+    bool inTakeover = false, svcIdle = false, jobsIdle = false, formatKnown = false, wanted = false;
+    double sinceLastMs = 0;            // since the last probe ahead
+    bool playSeen = false;             // mapbuild13fix (review S2-1): the session's first loading screen has ended
+};
+const char* GpuMenuShotProbeAheadRule(const GpuMenuShotProbeAheadView& v);  // nullptr = probe now (self-tested)
+void SetGpuMenuShotProbeAhead(int on);                       // live 0/1 (monitor thread)
+// GpuMenuShotBuffersAhead (firstbuild 2026-12-17, S-051): the takeover's buffers made behind a loading screen (game thread, every frame)
+struct GpuMenuShotBuffersAheadView {
+    bool keyOn = false, installed = false, made = false, haveBuffers = false, loading = false, relief = false, inFlight = false;
+    bool loadPeak = false;             // T5 fix: LoadPeakKeepsBack's episode now (relief = MemoryRelief / VramDemote only)
+    bool laterScreen = false;          // a pair made ahead, and a later loading screen than the one that made it is up now
+    double laterScreenMs = 0;          // review4 S3-7: how long that later screen has been up
+    int mode = 0, setup = -1;          // GpuMenuShotMode(); gh54 setup: -1 not decided, 0 allowed, 1 not on this setup
+    double sinceTryMs = 1e9;           // since the last probe or memory read of this key
+    int format = -1, w = 0, h = 0;     // the back buffer as probed (-1 not seen)
+    int vram = -1;                     // room for the pair + LoadPeakKeepsBack's margin: -1 not read, 0 no, 1 yes
+};
+const char* GpuMenuShotBuffersAheadRule(const GpuMenuShotBuffersAheadView& v, int* act);  // act 0 none, 1 give back, 2 probe, 3 read memory, 4 make
+void SetGpuMenuShotBuffersAhead(int on, bool relief, bool loadPeak, int marginMB);  // live (monitor thread); relief: MemoryRelief / VramDemote
+void GpuMenuShotProbeAhead(void* viewport);                  // GT, every frame (menu_open_flash.cpp's ProcessScreenShots hook)
+bool SaveThumbProbe(void* viewport, void* marker);           // saves/save_thumb.cpp: GetViewportScreenShot with a probe marker, no flush
 void SetGpuMenuShot(int mode, bool hdrMenuBackground);       // live 0/1 (3 = the compare test; lab: 2)
 int GpuMenuShotMode();
 uint8_t* GpuMenuShotHandlerFn();
@@ -4489,6 +5061,7 @@ bool GpuMenuShotIsAdjustingExec(const uint8_t* exec);
 // (a proxy DLL name outside the Windows system folder: its image is searched for OptiScaler's name) or nullptr.
 extern const char* const kGpuMenuShotLayerScan;
 const char* GpuMenuShotLayerRule(const wchar_t* moduleName, bool fromSystemFolder);
+int GpuMenuShotLayerSeen();  // game thread: 1 = a swap-chain layer (OptiScaler, a DXGI proxy ...) is loaded, 0 = none, -1 = not looked yet
 const char* GpuMenuShotSetupRule(uint32_t vendorId, const char* layer);  // nullptr = the takeover may run
 bool GpuMenuShotImageHolds(const uint8_t* base, size_t size, const char* text);  // a loaded module's image holds the text
 // Leftover save-thumbnail bindings on the screenshot service (shot130q; the game's behaviour after a save made in a menu):
@@ -4511,8 +5084,54 @@ void GpuMenuShotBeginCapture(int job);         // GT: around the service delegat
 int GpuMenuShotEndCapture();                    // -> textures made
 uint32_t GpuMenuShotServiceArm(int job, uint64_t weak, int32_t adj, void* weakGet, int32_t w, int32_t h);  // -> generation
 void GpuMenuShotSetHandlers(int job, const uint64_t* weak, const int32_t* adj, int n);  // GT: the checked backdrop handlers (fallback)
-void GpuMenuShotServicePixels(uint32_t gen, uint32_t* pixels, int32_t w, int32_t h);  // helper thread: the read-back picture (ownership passes)
+void GpuMenuShotServicePixels(uint32_t gen, const uint32_t* pixels, int32_t w, int32_t h);  // helper thread: the read-back picture (copied)
+int GpuMenuShotDeliveryTest();                  // self-test: the service's picture on a made-up service; a bit per failed case
+int GpuMenuShotUpScreenTest();                  // self-test (spareup2 review S3-4): the behind-the-screen upload pool decision; a bit per case
 void GpuMenuShotGameThreadFrame();              // GT, every frame (menu_open_flash.cpp's ProcessScreenShots hook)
+// menu_prebuild.cpp (MenuPrebuildLoad, S-051 P2): the player menu's Slate built behind a loading screen
+struct GameModule;
+const char* MenuPrebuildDiscover(const GameModule& game, uint8_t** take, uint8_t** priv, int* gcOff, uint8_t** getSub, uint8_t** getType);
+bool InstallMenuPrebuildLoad(bool beforeGameCode, int mode, bool takeOwnedElsewhere);  // start-up (TakeWidget_Private's entry)
+void SetMenuPrebuildLoad(int mode, int capMb);   // monitor thread, live once installed
+bool MenuPrebuildOwnsTake();                     // installed: its TakeWidget_Private detour calls the lab's MenuHoldAfterTake
+void MenuPrebuildFrameEnd();                     // GT, NpcCreationPacing's frame end
+void LogMenuPrebuildStats();
+void SetMenuOldHintDrop(int mode);                // MenuOldHintDrop (S-051): monitor thread, live once the detour above is installed
+void LogMenuOldHintStats();
+bool MenuOldHintFind(const GameModule& game);    // where a hint keeps its action and that action's own text (nothing patched)
+int MenuOldHintTestSteps();                      // self-test: MenuOldHintDrop on a fake menu; 0 = all passed
+void SetMenuUnusedPageDrop(int mode);             // MenuUnusedPageDrop (S-051): monitor thread, live once the detour above is installed
+void LogMenuUnusedPageStats();
+int MenuUnusedPageTestSteps();                   // self-test: MenuUnusedPageDrop on a fake menu; 0 = all passed
+int MenuPrebuildTestSteps();                     // self-test: the loading-screen state machine with fakes; 0 = all passed
+int MenuPrebuildGcOffset(uint8_t** getSub, uint8_t** getType);  // MyGCWidget offset + input getters from MenuPrebuildLoad's install; -1 if not installed
+int MenuPrebuildShellTakeDepth();                // GT: > 0 inside the player menu's push take (MenuPageAhead's H3)
+uint32_t MenuPrebuildSettingsEpoch();            // GT: pause / settings root takes seen (MenuPageAhead's H5)
+void* MenuPrebuildShellSeen();                   // GT: the player menu the game last built Slate for (alive), or nullptr
+void MenuPrebuildTestShellSeen(void* shell);     // self-test: the answer (nullptr: the real one)
+bool MenuPrebuildHoldsTree();                    // GT: a whole player-menu tree is held (MenuPageAhead makes no page then)
+void MenuPrebuildServePageAhead(bool on);        // the TakeWidget_Private detour counts the two above (MenuPageAhead installed)
+// menu_pageahead.cpp (MenuPageAhead, S-051 stage 2): spare player-menu pages made behind loading screens
+const char* MenuPageAheadDiscover(const GameModule& game, uint8_t** create);
+bool InstallMenuPageAhead(bool beforeGameCode, bool takeHooked, int mode);  // start-up (CreateInstanceInternal's entry)
+void SetMenuPageAhead(int mode, int capMb, int idle, int tabs, int slate);  // monitor thread, live once installed
+void SetMenuPrebuildMap(int on);
+bool MenuPrebuildMapAllowed();  // MenuPrebuildMap in effect (always false in the public build; self-test)                 // lab MenuPrebuildMap (mapshell): the map page allowed for MenuPrebuildLoad
+void SetMenuHintAhead(int mode);                  // MenuHintAhead (S-051): monitor thread, live once MenuPageAhead's detour is installed
+int MenuHintAheadTestSteps();                    // self-test: MenuHintAhead's schedule and hand-out with fakes; 0 = all passed
+void SetMapPageAhead(int mode, int idle, int slate);  // MapPageAhead (S-051 2b) + MapPageSlateAhead (P2): monitor thread, live once installed
+const char* MapPageSlateDiscover(const GameModule& game, uint8_t** tail, int* sync, int* rebuilt, int* release, int* wobj);  // self-test
+int MapPageSlateMyOff(const GameModule& game, int gc);  // self-test: UWidget::MyWidget from GetCachedWidget (-1: not confirmed)
+int MapPageSlateTestSteps();                     // self-test: MapPageSlateAhead's selection, held calls, replay order, release; 0 = all passed
+int MapPageAheadTestSteps();                     // self-test: bind hold, fresh image, idle rule, map hand-out with fakes; 0 = all passed
+// the held spare map page while the session had no map opening yet (else nullptr), its local player and world (MapIconAhead's first spares)
+void* MapPageAheadFirstSpare(void** lp, void** world);
+bool MapOpenSplitMapStock(const void* questPage, void* fnameFind);  // GT: the map pages, their maps and marker classes are the game's own
+uint64_t MenuPageAheadEndUs();                   // GT: what the newest MenuPageAheadFrameEnd took (a spare page made there)
+void MenuPageAheadFrameEnd();                    // GT, NpcCreationPacing's frame end (the start of the next frame, before the world ticks)
+uint64_t MenuPageAheadFrameEdge();               // GT (returns the us of a build it made, else 0), MaxTickRateHook before the cap's wait: the frame's picture is handed over; idle builds run here
+void LogMenuPageAheadStats();
+int MenuPageAheadTestSteps();                    // self-test: the schedule and the hand-out rules with fakes; 0 = all passed
 // menu_gpu_warm.cpp (MenuGpuWarm, S-108): the card kept busy while a player menu closes (needs MenuOpenFlashFix's hooks)
 constexpr int kMenuGpuWarmSignals = 6;          // close signals: player menu, pause menu, legacy CloseMenu (lab stamp), close press,
                                                  // container exit, book close
@@ -4552,6 +5171,7 @@ size_t GpuMenuShotShaderSize();
 const unsigned char* GpuMenuShotShaderBlob(size_t* size);  // self-test: the compiled compute shader (DXBC with its root signature)
 struct SaveThumbRhi {
     void* readbackCtor; void* readbackVtable; void* executeAndReset; void* initContexts; void** rhiGlobal; bool hdrRoute;
+    void* engineFree;  // FMemory::Free (any thread)
 };
 bool SaveThumbInternals(SaveThumbRhi* out);  // saves/save_thumb.cpp: its render-thread helpers, once installed (GpuMenuShot)
 // npcs/repath_parallel.cpp (RepathParallel): a TickActor's queued re-searches' A* on helper threads, served on identical inputs
@@ -4710,6 +5330,7 @@ void RtSceneTestGrowReset();  // self-test only: forget the session's peak / las
 void LoadingStateFrame(bool travelPending);  // game thread, once per frame (NpcCreationPacing's frame hook)
 int LoadingStateOf(int32_t named, int32_t mode, bool travel, bool known);  // 1 loading screen, 0 not, -1 unknown (self-test)
 int LoadingScreenNow();  // any thread: the last game-thread frame was a loading screen 1 / 0; -1 unknown (not wanted, no frame hook)
+uint64_t LoadingScreenSince();  // spareup2, any thread: QPC of the game-thread frame the loading state turned 1; 0 = not 1 now
 void SetLoadingStateWanted(bool on);  // monitor thread: a reader key is on (else the frame hook reads nothing)
 bool LoadPeakKeepsTick(bool on, int marginMB);  // monitor thread: true = our video-memory keeps back now
 bool LoadPeakKeepsDecide(bool on, int loading, uint64_t usedNow, uint64_t peakRecent, uint64_t budget, uint64_t marginMB);  // MB (self-test)
@@ -4765,6 +5386,10 @@ void UploadPageAheadTestCounts(uint64_t* served, uint64_t* created, uint64_t* ma
 void UploadPageAheadTestAge(uint64_t ms);
 void LogLoadPeakDrainStats();
 uint32_t UploadCleanupFrames();  // stream_churn.cpp: RHIEndFrame upload clean-ups so far (one a frame; 0 if UploadMemoryKeep is not installed)
+// stream_churn.cpp (spareup, S-051): upload big-block clean-ups so far that ran with a lag other than UploadMemoryKeep's session keep
+// (an empty kept pool may have been freed since); false = UploadMemoryKeep's clean-up is not hooked (the game's 20 frames: any may go)
+bool UploadPoolFreeingCleanups(uint32_t* n);
+bool UploadKeepIsSession();  // spareup2: UploadMemoryKeep keeps empty upload pools for the session in play now (stream_churn.cpp)
 int RtSceneKeepTestDecide(uint64_t need, uint64_t size);  // self-test only: 1 keep, 0 re-create, -1 not installed
 bool RtSceneKeepTestPatched();                    // self-test only
 // ---- physics_push.cpp (PhysicsPushParallel, PhysicsPushParallel): batch creation and parallel shape set-up of new statics ----

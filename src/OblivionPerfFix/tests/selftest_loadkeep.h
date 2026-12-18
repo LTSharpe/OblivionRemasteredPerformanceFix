@@ -18,4 +18,8 @@ static void LoadKeepRun(const GameModule& game)
     const int fail = MenuLoadKeepTestLogic();
     Check(fail == 0, "MenuLoadKeep: class names, root / cluster root / skip / cap / unroot logic with a fake GUObjectArray");
     if (fail) printf("    failed checks (bits): 0x%X\n", fail);
+    const int imc = MenuInputContextCacheTestLogic();
+    Check(imc == 0, "MenuInputContextCache: off = a look-up per call; on = the list keeps its weak pointers, looks up again after a collection and once switched off, "
+                    "other paths / sub-paths / threads untouched");
+    if (imc) printf("    failed checks (bits): 0x%X\n", imc);
 }

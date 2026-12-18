@@ -66,6 +66,9 @@ Reflex): so both sides run at the same cap) and with the fix
 as installed, then writes `report.md` and copies of
 the runs' `result.json` with your user name, PC name and folder paths removed. Share it in a
 [Benchmark result](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/new/choose) issue.
+The report lists the game window size of every run; runs measured at different sizes (between stock and fix, or within
+one side) are marked **Not comparable** and the script ends with `REPORT-RESULT not-comparable` instead of `ok`
+(`tools\Test-BenchReportWindow.ps1` checks this without the game).
 
 Useful options: `-Rounds 3` (more stock/fix pairs, less noise), `-Profile cpu` (display profile, [below](#profiles)),
 `-Scenario showcase` (another scenario, [below](#what-to-run)), `-Scenes canal-noon,inn-door` (some scenes only),

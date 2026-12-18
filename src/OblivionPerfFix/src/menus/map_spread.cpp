@@ -49,6 +49,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <intrin.h>
+#include <utility>
 
 namespace opf {
 namespace {
@@ -174,6 +175,9 @@ struct Pending {
     uint8_t flag;
     bool size;        // UpdateIconsSizeSmoothly came right after the list
     float zoom[3];    // its inputs then (+0x580, +0x630, +0x634)
+    bool carried;     // MapOpenSplitIcons: kept past the pairing run's end; the widget's GUObjectArray item then
+    int32_t objIndex, objSerial;
+    const void* objClass;
 };
 constexpr int kMaxPending = 4;
 Pending g_pend[kMaxPending];
@@ -181,7 +185,7 @@ int g_numPend = 0;
 int g_inFlush = 0;
 bool g_window = false;  // inside the frame's pairing run
 struct Stats {
-    uint64_t kept, dropped, droppedEntries, flushed, flushedEntries, late, sizeKept, sizeZoomRestored, notKept;
+    uint64_t kept, dropped, droppedEntries, flushed, flushedEntries, late, sizeKept, sizeZoomRestored, notKept, centreNow;
     uint64_t flushUs;
 } g_st{};
 
@@ -199,15 +203,173 @@ Pending TakePend(int i)
     return p;
 }
 
+// ---- MapOpenSplitIcons (worker mapzero, 2026-12-15; S-051): the split open's kept lists wait for the replay ----
+// MapOpenSplit (menus/map_open_split.cpp) holds the map open's UI context push for one frame, so that the markers are attached
+// after frame 1 was drawn. But the list the shell's show brought before that push was still kept here, and the end of the
+// pairing run built it, inside frame 1 (9.7 ms of 16 split opens; the replayed push then found equal icons and did nothing).
+// With [Fixes] MapOpenSplitIcons 1 the lists of an open whose push is held stay kept until the replay: one frame edge later, after
+// frame 1's draw was handed over and before frame 2's input and world tick. The push's own ClearAllMapIcons + list then drop
+// and replace them, as in the stock order (in stock both come in one pairing run, and the earlier list is dropped unseen).
+// Not the window held open (review mapopensplitrev S3-8): g_window ends with the run. A clear, list or size pass that comes
+// in between is handled as one outside any run: a clear drops the kept list, a list is built at once.
+// Anything that could see the icons still finds them built, in stock order (the same flush-first hooks, "early" in the log).
+// Let through without building, because the answer does not depend on the icons (seen in every open with a gamepad): the hover
+// finder when no marker of the list can lie under the cursor (CarryFinderMisses), the hover event with no icon, and the quiet
+// events whose body is the audited one (QuietShape). The map widget is held by its GUObjectArray item (index, serial number and
+// class; a widget nobody holds weakly has no serial number: another map widget at the same address and index within this one
+// frame would need a full collection and a second open in it): gone = the list is let go. The entries hold values, a string and a text reference (no UObject): nothing else can be collected.
+struct Carry {
+    bool armed = false;              // the push is held: this pairing run's end leaves the lists
+    bool on = false;                 // from that run's end to the replay
+    const uint8_t* array = nullptr;  // GUObjectArray (null: self-test, every widget counts as alive)
+    int readers = 0;                 // let through without building
+    int early = 0, earlyWhy = 0;     // lists built before the replay, and for what (kWhy*)
+    int gone = 0;                    // lists whose map widget was gone
+} g_carry;
+constexpr int kWhyEvent = 1000, kWhySafety = 2000, kWhyWork = 2001;  // below 1000: a notification id; 1000 + an event's kind
+MapIconWork g_work{};                // every list built so far (entries, time) and every list that reused its icons
+constexpr int32_t kItemGone = (1 << 21) | (1 << 28) | (1 << 29);  // garbage, unreachable, pending kill (UE 5.3 EInternalObjectFlags)
+// The widget's GUObjectArray item if it is this live object: its index and serial number.
+bool CarryItem(Pending* p)
+{
+    const uint8_t* const obj = p->self;
+    if (!g_carry.array) return true;
+    __try {
+        int32_t idx, num, flags;
+        memcpy(&idx, obj + 0xC, 4);
+        memcpy(&num, g_carry.array + 0x24, 4);
+        if (idx < 0 || idx >= num) return false;
+        const uint8_t* const* const chunks = *reinterpret_cast<const uint8_t* const* const*>(g_carry.array + 0x10);
+        const uint8_t* const item = chunks[idx >> 16] + static_cast<size_t>(idx & 0xFFFF) * 24;
+        memcpy(&flags, item + 8, 4);
+        if (*reinterpret_cast<const uint8_t* const*>(item) != obj || (flags & kItemGone)) return false;
+        p->objIndex = idx;
+        memcpy(&p->objSerial, item + 16, 4);
+        memcpy(&p->objClass, obj + 0x10, 8);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+bool CarryAlive(const Pending& p)
+{
+    if (!g_carry.array) return true;
+    __try {  // by the item: the widget's own memory may be gone
+        const uint8_t* const* const chunks = *reinterpret_cast<const uint8_t* const* const*>(g_carry.array + 0x10);
+        const uint8_t* const item = chunks[p.objIndex >> 16] + static_cast<size_t>(p.objIndex & 0xFFFF) * 24;
+        int32_t flags, serial;
+        memcpy(&flags, item + 8, 4);
+        memcpy(&serial, item + 16, 4);
+        return *reinterpret_cast<const uint8_t* const*>(item) == p.self && !(flags & kItemGone) &&
+               (p.objSerial == 0 || serial == p.objSerial) && *reinterpret_cast<const void* const*>(p.self + 0x10) == p.objClass;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+void CarryNeeded(int why)
+{
+    if (g_carry.on && g_numPend && !g_carry.earlyWhy) g_carry.earlyWhy = why;
+}
+
+// ---- MapHiddenListLater (worker mapcold, 2026-12-15; S-051): the list of the map that is not on screen waits past the open ----
+// The map page holds a world map and a local map widget on a page switcher. The view model keeps the last local list, so once
+// the local map was shown in a session, every later open also brings that list (32 markers: 3-4 ms, 10-11 ms with new icons),
+// and it was built in the open's first frame: the next native call on the OTHER map widget (InitializeMapWidget_WorldMap)
+// flushed every kept list (findings "mapcold"). With [Fixes] MapHiddenListLater 1 a list for a map widget that (a) sits on a
+// switcher page that is not the active one, (b) has no icons and never had any since it was made, is set aside. It is built
+//   - before the first native call or event on that widget (its own icons could be read or changed): the focus events of a page
+//     switch come first, then every reader; natives of the icon filter or of an icon, and anything without MapPopupSpread's
+//     bit 16, count as "on that widget" too;
+//   - when its page has become the active one (checked after the actor tick, before Slate draws, and at the frame end);
+//   - otherwise at a frame end from the third frame on, when the last frame's busy time + the list's estimated cost (per entry:
+//     a kept or spare icon is ready or not) leaves room (kLaterRoomMs), and MenuPageAhead built no spare page at that frame end.
+// Never forced while the page stays hidden (review mapcoldrev S2-1: a build at a fixed last frame made a 30 ms frame nobody
+// needed): nothing can look at the icons then. It is one list at most, its entries hold values only, and it goes with its widget.
+// Lab: 2 = never in a calm frame, so that a page that comes up DURING the wait can be tested at leisure.
+// (maplocal2, 2026-12-15) An open on the LOCAL page sets the world map's list aside (112 markers, ~10 ms). Two things were missing there:
+// the world list is followed by the size pass (UpdateIconsSizeSmoothly), which counted as "its map was touched" and built the list at
+// once in 40 of 40 opens: the pass now waits with its list, as for every kept list (Pending::size). And 10 ms do not fit into one calm
+// frame: more than kLaterSliceMs of it is built in parts, one per calm frame, in the list's order (UpdateOrCreateMapIcons is a plain loop
+// over the entries, then the icon filter's own pass over all icons, which ends the same); the size pass comes after the last part.
+// Whatever needs the map while it is partly built gets the rest at once; a clear drops the rest and clears what is there.
+// Cleared before that (the close, a new list): never built, as a kept list. The other widget's calls leave it alone: a map
+// widget's icons live in its own canvas, set and widget tree. Unhooked Blueprint reads of the widget: TriggerCenterOnPlayer's
+// PlayerIcon.Type, which counts only while the widget has the navigation focus (GetIsFocussed), never on a hidden page.
+// L2 (+ 4; firstopen 2026-12-17, S-051): in the session's first open on the local page the game calls SetMapZoom and
+// RequestMapPositionUpdateWithGeometryValidation on the hidden WORLD map widget right after the local map's focus, and that built the
+// 112 markers set aside (11-12 ms in the open's second frame), whose very next call is the widget's clear: in stock they are made,
+// the two natives run on them, and the clear removes them before anything is drawn (the page is hidden). With + 4 these two natives
+// (by name, on the audited exe only) let the list pass while nothing of it is built, the widget has no icons and its page is hidden;
+// the clear then drops it as any set-aside list, and the game's next list is set aside again (built in calm frames or when the page
+// comes up). Audit (mapshrink): SetMapZoom writes the zoom (+0x580) and the hover (+0x608) and calls the size pass and the hover finder;
+// RequestMapPositionUpdateWithGeometryValidation writes +0x770 / +0x780 and moves the canvas; neither reads the icon set itself, and
+// every inner call that does is a hooked build point. If anything needs the list before the clear ("owed"), it is built as stock
+// would have had it: with the zoom of when the game sent the list (set aside; review revL2 S3-1: stock built it then), its recorded
+// size pass after, then the zoom of now back (only if the build left the zoom it was given; S3-2: a zoom written during it stays).
+struct Later {
+    bool on = false;
+    Pending p{};
+    int32_t index = -1, serial = 0;
+    uint64_t at = 0;    // g_frame when it was set aside
+    int done = 0;       // entries built so far (parts in calm frames)
+    bool passed = false;  // L2: SetMapZoom / the position request let it pass (no clear since)
+    int passId = -1;      // ... the first of them
+    float zoomAt[3]{};    // the zoom (+0x580, +0x630, +0x634) when the list was set aside (LaterTake), for an owed build
+} g_later;
+uint64_t g_laterBuiltAt = 0;   // g_frame of the last build
+// outermost map lists built in the session (KeepLoop): all, world ones not built by MapHiddenListLater in a calm frame, local ones
+// likewise (mapsplitfirst: C2's stop rule, MapOpenSplit's check of its page reading)
+uint64_t g_listsBuilt = 0, g_worldListsBuilt = 0, g_localListsBuilt = 0;
+bool g_laterCalmBuild = false;  // LaterBuild is building the set-aside list in a calm frame
+int g_listTotal = 0;           // a part is being built: the whole list's count (else 0)
+bool g_listMore = false;       // ... and more parts come
+constexpr double kLaterSliceMs = 4;
+constexpr int kLaterSliceMin = 8;
+std::atomic<int> g_laterKey{0};
+constexpr uint64_t kLaterMin = 3;
+constexpr double kLaterRoomMs = 22;  // busy time of the last frame + the estimate: 6 ms below a frame that shows as a drop
+constexpr double kIconWarmMs = 0.1, kIconColdMs = 0.4;  // per marker: a kept or spare icon (0.09-0.1), a new one (0.32-0.37)
+struct LaterStats {
+    uint64_t held, calm, shown, needed, dropped, gone, entries, noRoom, pageBuild, parts;
+    uint64_t passed, passDropped, owedBuilt;  // L2: calls let pass, passed lists dropped by the clear, built though passed
+} g_ls{};
+double g_laterScale = 1;             // the last build's time against its estimate, 1..4 (a slower PC)
+void LaterBuild(uint64_t* why, int part = 0);  // build it now (after the MapIconKeep helpers below); part > 0: that many entries only
+void LaterDrop(uint64_t* why);
+bool LaterFor(const uint8_t* self) { return g_later.on && g_later.p.self == self; }
+bool LaterPass(uint8_t* self, int id, int mode);  // L2, below
+
 void MarkBuilt(uint8_t* self, uint8_t flag);  // reuse (bit 4): this widget's icons were just built by a list (with this flag)
+void RunKept(Pending& p, int from = 0, bool more = false);
+void MarkPart(uint8_t* self);
 // Run kept work i in stock order: the list, then the recorded size pass with the inputs it had then.
 void Flush(int i)
 {
     Pending p = TakePend(i);
+    if (p.carried && !CarryAlive(p)) {  // the map went away in between (a world teardown): nothing to build the icons in
+        ++g_carry.gone;
+        DestroyList(p.list);
+        return;
+    }
+    if (g_carry.on) {
+        ++g_carry.early;
+        if (!g_carry.earlyWhy) g_carry.earlyWhy = kWhyWork;
+    }
+    RunKept(p);
+}
+// from / more: MapHiddenListLater's parts: the entries from `from` to p.list.num - 1; more = the rest comes later (no size pass yet, the
+// entries stay the caller's)
+void RunKept(Pending& p, int from, bool more)
+{
     ++g_inFlush;
     const uint64_t t0 = NowUs();
-    g_origLoop(p.self, &p.list, p.flag);
-    if (p.size) {
+    if (from || more) {
+        TArr part{p.list.data + static_cast<size_t>(from) * 0x50, p.list.num - from, p.list.num - from};
+        g_origLoop(p.self, &part, p.flag);
+    } else {
+        g_origLoop(p.self, &p.list, p.flag);
+    }
+    if (p.size && !more) {
         float* const z[3] = {reinterpret_cast<float*>(p.self + kOffZoom), reinterpret_cast<float*>(p.self + kOffZoomMin),
                              reinterpret_cast<float*>(p.self + kOffZoomMax)};
         float now[3];
@@ -224,11 +386,16 @@ void Flush(int i)
         if (changed)
             for (int k = 0; k < 3; ++k) *z[k] = now[k];
     }
-    g_st.flushUs += NowUs() - t0;
+    const uint64_t us = NowUs() - t0;
+    g_st.flushUs += us;
     ++g_st.flushed;
-    g_st.flushedEntries += static_cast<uint64_t>(p.list.num);
+    g_st.flushedEntries += static_cast<uint64_t>(p.list.num - from);
+    ++g_work.lists;
+    g_work.entries += static_cast<uint64_t>(p.list.num - from);
+    g_work.us += us;
     MarkBuilt(p.self, p.flag);
-    DestroyList(p.list);
+    if (more) MarkPart(p.self);  // not the whole list: never kept for an equal one
+    else DestroyList(p.list);
     --g_inFlush;
 }
 void FlushAll()
@@ -242,6 +409,9 @@ struct WState {
     bool clean;         // built by a list, nothing but quiet events since
     bool clearPending;  // a ClearAllMapIcons held
     uint8_t flag;       // the UpdateOrCreateMapIcons flag (!IsWorldMap) the icons were built with (M-S1)
+    bool built;         // MapHiddenListLater: icons were built in it since it was made (reset at its close)
+    bool moved;         // MapLocalListOnce: the map was centred on the player since the build (its icons untouched)
+    uint64_t place;     // MapLocalListOnce: what the local icons' positions were projected through (MapLocalPlacement; 0 = not known)
 };
 WState g_ws[8] = {};
 int g_numWs = 0;
@@ -254,16 +424,19 @@ WState* Ws(uint8_t* self, bool create)
         for (int i = 1; i < 8; ++i) g_ws[i - 1] = g_ws[i];
         --g_numWs;
     }
-    g_ws[g_numWs] = WState{self, false, false, 0};
+    g_ws[g_numWs] = WState{self, false, false, 0, false, false, 0};
     return &g_ws[g_numWs++];
 }
 struct ReuseStats {
-    uint64_t held, reused, reusedEntries, heldRun, fbCount, fbHole, fbEntry, fbDiscover, fbGuard, fbFlag, propMismatch, onceQuiet, onceHoverNull;
+    uint64_t held, reused, reusedEntries, heldRun, fbCount, fbHole, fbEntry, fbDiscover, fbGuard, fbFlag, propMismatch, onceQuiet, onceHoverNull,
+        mouseQuietEv, mouseQuietNative, closeNotHeld;
 } g_rs{};
+bool KeepInOpen(uint8_t* self);  // MapIconKeepInOpen, below
+bool g_clearPartial = false;     // the running clear ends a list of which only a part was built (MapHiddenListLater)
 void RunClear(uint8_t* self)
 {
     ++g_inFlush;
-    g_origClear(self);
+    if (!KeepInOpen(self)) g_origClear(self);
     --g_inFlush;
 }
 void RunHeldClears()
@@ -296,12 +469,40 @@ void DisturbOne(uint8_t* self)
     w->clean = false;
 }
 int g_mapIdEnd = 0;  // notification ids of the map widget's own natives: the readers (2..10) and the table entries 100..g_mapIdEnd-1
+// ---- MapLocalListOnce (worker maplocal2, 2026-12-15; S-051): an open that lands on the local map page ----
+// The game builds the local map's markers (32, 3.5-4.5 ms) in the opening frame, clears them three frames later and builds the same ones
+// again. With [Fixes] MapLocalListOnce 1:
+//   1 (lab: 2 alone): the opening frame's local list waits while the game works on the OTHER map widget (InitializeMapWidget_WorldMap and
+//     what follows it: the first such call built it at once). It is built before anything touches its own widget, at the pairing run's end,
+//     or, when MapOpenSplit holds the open's activation (MapOpenSplitIcons), with that activation, before the page is drawn for the first time
+//     with any opacity. Why the other widget cannot see it: as for MapHiddenListLater (above), the other way round; the one unhooked
+//     read of the widget, TriggerCenterOnPlayer's PlayerIcon.Type, counts only with the navigation focus, which the activation gives, and
+//     that begins with an event of this widget (built first).
+//   2 (lab: 3 alone): the second list takes the icons that are there (MapPopupSpread's reuse: equal entries, no hovered icon, no
+//     filter). It was refused because centring on the player counts as a change: GetPlayerPosition (a reader, audited for maponce) and
+//     RequestMapPositionUpdateWithGeometryValidation (exe+0x492A1D0, whole body read: hides the map canvas until its size is known, stores the
+//     position at +0x770 and a flag at +0x780; the tick then moves the canvas, not an icon). A local icon also depends on where the two
+//     capture components stand (GetLocalMapCoordinates projects through them when the icon is made): both lists must have been laid out against the same
+//     placement (MapLocalPlacement, map_local_capture.cpp: needs one of MapLocalCaptureLazy / MapLocalCaptureOnce), else rebuilt as before.
+std::atomic<int> g_localOnce{0};  // bits
+bool LocalOnce(int bit) { return (g_localOnce.load(std::memory_order_relaxed) & bit) != 0; }
+int g_idPlayerPos = -1, g_idRequestPos = -1;  // table ids
+int g_idSetZoom = -1;  // MapHiddenListLater + 4 (L2): SetMapZoom's table id, audited exe only
+void MarkPart(uint8_t* self) { Ws(self, true)->clean = false; }
+struct LocalOnceStats {
+    uint64_t waited, reused, movedOther;
+} g_lo{};
+void FlushSeen(const uint8_t* self, int why);  // below
+uint64_t (*g_testPlace)() = nullptr;  // self-test
 bool MapWidgetId(int id) { return (id >= 2 && id <= 10) || (id >= 100 && id < g_mapIdEnd); }
 void MarkBuilt(uint8_t* self, uint8_t flag)
 {
     WState* const w = Ws(self, true);
     w->clean = true;
     w->flag = flag;
+    w->built = true;
+    w->moved = false;
+    w->place = flag == 1 && LocalOnce(2) ? (g_testPlace ? g_testPlace() : MapLocalPlacement()) : 0;
 }
 int EffMode() { return g_window ? g_runMode : g_mode.load(std::memory_order_relaxed); }
 bool ClearHeld()
@@ -328,7 +529,7 @@ bool OnceQuietId(int id)
 }
 bool Outstanding()
 {
-    if (g_numPend) return true;
+    if (g_numPend || g_later.on) return true;
     for (int i = 0; i < g_numWs; ++i)
         if (g_ws[i].clearPending) return true;
     return false;
@@ -337,11 +538,62 @@ void DrainAll()
 {
     RunHeldClears();
     FlushAll();
+    LaterBuild(&g_ls.needed);
 }
 
 // ---- hooks ----
 // Before-call notification from the stubs (the function's registers restored afterwards): the readers flush.
 int g_idClearThunk = -1, g_idIconsThunk = -1, g_idSizeThunk = -1;  // table ids of the three natives the hooks decide on
+// MapPopupSpreadMouseQuiet (see the block before PeHook): the key, and HandleMouseMove's notification id (audited table only)
+std::atomic<int> g_mouseQuiet{0};
+bool MouseQuietOn() { return g_mouseQuiet.load(std::memory_order_relaxed) != 0; }
+int g_idMouseMove = -1;
+// MapOpenSplitIcons: what the hover finder (exe+0x491CE60) compares for each icon (exe+0x4917D90, its one helper; both read
+// only): |icon anchor x map size x zoom - the cursor in map space| against half the icon's cached size + the cursor's radius,
+// on both axes. The anchor is the entry's position / map size for the world map's lists (flag 0), so the answer "no icon" is
+// known from the list alone when every entry is farther than that. Sizes: a new icon has none before its first paint (0), a
+// kept one (MapIconKeep) that of its last paint: the largest of the kept icons is used for every entry.
+struct HitFns {
+    const float* (*cachedGeometry)(const void* widget) = nullptr;                  // UWidget::GetCachedGeometry (size first)
+    const double* (*slotPosition)(const void* slot, double* out) = nullptr;        // UCanvasPanelSlot::GetPosition
+    const double* (*toMap)(const void* map, double* out, const double* pos) = nullptr;  // the map widget's view -> map space
+} g_hit;
+constexpr uint32_t kOffMapSize = 0x570, kOffCursorRadius = 0x528, kOffCursorSlot = 0x620;
+void LargestKeptIcon(float* w, float* h);  // MapIconKeep: the kept icons' largest cached size (0 when none)
+bool CarryFinderMisses(const uint8_t* self)
+{
+    const int i = FindPend(self);
+    if (i < 0) return true;  // no list waits for this map widget: the finder walks the icons it has
+    const Pending& p = g_pend[i];
+    if (p.flag != 0 || !g_hit.cachedGeometry) return false;
+    __try {
+        if (*reinterpret_cast<const void* const*>(self + kOffHover) || IconCount(self) != 0) return false;
+        const void* const slot = *reinterpret_cast<const void* const*>(self + kOffCursorSlot);
+        if (!slot) return false;
+        double pos[2] = {}, cur[2] = {};
+        g_hit.slotPosition(slot, pos);
+        g_hit.toMap(self, cur, pos);
+        float zoom, radius, w = 0, h = 0;
+        memcpy(&zoom, self + kOffZoom, 4);
+        memcpy(&radius, self + kOffCursorRadius, 4);
+        LargestKeptIcon(&w, &h);
+        const double tx = w * 0.5 + radius + 1.0, ty = h * 0.5 + radius + 1.0;  // + 1: the anchor's round trip through the map size
+        for (int k = 0; k < p.list.num; ++k) {
+            const uint8_t* const e = p.list.data + static_cast<size_t>(k) * 0x50;
+            if (e[0x30] >= 13 && e[0x30] <= 15) continue;  // the player, ... : the finder skips these types
+            double at[2];
+            memcpy(at, e, 16);
+            const double dx = cur[0] - at[0] * zoom, dy = cur[1] - at[1] * zoom;
+            const bool miss = dx > tx || dx < -tx || dy > ty || dy < -ty;
+            if (!miss) return false;  // near (or not a number)
+        }
+        MS_EV("carry: finder let through, cursor %.1f %.1f, radius %.1f, icon %.1f x %.1f", cur[0], cur[1], radius, w, h);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 void PreCall(uint8_t* self, int id, uint8_t* a2)
 {
     (void)self;
@@ -349,19 +601,29 @@ void PreCall(uint8_t* self, int id, uint8_t* a2)
     if (!IsGt()) return;
     const int mode = EffMode();
     if (!mode) {
-        if (!g_inFlush && Outstanding()) DrainAll();
+        if (!g_inFlush && Outstanding()) CarryNeeded(kWhySafety), DrainAll();
         return;
     }
     if (g_inFlush) return;  // inside a list, clear or size pass we run
     if (id == g_idClearThunk || id == g_idIconsThunk || id == g_idSizeThunk) return;  // the hooks below decide
+    if (g_later.on && (LaterFor(self) || !(mode & 16) || !MapWidgetId(id)) && !LaterPass(self, id, mode))
+        LaterBuild(&g_ls.needed);  // MapHiddenListLater (+ 4: two natives may pass, LaterPass)
     if ((mode & 16) && MapWidgetId(id)) {  // maponce: a native of one map widget, called on it (rcx = that widget)
         // Kept lists are built first (the native sees the built icons, as stock), and only then is the call recorded: Flush's
         // MarkBuilt marks a widget clean, which would forget a call on a widget whose own list was pending (review maponcerev S2-1)
-        if (g_numPend) FlushAll();
-        const WState* const w = Ws(self, false);
-        if (OnceQuietId(id) && !(w && w->clearPending)) {  // a reader that leaves the icons as they are
-            ++g_rs.onceQuiet;
+        if (g_numPend) {
+            if (g_carry.on && id == 2 && CarryFinderMisses(self)) ++g_carry.readers;  // MapOpenSplitIcons
+            else FlushSeen(self, id);
+        }
+        WState* const w = Ws(self, false);
+        const bool mouse = id == g_idMouseMove && MouseQuietOn();  // MapPopupSpreadMouseQuiet (c): HandleMouseMove
+        if ((OnceQuietId(id) || mouse) && !(w && w->clearPending)) {  // a reader that leaves the icons as they are
+            ++(mouse ? g_rs.mouseQuietNative : g_rs.onceQuiet);
             MS_EV("pre %d %s once-quiet self %p hover %p", id, IdName(id), self, *reinterpret_cast<void* const*>(self + kOffHover));
+        } else if (id >= 0 && (id == g_idPlayerPos || id == g_idRequestPos) && LocalOnce(2) && w && w->clean && !w->clearPending &&
+                   w->flag == 1) {  // MapLocalListOnce: centring on the player
+            w->moved = true;
+            MS_EV("pre %d %s centres the map, icons kept clean", id, IdName(id));
         } else {
             MS_EV("pre %d %s disturbs self %p", id, IdName(id), self);
             DisturbOne(self);
@@ -369,8 +631,23 @@ void PreCall(uint8_t* self, int id, uint8_t* a2)
         return;
     }
     MS_EV("pre %d %s DISTURB pend %d", id, IdName(id), g_numPend);
-    if (g_numPend) FlushAll();  // built first, then recorded (S2-1, as above)
+    if (g_numPend) CarryNeeded(id), FlushAll();  // built first, then recorded (S2-1, as above)
     Disturb();
+}
+
+// A call or event on map widget self: the kept lists are built first. With MapLocalListOnce the local map's list waits on while the call is
+// on the other map widget.
+void FlushSeen(const uint8_t* self, int why)
+{
+    for (int i = 0; i < g_numPend;) {
+        if (LocalOnce(1) && g_pend[i].flag == 1 && g_pend[i].self != self) {
+            ++g_lo.waited;
+            ++i;
+        } else {
+            CarryNeeded(why);
+            Flush(i);  // takes it out
+        }
+    }
 }
 
 // ProcessEvent of the map widget class (its vtable slot): any event but "Update Icons" flushes first; the quiet events (their
@@ -398,7 +675,8 @@ void** g_peSlot = nullptr;
 PeFn g_origPe = nullptr;
 const void* g_peFns[64] = {};
 uint8_t g_peKind[64] = {};  // 1 "Update Icons", 2 quiet, 3 hover event (quiet with a null icon, bit 16), 4 hover event with a
-                            // Blueprint that is not the audited one (an ordinary event), 0 other
+                            // Blueprint that is not the audited one (an ordinary event), 5 no-op event, 6 pointer event
+                            // (5 / 6: quiet only with MapPopupSpreadMouseQuiet), 0 other
 int g_numPe = 0;
 bool SameName(const NameId& a, const NameId& b) { return a.index && a.index == b.index && a.number == b.number; }
 // A UFunction's kind by its FName (UObject +0x18) against the names resolved with FNAME_Find (never added to the pool).
@@ -523,24 +801,260 @@ bool NullHoverEvent(const void* params)
         return false;
     }
 }
+// ---- MapPopupSpreadMouseQuiet (worker mapspreadrace 2026-12-13, S-051; findings "mapa1", "mapspreadrace") ----
+// While the map is open, Slate sends the map widget a mouse move every frame (FSlateApplication's synthesized moves; about 40
+// per second with the cursor still, 0.18-0.58 s after every open: not player input). With bit 16 alone each of them counts as
+// a change of that map widget, so when the first ones land before the map's equal-list rebuild (frame C) its held list is
+// refused and every marker is built anew (170-224 ms, 1 to 5 opens in 16-17; findings "mapa1"). The calls of that burst, read
+// in the game (build 19115871) and in UE 5.3:
+//   (a) OnMouseEnter, OnMouseMove, BP_OnHovered, OnMapPivotChanged: UFunctions with no Blueprint body that are not native.
+//       UObject::ProcessEvent returns before doing anything for those (UE 5.3 ScriptCore.cpp: "else if (Function->Script.Num()
+//       == 0) return;"), so they write nothing. Kind 5, checked per UFunction (FUNC_Native clear, script length 0).
+//   (b) the MapImage's MouseEventDelegate (Kismet: three LetValueOnPersistentFrame from Target (LocalVariable), InGeometry
+//       and InMouseEvent (LocalOutVariable: by-reference parameters; raw bytes checked), ExecuteUbergraph N; at N one
+//       EX_FinalFunction HandleMouseMove(InGeometry, InMouseEvent), then PopExecutionFlow): nothing but the native, which is
+//       notified on its own (c). Kind 6, shape checked once per UFunction (PointerEventShape).
+//   (c) HandleMouseMove (exe+0x491F930, from its exec thunk): unless +0x5E0 is set, turns the cursor's screen position into
+//       map space through the MapImage's cached geometry (+0x4D0) and zoom / map size (+0x580, +0x570 / +0x578), sets the
+//       MapImage canvas slot's (+0x610) alignment and position (exe+0x4932490 > SetAlignment / SetPosition, only when the
+//       pivot moved; it then fires OnMapPositionChanged (an audited quiet event) and OnMapPivotChanged (a)) and the cursor
+//       slot's (+0x620) position. It reads no icon, filter or hover field and writes none of what a list, clear or reuse
+//       decision reads (+0x4D0's children, +0x4D8, +0x4E8, +0x570..+0x584, the icon set, +0x608, +0x628, +0x630 / +0x634, the
+//       filter, the icons): the icons sit in the map image's canvas at anchors in map space (UpdateOrCreateMapIcon
+//       exe+0x493F390: SetAnchors(position / map size), position 0), so the slot's pivot and position do not change them.
+//       Notified as before (pending lists built first); with this key it counts as a quiet reader (no held clear pending).
+//   (d) the MapImage's HoverDelegate (same event shape; at N one EX_LocalVirtualFunction SetFilterFocusState(False), then
+//       PopExecutionFlow). SetFilterFocusState's body (299 bytes, shape checked: FilterFocusBodyOk) compares the argument
+//       with IsNavigatingOnFilter and returns when equal; else it stores it and calls NavigateToWidget (UI focus). False is
+//       what every map open sets, so on the open's pointer burst it does nothing; after the filter row had the focus its
+//       effects arrive through hooked paths: the map widget's focus events (audited quiet), the filter's OnFilterFocussed
+//       broadcast (an event on the map widget: kind 0, disturbs) and any filter native (wrapped: disturbs). Kind 6, only
+//       when the object's class is the event's own class (the virtual call resolves on it).
+// A pointer move that hovers a marker still disturbs (OnCursorHoverIcon with an icon); drag, zoom, filter and every other
+// map native or event still do. A shape that differs (a game update, a map mod's Blueprint) leaves those events ordinary.
+constexpr size_t kFnFlags = 0xB0;         // UFunction::FunctionFlags (UE 5.3; NumParms +0xB4 follows)
+constexpr uint32_t kFuncNative = 0x400;   // FUNC_Native
+constexpr size_t kStructChildren = 0x48, kFieldNext = 0x28;  // UStruct::Children, UField::Next (UE 5.3)
+NameId g_nameMouseMove{}, g_nameFilterFocus{}, g_nameNavigate{}, g_nameNotEqualBool{}, g_nameGetSubsystem{};
+NameId g_nameDesiredFocus{}, g_nameInputMethod{};  // MapOpenSplitIcons (QuietShape)
+int g_ptrStep = 0;  // the first pointer-shape check that failed (lab log)
+template <class T>
+T Rd(const uint8_t* p)
+{
+    T v;
+    memcpy(&v, p, sizeof v);
+    return v;
+}
+bool NameIs(const void* obj, const NameId& n)
+{
+    NameId x{};
+    memcpy(&x, static_cast<const uint8_t*>(obj) + kObjName, sizeof x);
+    return SameName(x, n);
+}
+// (a) a UFunction with no Blueprint body that is not native: ProcessEvent does nothing with it
+bool NoOpEvent(const void* fn)
+{
+    __try {
+        const uint8_t* const f = static_cast<const uint8_t*>(fn);
+        return !(Rd<uint32_t>(f + kFnFlags) & kFuncNative) && Rd<int>(f + kStructScript + 8) == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+const uint8_t* PtrFailP(int step)
+{
+    g_ptrStep = step;
+    return nullptr;
+}
+bool PtrFail(int step)
+{
+    g_ptrStep = step;
+    return false;
+}
+const uint8_t* UberAt(const uint8_t* f, const uint8_t* ub, int n, int need);
+// The pointer events' common part: event script and the ubergraph code at N (null = not the audited shape); need = bytes at N.
+const uint8_t* PointerEventAt(const uint8_t* f, const uint8_t** evOut, int need)
+{
+    const uint8_t* const s = Rd<const uint8_t*>(f + kStructScript);
+    if (!s || Rd<int>(f + kStructScript + 8) != 72) return PtrFailP(1);
+    for (int i = 0; i < 3; ++i)
+        if (s[18 * i] != 0x64 || s[18 * i + 9] != (i ? 0x48 : 0x00) || !Rd<const void*>(s + 18 * i + 1)) return PtrFailP(2);
+    if (s[54] != 0x46 || s[63] != 0x1D || s[68] != 0x16 || s[69] != 0x04 || s[70] != 0x0B || s[71] != 0x53) return PtrFailP(3);
+    const uint8_t* const u = UberAt(f, Rd<const uint8_t*>(s + 55), Rd<int>(s + 64), need);
+    if (u) *evOut = s;
+    return u;
+}
+// The class's ubergraph code at N, run by the event f, with the head and the end PopExecutionFlow needs (null = not that shape).
+const uint8_t* UberAt(const uint8_t* f, const uint8_t* ub, int n, int need)
+{
+    const uint8_t* const fo = Rd<const uint8_t*>(f + kObjOuter);
+    if (!ub || !fo || !NameIs(ub, g_nameUbergraph) || Rd<const uint8_t*>(ub + kObjOuter) != fo || !NameIs(fo, g_nameMapClass))
+        return PtrFailP(4);
+    const uint8_t* const u = Rd<const uint8_t*>(ub + kStructScript);
+    const int nu = Rd<int>(ub + kStructScript + 8);
+    if (!u || n < 6 || nu < n + need || u[0] != 0x4C || u[5] != 0x4E) return PtrFailP(5);
+    // where the PopExecutionFlow at N continues: the ubergraph's PushExecutionFlow target, Return, Nothing, EndOfScript (0x20EF
+    // in the game's Blueprint; review mapspreadrace S3-5)
+    const uint32_t t = Rd<uint32_t>(u + 1);
+    if (t < 6 || t + 3 > static_cast<uint32_t>(nu) || u[t] != 0x04 || u[t + 1] != 0x0B || u[t + 2] != 0x53) return PtrFailP(6);
+    return u + n;
+}
+const uint8_t* FindChildFn(const uint8_t* cls, const NameId& n)
+{
+    const uint8_t* p = Rd<const uint8_t*>(cls + kStructChildren);
+    for (int i = 0; p && i < 4096; ++i, p = Rd<const uint8_t*>(p + kFieldNext))
+        if (NameIs(p, n)) return p;
+    return nullptr;
+}
+// (d) SetFilterFocusState's Blueprint (Kismet listing of WBP_Modern_MapWidget_C, UE 5.3 opcodes, pointers 8 bytes, jump
+// offsets 4): 0 LetBool ret = CallMath NotEqual_BoolBool(New, IsNavigatingOnFilter); 38 JumpIfNot 296 (ret); 52 LetBool
+// IsNavigatingOnFilter = New; 71 JumpIfNot 197 (IsNavigatingOnFilter); 85 LetObj = GetGameInstanceSubsystem; 115 Let =
+// ObjToInterfaceCast(MapIconFilter); 151 Context->NavigateToWidget; 192 Jump 296; 197 / 227 / 255 the same for Self; 296
+// Return, 298 EndOfScript. The only instance write is IsNavigatingOnFilter (52), reached only when the argument differs.
+constexpr uint16_t kFfsOps[][2] = {  // FilterFocusBodyOk: opcode per instruction start (and operand tags)
+    {0, 0x14},   {1, 0x00},   {10, 0x68},  {19, 0x00},  {28, 0x01},  {37, 0x16},  {38, 0x07},  {43, 0x00},  {52, 0x14},
+    {53, 0x01},  {62, 0x00},  {71, 0x07},  {76, 0x01},  {85, 0x5F},  {86, 0x00},  {95, 0x68},  {104, 0x17}, {105, 0x20},
+    {114, 0x16}, {115, 0x0F}, {124, 0x00}, {133, 0x52}, {142, 0x01}, {151, 0x19}, {152, 0x00}, {173, 0x1C}, {182, 0x00},
+    {191, 0x16}, {192, 0x06}, {197, 0x5F}, {198, 0x00}, {207, 0x68}, {216, 0x17}, {217, 0x20}, {226, 0x16}, {227, 0x0F},
+    {236, 0x00}, {245, 0x52}, {254, 0x17}, {255, 0x19}, {256, 0x00}, {277, 0x1C}, {286, 0x00}, {295, 0x16}, {296, 0x04},
+    {297, 0x0B}, {298, 0x53}};
+bool FilterFocusBodyOk(const uint8_t* cls)
+{
+    const uint8_t* const fn = FindChildFn(cls, g_nameFilterFocus);
+    if (!fn || Rd<const uint8_t*>(fn + kObjOuter) != cls) return PtrFail(20);
+    const uint8_t* const s = Rd<const uint8_t*>(fn + kStructScript);
+    if (!s || Rd<int>(fn + kStructScript + 8) != 299) return PtrFail(21);
+    for (const auto& o : kFfsOps)
+        if (s[o[0]] != o[1]) return PtrFail(22);
+    if (Rd<uint32_t>(s + 39) != 296 || Rd<uint32_t>(s + 72) != 197 || Rd<uint32_t>(s + 193) != 296) return PtrFail(23);
+    const void* const nav = Rd<const void*>(s + 29);  // IsNavigatingOnFilter, the one instance variable written (52)
+    if (!nav || Rd<const void*>(s + 54) != nav || Rd<const void*>(s + 77) != nav || Rd<const void*>(s + 20) != Rd<const void*>(s + 63) ||
+        Rd<const void*>(s + 2) != Rd<const void*>(s + 44))
+        return PtrFail(24);
+    const uint8_t* const calls[5] = {Rd<const uint8_t*>(s + 11), Rd<const uint8_t*>(s + 96), Rd<const uint8_t*>(s + 208),
+                                     Rd<const uint8_t*>(s + 174), Rd<const uint8_t*>(s + 278)};
+    for (const uint8_t* c : calls)
+        if (!c) return PtrFail(25);
+    if (!NameIs(calls[0], g_nameNotEqualBool) || !NameIs(calls[1], g_nameGetSubsystem) || !NameIs(calls[2], g_nameGetSubsystem) ||
+        !NameIs(calls[3], g_nameNavigate) || !NameIs(calls[4], g_nameNavigate))
+        return PtrFail(26);
+    return true;
+}
+// ubergraph code: SetFilterFocusState(False) on the object itself, then PopExecutionFlow, with the audited function body
+bool FilterFocusFalseAt(const uint8_t* f, const uint8_t* c)
+{
+    if (c[0] != 0x45 || Rd<uint32_t>(c + 1) != g_nameFilterFocus.index || Rd<uint32_t>(c + 9) != g_nameFilterFocus.number ||
+        c[13] != 0x28 || c[14] != 0x16 || c[15] != 0x4D)
+        return PtrFail(12);
+    return FilterFocusBodyOk(Rd<const uint8_t*>(f + kObjOuter));
+}
+// (b) / (d): 1 = the MouseEventDelegate shape, 2 = the HoverDelegate shape, 0 = neither (g_ptrStep says where it differed)
+int PointerEventShape(const void* fn)
+{
+    g_ptrStep = 0;
+    __try {
+        const uint8_t* const f = static_cast<const uint8_t*>(fn);
+        const uint8_t* s = nullptr;
+        if (const uint8_t* const c = PointerEventAt(f, &s, 29); c && c[0] == 0x1C) {
+            const uint8_t* const hm = Rd<const uint8_t*>(c + 1);
+            if (!hm || !NameIs(hm, g_nameMouseMove) || !(Rd<uint32_t>(hm + kFnFlags) & kFuncNative)) return PtrFail(10), 0;
+            if (c[9] != 0x00 || Rd<const void*>(c + 10) != Rd<const void*>(s + 19) || c[18] != 0x00 ||
+                Rd<const void*>(c + 19) != Rd<const void*>(s + 37) || c[27] != 0x16 || c[28] != 0x4D)
+                return PtrFail(11), 0;
+            return 1;
+        }
+        if (g_ptrStep) return 0;
+        const uint8_t* const c = PointerEventAt(f, &s, 16);
+        return c && FilterFocusFalseAt(f, c) ? 2 : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_ptrStep = 99;
+        return 0;
+    }
+}
+// Kind of an otherwise ordinary event for this key: 5 no-op (a), 6 pointer event (b, d), 0 other.
+uint8_t MouseKindOf(const void* fn)
+{
+    const bool noop = NoOpEvent(fn);
+    const int shape = noop ? 0 : PointerEventShape(fn);
+    return noop ? 5 : shape ? 6 : 0;
+}
+// A cached kind 5 / 6 read again cheaply on every hit (review mapspreadrace S3-6: a UFunction freed and another made at the
+// same address, e.g. the class reloaded after GC, must not stay quiet): still not native, script length still 0 / 72.
+bool MouseKindStill(const void* fn, uint8_t kind)
+{
+    __try {
+        const uint8_t* const f = static_cast<const uint8_t*>(fn);
+        return !(Rd<uint32_t>(f + kFnFlags) & kFuncNative) && Rd<int>(f + kStructScript + 8) == (kind == 5 ? 0 : 72);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+// (d)'s virtual call resolves on the object's class: kind 6 counts only on an object of the event's own class
+bool OwnClass(const void* self, const void* fn)
+{
+    __try {
+        return Rd<const void*>(static_cast<const uint8_t*>(self) + kObjClass) ==
+               Rd<const void*>(static_cast<const uint8_t*>(fn) + kObjOuter);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+// MapOpenSplitIcons: the quiet events that come while a list waits (every open: GetDesiredFocusTarget, the focus events; with a
+// gamepad also the input method's), let through only with the audited Blueprint body (Kismet, UE 5.3 opcodes), which reads no icon:
+//   no body and not native: ProcessEvent does nothing (NoOpEvent; also the pointer events of that kind);
+//   BP_GetDesiredFocusTarget: ReturnValue = Self; return (22 bytes);
+//   OnMapInputMethodChanged: the parameter, then the class's ubergraph (at 5994 in the game's): SetFilterFocusState(False), the code
+//   there and that function's own body checked as for MapPopupSpreadMouseQuiet (d) (its effects come through hooked calls).
+// Any other event, or a body another mod replaced: the icons are built first. Read at every such event (a few per open).
+bool QuietShape(const void* self, const void* fn)
+{
+    if (NoOpEvent(fn)) return true;
+    __try {
+        const uint8_t* const f = static_cast<const uint8_t*>(fn);
+        const uint8_t* const s = Rd<const uint8_t*>(f + kStructScript);
+        const int n = Rd<int>(f + kStructScript + 8);
+        if (!s || (Rd<uint32_t>(f + kFnFlags) & kFuncNative)) return false;
+        if (n == 22 && NameIs(fn, g_nameDesiredFocus)) return s[0] == 0x5F && s[10] == 0x17 && s[11] == 0x04 && s[21] == 0x53;
+        if (n != 36 || !NameIs(fn, g_nameInputMethod) || s[0] != 0x64 || s[18] != 0x46 || s[27] != 0x1D || s[32] != 0x16 ||
+            s[33] != 0x04 || s[34] != 0x0B || s[35] != 0x53)
+            return false;
+        const uint8_t* const c = UberAt(f, Rd<const uint8_t*>(s + 19), Rd<int>(s + 28), 16);
+        return c && FilterFocusFalseAt(f, c) && OwnClass(self, fn);  // (the virtual call resolves on the object's class)
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+bool CarryEventOk(uint8_t kind, const void* self, const void* fn, const void* params)
+{
+    return g_carry.on && (EffMode() & 16) &&
+           ((kind == 2 && QuietShape(self, fn)) || (kind == 3 && NullHoverEvent(params)) || (kind == 5 && NoOpEvent(fn)));
+}
 void PeHook(void* self, void* fn, void* params)
 {
     if (IsGt() && !EffMode()) {
-        if (!g_inFlush && Outstanding()) DrainAll();
+        if (!g_inFlush && Outstanding()) CarryNeeded(kWhySafety), DrainAll();
     } else if (IsGt()) {
         int k = 0;
         while (k < g_numPe && g_peFns[k] != fn) ++k;
         if (k == g_numPe && k < 64) {
             g_peFns[k] = fn;
             g_peKind[k] = KindOf(fn);
+            if (!g_peKind[k]) g_peKind[k] = MouseKindOf(fn);  // MapPopupSpreadMouseQuiet's kinds 5 / 6 (counted only with the key)
             ++g_numPe;
         }
-        const uint8_t kind = k < 64 ? g_peKind[k] : KindOf(fn);
-        if (g_numPend && !g_inFlush && kind != 1) FlushAll();  // built first, then recorded (S2-1: Flush marks clean)
+        uint8_t kind = k < 64 ? g_peKind[k] : KindOf(fn);
+        if (k < 64 && (kind == 5 || kind == 6) && !MouseKindStill(fn, kind)) kind = g_peKind[k] = 0;  // S3-6
+        if (!g_inFlush && kind != 1 && LaterFor(static_cast<uint8_t*>(self))) LaterBuild(&g_ls.needed);  // MapHiddenListLater
+        if (g_numPend && !g_inFlush && kind != 1) {  // built first, then recorded (S2-1: Flush marks clean)
+            if (CarryEventOk(kind, self, fn, params)) ++g_carry.readers;  // MapOpenSplitIcons
+            else FlushSeen(static_cast<uint8_t*>(self), kWhyEvent + kind);
+        }
         bool hoverEv = kind == 3;
-        if (!g_inFlush && (kind == 0 || kind == 3 || kind == 4)) {
+        if (!g_inFlush && (kind == 0 || kind >= 3)) {
             if (!(EffMode() & 16)) Disturb();
             else if (hoverEv && NullHoverEvent(params)) ++g_rs.onceHoverNull;  // maponce: does nothing, see kHoverEv
+            else if (MouseQuietOn() && (kind == 5 || (kind == 6 && OwnClass(self, fn))))
+                ++g_rs.mouseQuietEv;                                               // MapPopupSpreadMouseQuiet (a), (b), (d)
             else DisturbOne(static_cast<uint8_t*>(self));                          // maponce: an event of this map widget
         }
     }
@@ -559,6 +1073,13 @@ void PatchPe(uint8_t* self)
         g_fname(&g_nameMapClass, kMapWidgetClass, 0);
         g_fname(&g_nameUbergraph, kUbergraph, 0);
         g_fname(&g_nameIconClass, kMapIconClass, 0);
+        g_fname(&g_nameMouseMove, L"HandleMouseMove", 0);  // MapPopupSpreadMouseQuiet's shape checks (a name not found: no match)
+        g_fname(&g_nameFilterFocus, L"SetFilterFocusState", 0);
+        g_fname(&g_nameNavigate, L"NavigateToWidget", 0);
+        g_fname(&g_nameNotEqualBool, L"NotEqual_BoolBool", 0);
+        g_fname(&g_nameGetSubsystem, L"GetGameInstanceSubsystem", 0);
+        g_fname(&g_nameDesiredFocus, L"BP_GetDesiredFocusTarget", 0);   // MapOpenSplitIcons (QuietShape)
+        g_fname(&g_nameInputMethod, L"OnMapInputMethodChanged", 0);
         if (!g_nameHover[0].index || !g_nameHover[1].index || !g_nameMapClass.index || !g_nameUbergraph.index ||
             !g_nameIconClass.index)
             Log("[mapspread] once: the map's hover event, class or ubergraph names are not in this game build: hover events "
@@ -636,6 +1157,23 @@ bool EntryEq(const uint8_t* a, const uint8_t* b)
     return memcmp(a, b, 0x18) == 0 && memcmp(a + 0x28, b + 0x28, 4) == 0 && memcmp(a + 0x30, b + 0x30, 2) == 0 &&
            memcmp(a + 0x34, b + 0x34, 6) == 0 && memcmp(a + 0x3C, b + 0x3C, 4) == 0 && TextEq(a + 0x18, b + 0x18);
 }
+// MapPlayerTurnReuse (worker mapcold, 2026-12-15; S-051): the map's data command sends the list a second time one or two frames
+// after the open, sometimes with one value changed: the player marker's rotation (+0x3C). The first list is made before the
+// menu's data holds the facing: at a session's first open it has a start value (143.5), after a save load it had the facing of the
+// open before the load (5.286 = 302.9 degrees, the list after it 2.614 = 149.8, the real one; mapcold d1, findings "mapall"). One entry differing meant: every marker removed and made again
+// (50 ms for 112). With [Fixes] MapPlayerTurnReuse 1 a list that is equal but for that one value of its one player entry (type
+// 14) keeps the icons, and the player's icon gets the new entry the way the game gives a new icon its entry: the Blueprint's
+// own SetProperties(entry) (OnIconCreated calls it; it stores the entry and runs UpdateMapIcon: switcher, brush, quest colour,
+// rotation, each set from the entry alone). Anything else differing: cleared and built anew, as before.
+std::atomic<int> g_turnKey{0};
+uint64_t g_turns = 0;
+bool PlayerTurnOnly(const uint8_t* a, const uint8_t* b)
+{
+    return a[0x30] == 14 && b[0x30] == 14 && memcmp(a, b, 0x18) == 0 && memcmp(a + 0x28, b + 0x28, 4) == 0 &&
+           memcmp(a + 0x30, b + 0x30, 2) == 0 && memcmp(a + 0x34, b + 0x34, 6) == 0 && TextEq(a + 0x18, b + 0x18);
+}
+void* IconSetProperties(const void* icon);           // the icon's Blueprint SetProperties (one 0x50-byte parameter), or nullptr
+void (*g_testSetProps)(void* icon, const uint8_t* entry) = nullptr;
 void ReplaceEntry(uint8_t* dst, const uint8_t* src)
 {
     DestroyEntry(dst);
@@ -700,14 +1238,20 @@ bool TryReuse(uint8_t* self, const TArr* arr)
             return false;
         }
         uint8_t* const data = *reinterpret_cast<uint8_t* const*>(self + kOffMap);
-        int player = -1;
+        int player = -1, turned = -1;  // turned: the player entry whose rotation alone differs (MapPlayerTurnReuse)
+        void* setProps = nullptr;
         for (int i = 0; i < n; ++i) {
             const uint8_t* const key = data + i * 0x60;
             if (!SparseAllocated(self, kOffMap + 0x10, kOffMap + 0x20, i) || !*reinterpret_cast<void* const*>(key + 0x50)) {
                 ++g_rs.fbHole;
                 return false;
             }
-            if (!EntryEq(key, arr->data + static_cast<size_t>(i) * 0x50)) {
+            if (EntryEq(key, arr->data + static_cast<size_t>(i) * 0x50)) {
+            } else if (turned < 0 && g_turnKey.load(std::memory_order_relaxed) &&
+                       PlayerTurnOnly(key, arr->data + static_cast<size_t>(i) * 0x50) &&
+                       (setProps = IconSetProperties(*reinterpret_cast<void* const*>(key + 0x50))) != nullptr) {
+                turned = i;
+            } else {
                 ++g_rs.fbEntry;
                 return false;
             }
@@ -750,6 +1294,19 @@ bool TryReuse(uint8_t* self, const TArr* arr)
             if (i == player) ReplaceEntry(self + playerOff, src);
         }
         g_rehash(self + kOffMap);
+        if (turned >= 0) {  // MapPlayerTurnReuse: "our run", so that the icon's natives are not taken for a change
+            void* const icon = *reinterpret_cast<void* const*>(data + turned * 0x60 + 0x50);
+            alignas(16) uint8_t parm[0x50];
+            memcpy(parm, arr->data + static_cast<size_t>(turned) * 0x50, 0x50);  // ProcessEvent leaves its parameters to the caller
+            ++g_inFlush;
+            __try {
+                if (g_testSetProps) g_testSetProps(icon, parm);
+                else reinterpret_cast<PeFn>(g_processEvent)(icon, setProps, parm);
+            } __finally {  // also on a fault (caught below): left raised, every map hook would pass through for the session
+                --g_inFlush;
+            }
+            ++g_turns;
+        }
         ++g_rs.reused;
         g_rs.reusedEntries += static_cast<uint64_t>(n);
         return true;
@@ -940,6 +1497,7 @@ struct Kept {
     NameId name;
     uint8_t flag;
     Pin pin;  // bit 4: the icon's SObjectWidget held across the close (null: its Slate went with the clear)
+    bool inOpen = false;  // MapIconKeepInOpen: kept by a clear while the map is open, its list still to come
 };
 constexpr int kMaxKept = 1024;
 Kept g_kept[kMaxKept];
@@ -955,6 +1513,16 @@ int FlagOf(const uint8_t* self)
     for (const SelfFlag& f : g_selfFlag)
         if (f.self == self) return f.flag;
     return -1;
+}
+// a closed map: a later widget at the same address has no kind until its own first list (review maplocalrev S2-1 B)
+void ForgetFlag(const uint8_t* self)
+{
+    for (int i = 0; i < 8; ++i)
+        if (g_selfFlag[i].self == self) {
+            memmove(g_selfFlag + i, g_selfFlag + i + 1, (7 - i) * sizeof g_selfFlag[0]);
+            g_selfFlag[7] = {};
+            return;
+        }
 }
 void NoteFlag(uint8_t* self, int flag)
 {
@@ -976,7 +1544,12 @@ struct KeepStats {
     uint64_t slatePinned, slateNoHover, slateNoFocus, slateNoPress, slateNoBind, slateNoOther, slateReplays, slateHit,
         slateMiss, slateSole, slateQueued, slateReleased, slateVerifyDiff, slateNoCanvas, slateAfterAdd, slateLateBuild,
         slateStaleFreed;
+    // MapIconKeepInOpen: clears while the map was open whose icons were kept; those icons: kept, handed to the list that followed, not
+    // asked for by it, carried to the next open (the map closed before its list), gone without a list (0 unless switched off);
+    // clears of an already empty map (nothing to keep, the waiting icons stay)
+    uint64_t inOpen, inOpenKept, inOpenHanded, inOpenLeft, inOpenCarried, inOpenGone, inOpenEmpty;
 } g_ks{};
+bool g_listLeftovers = false;  // DropKind at the end of a list: what that list did not ask for
 void QueueRelease(Pin& p)
 {
     if (!p.ctrl) return;
@@ -1032,14 +1605,29 @@ KItem* LiveItem(void* obj, int32_t* idxOut)
     if (idxOut) *idxOut = idx;
     return it;
 }
+void LargestKeptIcon(float* w, float* h)  // MapOpenSplitIcons (CarryFinderMisses, under its __try)
+{
+    *w = *h = 0;
+    for (int i = 0; i < g_numKept; ++i) {
+        if (!LiveItem(g_kept[i].obj, nullptr)) continue;
+        const float* const g = g_hit.cachedGeometry(g_kept[i].obj);
+        if (!g) continue;
+        if (!(g[0] <= *w)) *w = g[0];  // (a NaN stays: then nothing is let through)
+        if (!(g[1] <= *h)) *h = g[1];
+    }
+}
+// Same object as when serial was noted? The engine gives an object its serial number only when the first weak pointer to it is
+// made (0 until then), so a noted 0 says nothing; the callers also compare the object (and its class, or hold it rooted).
+bool SameSerial(const KItem* it, int32_t serial) { return it->serial == serial || !serial; }
 void Unroot(const Kept& k)
 {
     KItem* const it = KItemAt(k.index);
-    if (it && it->object == k.obj && it->serial == k.serial) _InterlockedAnd(reinterpret_cast<volatile long*>(&it->flags), ~kRootBit);
+    if (it && it->object == k.obj && SameSerial(it, k.serial)) _InterlockedAnd(reinterpret_cast<volatile long*>(&it->flags), ~kRootBit);
 }
 NameId NameOf(const void* obj);
 void DropAt(int i)
 {
+    if (g_kept[i].inOpen) ++(g_listLeftovers ? g_ks.inOpenLeft : g_ks.inOpenGone);
     if (LiveItem(g_kept[i].obj, nullptr) && NameOf(g_kept[i].obj).index == g_kept[i].name.index) {
         __try {
             g_rename(g_kept[i].obj, nullptr, nullptr, kRenFlags);  // a unique name in the holder: the next close can keep that name
@@ -1064,13 +1652,48 @@ void DropKind(int flag)
 }
 // a property's offset (and element size) by name on obj's class chain (FField name +0x20, Next +0x18, ElementSize +0x34,
 // Offset_Internal +0x44; UStruct ChildProperties +0x50, SuperStruct +0x40), cached per (class, name)
+// mapbuild13 (S-051 design L2, findings mapdesign F3): the cache was a linear scan of up to 384 entries on every call (PropOff
+// ~5.1 ms per kept map open at 363 icons, ~5 ms per close with CollectTree / SlateWhyNot); now an open-addressing table on the
+// same key (class pointer, name pointer) with the same contents: the first look-up of a key walks the class chain as before
+// and stores the result (found or not), every later one returns it. Same offsets, same sizes, same "not found" line once per key
+// (results identical; only the search for the cached entry is faster). Game thread only, as before.
 struct PropKey {
     const void* cls;
     const char* name;
     int off, size;
 };
-PropKey g_props[384];
+constexpr int kPropSlots = 2048;               // power of two; filled up to kPropMax (load <= 3/4)
+constexpr int kPropMax = kPropSlots * 3 / 4;
+PropKey g_props[kPropSlots];
 int g_numProps = 0;
+uint32_t PropSlot(const void* cls, const char* name)
+{
+    uint64_t h = reinterpret_cast<uintptr_t>(cls) * 0x9E3779B97F4A7C15ull ^ reinterpret_cast<uintptr_t>(name) * 0xC2B2AE3D27D4EB4Full;
+    h ^= h >> 29;
+    return static_cast<uint32_t>(h) & (kPropSlots - 1);
+}
+// the cached entry of (cls, name), or nullptr (then *slot = the free slot to store it in, or -1 when the table is full)
+const PropKey* PropCacheFind(const void* cls, const char* name, int* slot)
+{
+    *slot = -1;
+    if (!cls || !name) return nullptr;  // never stored (a null key marks a free slot)
+    for (uint32_t i = PropSlot(cls, name), n = 0; n < static_cast<uint32_t>(kPropSlots); i = (i + 1) & (kPropSlots - 1), ++n) {
+        const PropKey& k = g_props[i];
+        if (!k.cls) {
+            if (g_numProps < kPropMax) *slot = static_cast<int>(i);
+            return nullptr;
+        }
+        if (k.cls == cls && k.name == name) return &k;
+    }
+    return nullptr;
+}
+bool PropCacheAdd(int slot, const void* cls, const char* name, int off, int size)
+{
+    if (slot < 0 || slot >= kPropSlots || !cls || !name || g_props[slot].cls) return false;
+    g_props[slot] = PropKey{cls, name, off, size};
+    ++g_numProps;
+    return true;
+}
 int PropOff(const void* obj, const char* name, int* size = nullptr, bool quiet = false)
 {
     const uint8_t* cls = nullptr;
@@ -1079,11 +1702,11 @@ int PropOff(const void* obj, const char* name, int* size = nullptr, bool quiet =
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return -1;
     }
-    for (int i = 0; i < g_numProps; ++i)
-        if (g_props[i].cls == cls && g_props[i].name == name) {
-            if (size) *size = g_props[i].size;
-            return g_props[i].off;
-        }
+    int slot = -1;
+    if (const PropKey* const k = PropCacheFind(cls, name, &slot)) {
+        if (size) *size = k->size;
+        return k->off;
+    }
     if (!g_kpool.load(std::memory_order_acquire)) return -1;  // names not readable yet: not cached (rev P-5)
     int off = -1, sz = 0;
     __try {
@@ -1101,8 +1724,8 @@ int PropOff(const void* obj, const char* name, int* size = nullptr, bool quiet =
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         off = -1;
     }
-    if (g_numProps < 384) g_props[g_numProps++] = PropKey{cls, name, off, sz};
-    if (off < 0 && !quiet && g_numProps < 384) Log("[mapkeep] property %s not found on class %p", name, cls);
+    const bool stored = PropCacheAdd(slot, cls, name, off, sz);
+    if (off < 0 && !quiet && stored) Log("[mapkeep] property %s not found on class %p", name, cls);
     if (size) *size = sz;
     return off;
 }
@@ -1318,10 +1941,21 @@ void VCall(void* w, int vtOff)
     reinterpret_cast<void (*)(void*)>(vt[vtOff / 8])(w);
 }
 
-// close: the game's clear, then its icons are kept (game thread, from ClearHook)
-void KeepClear(uint8_t* self, uint8_t flag)
+// close (or, with MapIconKeepInOpen, a clear while the map is open): the game's clear, then its icons are kept (game thread, from ClearHook)
+void KeepClear(uint8_t* self, uint8_t flag, bool inOpen = false)
 {
-    ++g_ks.closes;
+    ++(inOpen ? g_ks.inOpen : g_ks.closes);
+    if (!inOpen && IconCount(self) == 0) {
+        // the map closes between a clear while it was open and the list after it: those icons are what this close would keep
+        bool carried = false;
+        for (int i = 0; i < g_numKept; ++i)
+            if (g_kept[i].inOpen && g_kept[i].flag == flag) {
+                g_kept[i].inOpen = false;
+                ++g_ks.inOpenCarried;
+                carried = true;
+            }
+        if (carried) return g_origClear(self);
+    }
     void* icons[kMaxKept];
     int n = 0;
     void* const cls = PtrField(self, 0x4E8);  // the map's icon class (UpdateOrCreateMapIcon: mov rbx,[rsi+4E8h])
@@ -1375,7 +2009,12 @@ void KeepClear(uint8_t* self, uint8_t flag)
         g_dropSlices = true;
         return unpin();
     }
-    DropKind(flag);  // a second close of the same kind without an open between: the older set goes
+    if (!g_clearPartial) {
+        DropKind(flag);  // a second close of the same kind without an open between: the older set goes
+    } else {  // the list had taken only some of them: the others are still the last open's, for the next list (review maplocalrev2 S2-4)
+        for (int i = 0; i < g_numKept; ++i)
+            if (g_kept[i].flag == flag && g_kept[i].inOpen && !inOpen) g_kept[i].inOpen = false, ++g_ks.inOpenCarried;
+    }
     void* const holder = Outermost(self);
     if (!holder) return unpin();
     if (!g_testHolderOk) {  // only under /Engine/Transient (a world's package would be pinned across a LoadMap)
@@ -1419,10 +2058,11 @@ void KeepClear(uint8_t* self, uint8_t flag)
             continue;
         }
         _InterlockedOr(reinterpret_cast<volatile long*>(&it->flags), kRootBit);
-        g_kept[g_numKept++] = Kept{icons[i], idx, it->serial, cls, nm, flag, pins[i]};
+        g_kept[g_numKept++] = Kept{icons[i], idx, it->serial, cls, nm, flag, pins[i], inOpen};
         if (pins[i].ctrl) ++slateNow;
         pins[i] = Pin{};
         ++g_ks.kept;
+        if (inOpen) ++g_ks.inOpenKept;
         ++keptNow;
     }
     g_keptFade = g_fadeCalls(nullptr);
@@ -1557,6 +2197,13 @@ void ReplayBuild(void* icon)
         VCall(t[i], g_vtRebuilt);
     }
 }
+// lab MapIconKeepFault 1-3 (4-5: ShiftedCameras, 6: MapLocalCaptureFault, 7: LaterBuild): one deliberate mistake in the next list that takes back icons kept by a clear while the map was open, and only
+// with the verify mode on, whose fresh build then replaces them: proves that the compare can fail. 1 = the first icon keeps a field
+// the reset would have restored (opacity 0.5), 2 = its build half after the canvas add is left out, 3 = the first two icons swapped.
+// 0 in the public build: FaultIs is false and the branches go.
+inline bool FaultIs(int) { return false; }
+void FaultBegin() {}
+void FaultOnce() {}
 // the add hook (bit 16): the icon's pending build half after AddChildToCanvas (game thread)
 void* AddIconHook(void* canvas, void* content)
 {
@@ -1566,10 +2213,56 @@ void* AddIconHook(void* canvas, void* content)
             if (g_pendBuild[i] == content) {
                 g_pendBuild[i] = g_pendBuild[--g_numPendBuild];
                 ++g_ks.slateAfterAdd;
-                ReplayBuild(content);
+                if (FaultIs(2)) FaultOnce();
+                else ReplayBuild(content);
                 break;
             }
     return r;
+}
+// an icon taken out of our keeping, renamed into the new map: its held Slate and fields as stock has them right after CreateWidget
+// (HandOut's kept icons and MapIconAhead's spares alike)
+void FinishHandOut(void* owner, void* obj, Pin pin, const VIcon& tpl)
+{
+    if (pin.ctrl && GcWidgetOf(obj) != pin.obj) {
+        // the icon has another Slate now (should not happen): releasing ours would run its ResetWidget on the icon again
+        // (NativeDestruct, ReleaseSlateResources of the new tree): freed without the icon when sole, else left alive
+        ++g_ks.slateMiss;
+        const bool freed = FreeStale(pin);
+        if (freed) ++g_ks.slateStaleFreed;
+        static int logged = 0;
+        if (logged++ < 4)
+            Log("[mapkeep] a kept icon has another Slate tree at the hand-out: its old one %s", freed ? "freed" : "left alive");
+        pin = Pin{};
+    }
+    if (pin.ctrl && (!WeakValid(PtrField(owner, g_canvasOff), g_gcWidgetOff - 0x10) || !g_addReady || g_numPendBuild >= kMaxPend)) {
+        // review S2-5: the canvas has no Slate yet, so the add would not take the tree (or the build after the add cannot be
+        // queued): ours goes now (its NativeDestruct is stock's close one, late) and the icon gets stock's fresh build when
+        // the canvas takes it. Nothing is replayed at the hand-out (k4: without the add hook the starting size differed).
+        ++g_ks.slateNoCanvas;
+        ReleasePin(pin);
+        ++g_ks.slateReleased;
+    }
+    if (pin.ctrl) {  // the cached tree: what stock's new Slate would have run; its build half after the game's canvas add
+        ReplayDestruct(obj);
+        if (FaultIs(1)) {
+            const int off = PropOff(obj, "RenderOpacity");
+            if (off > 0) *reinterpret_cast<float*>(static_cast<uint8_t*>(obj) + off) = 0.5f;
+            FaultOnce();
+        } else {
+            ResetToFresh(obj, tpl);
+        }
+        g_pendBuild[g_numPendBuild++] = obj;
+    } else {
+        ResetToFresh(obj, tpl);  // as stock leaves a new icon before OnIconCreated (S2-2)
+    }
+    if (g_numHanded < 1024) {
+        g_handedPin[g_numHanded] = pin;
+        pin = Pin{};
+        g_handedList[g_numHanded++] = obj;
+    }
+    QueueRelease(pin);
+    ++g_ks.handed;
+    g_usedThisList = true;
 }
 void* HandOut(void* owner, void* cls, uint64_t name)
 {
@@ -1583,7 +2276,7 @@ void* HandOut(void* owner, void* cls, uint64_t name)
         Kept& k = g_kept[i];
         if (k.flag != g_listFlag || k.cls != cls || k.name.index != want.index || k.name.number != want.number) continue;
         KItem* const it = KItemAt(k.index);
-        if (!it || it->object != k.obj || it->serial != k.serial || (it->flags & kBadItem) || PtrField(k.obj, kObjClass) != k.cls) {
+        if (!it || it->object != k.obj || !SameSerial(it, k.serial) || (it->flags & kBadItem) || PtrField(k.obj, kObjClass) != k.cls) {
             DropAt(i);
             return nullptr;
         }
@@ -1610,16 +2303,19 @@ void* HandOut(void* owner, void* cls, uint64_t name)
         }
         void* const obj = k.obj;
         Pin pin = k.pin;
+        const bool inOpen = k.inOpen;
         Unroot(k);
         g_kept[i] = g_kept[--g_numKept];
         if (!ok) {
             ++g_ks.renameFail;
+            if (inOpen) ++g_ks.inOpenGone;
             QueueRelease(pin);
             return nullptr;  // unrooted: the game makes a new one
         }
         const NameId got = NameOf(obj);
-        if (got.index != want.index || got.number != want.number) {  // the name is taken in the new tree: stock would differ
+        if ((got.index != want.index || got.number != want.number) && !FaultIs(3)) {  // the name is taken in the new tree: stock would differ
             ++g_ks.nameDiff;
+            if (inOpen) ++g_ks.inOpenGone;
             __try {
                 g_rename(obj, nullptr, Outermost(owner), kRenFlags);  // out of the tree again, unrooted: GC takes it
             } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1627,50 +2323,829 @@ void* HandOut(void* owner, void* cls, uint64_t name)
             QueueRelease(pin);
             return nullptr;
         }
-        if (pin.ctrl && GcWidgetOf(obj) != pin.obj) {
-            // the icon has another Slate now (should not happen): releasing ours would run its ResetWidget on the icon again
-            // (NativeDestruct, ReleaseSlateResources of the new tree): freed without the icon when sole, else left alive
-            ++g_ks.slateMiss;
-            const bool freed = FreeStale(pin);
-            if (freed) ++g_ks.slateStaleFreed;
-            static int logged = 0;
-            if (logged++ < 4)
-                Log("[mapkeep] a kept icon has another Slate tree at the hand-out: its old one %s", freed ? "freed" : "left alive");
-            pin = Pin{};
-        }
-        if (pin.ctrl && (!WeakValid(PtrField(owner, g_canvasOff), g_gcWidgetOff - 0x10) || !g_addReady || g_numPendBuild >= kMaxPend)) {
-            // review S2-5: the canvas has no Slate yet, so the add would not take the tree (or the build after the add cannot be
-            // queued): ours goes now (its NativeDestruct is stock's close one, late) and the icon gets stock's fresh build when
-            // the canvas takes it. Nothing is replayed at the hand-out (k4: without the add hook the starting size differed).
-            ++g_ks.slateNoCanvas;
-            ReleasePin(pin);
-            ++g_ks.slateReleased;
-        }
-        if (pin.ctrl) {  // the cached tree: what stock's new Slate would have run; its build half after the game's canvas add
-            ReplayDestruct(obj);
-            ResetToFresh(obj, *tpl);
-            g_pendBuild[g_numPendBuild++] = obj;
-        } else {
-            ResetToFresh(obj, *tpl);  // as stock leaves a new icon before OnIconCreated (S2-2)
-        }
-        if (g_numHanded < 1024) {
-            g_handedPin[g_numHanded] = pin;
-            pin = Pin{};
-            g_handedList[g_numHanded++] = obj;
-        }
-        QueueRelease(pin);
-        ++g_ks.handed;
-        g_usedThisList = true;
+        if (inOpen) ++g_ks.inOpenHanded;
+        FinishHandOut(owner, obj, pin, *tpl);
         return obj;
     }
     return nullptr;
+}
+// ---- shared by the three levers below (worker mapcold, 2026-12-15; game thread) ----
+// a UFunction of obj's class chain by name (Children +0x48, Next +0x28), or nullptr
+void* FindFunc(const void* obj, const char* name)
+{
+    if (!obj || !g_kpool.load(std::memory_order_acquire)) return nullptr;
+    __try {
+        for (const uint8_t* c = *reinterpret_cast<const uint8_t* const*>(static_cast<const uint8_t*>(obj) + kObjClass); c;
+             c = *reinterpret_cast<const uint8_t* const*>(c + 0x40))
+            for (const uint8_t* f = *reinterpret_cast<const uint8_t* const*>(c + 0x48); f; f = *reinterpret_cast<const uint8_t* const*>(f + 0x28)) {
+                char nm[96];
+                KName(f, nm, sizeof nm);
+                if (!_stricmp(nm, name)) return const_cast<uint8_t*>(f);
+            }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return nullptr;
+}
+bool FuncShape(const void* fn, int parms, int size)
+{
+    if (!fn) return false;
+    __try {
+        return *(static_cast<const uint8_t*>(fn) + kFnNumParms) == parms &&
+               *reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(fn) + kFnParmsSize) == size;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+void* IconSetProperties(const void* icon)
+{
+    if (g_testSetProps) return const_cast<void*>(icon);
+    if (!g_processEvent) return nullptr;
+    void* const fn = FindFunc(icon, "SetProperties");
+    if (FuncShape(fn, 1, 0x50)) return fn;
+    static bool logged = false;
+    if (!logged) Log("[mapspread] MapPlayerTurnReuse: the icon's SetProperties is not the known one: the list is built anew, as without the key");
+    logged = true;
+    return nullptr;
+}
+// 1 = w sits on a page of a widget switcher that is not the active one, 0 = on screen as far as the switchers go, -1 = not readable
+int (*g_testHidden)(const void* w) = nullptr;
+int HiddenPage(void* w)
+{
+    if (g_testHidden) return g_testHidden(w);
+    bool seen = false;
+    for (int d = 0; w && d < 48; ++d) {
+        void* const slot = PtrField(w, PropOff(w, "Slot", nullptr, true));
+        void* const parent = slot ? PtrField(slot, PropOff(slot, "Parent", nullptr, true)) : nullptr;
+        if (!parent) {  // the root of a user widget's tree: its outer is the WidgetTree, whose outer is that user widget
+            void* const tree = PtrField(w, kObjOuter);
+            void* const user = PtrField(tree, kObjOuter);
+            if (!user || user == w || !IsUserWidget(user)) break;
+            w = user;
+            continue;
+        }
+        const int ai = PropOff(parent, "ActiveWidgetIndex", nullptr, true);
+        if (ai >= 0) {
+            seen = true;
+            const int so = PropOff(parent, "Slots", nullptr, true);
+            if (so < 0) return -1;
+            __try {
+                const int active = *reinterpret_cast<const int*>(static_cast<const uint8_t*>(parent) + ai);
+                void* const* const sl = *reinterpret_cast<void* const* const*>(static_cast<const uint8_t*>(parent) + so);
+                const int ns = *reinterpret_cast<const int*>(static_cast<const uint8_t*>(parent) + so + 8);
+                if (!sl || active < 0 || active >= ns || ns > 256) return -1;
+                if (sl[active] != slot) return 1;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                return -1;
+            }
+        }
+        w = parent;
+    }
+    return seen ? 0 : -1;
+}
+
+// ---- MapHiddenListLater (see Later) ----
+bool LaterAlive()
+{
+    KItem* const it = KItemAt(g_later.index);
+    return it && it->object == g_later.p.self && SameSerial(it, g_later.serial) && !(it->flags & kBadItem);
+}
+void LaterDrop(uint64_t* why)
+{
+    if (!g_later.on) return;
+    ++*why;
+    Pending p = g_later.p;
+    g_later = Later{};
+    DestroyList(p.list);
+}
+// the waiting list's estimated cost: icons ready for it (kept ones of its kind, spares) and icons to be made
+int g_testReady = -1;
+int AheadLeft();
+double LaterEstimate(int n)
+{
+    int ready = g_testReady >= 0 ? g_testReady : AheadLeft();
+    if (g_testReady < 0)
+        for (int i = 0; i < g_numKept; ++i) ready += g_kept[i].flag == g_later.p.flag;
+    if (ready > n) ready = n;
+    return (ready * kIconWarmMs + (n - ready) * kIconColdMs) * g_laterScale;
+}
+// L2 (+ 4, see Later): can it act at all? Bit 4, MapPopupSpread + 16 and both natives' ids known (the audited exe). The one test for
+// LaterPass and for MapOpenSplit's readiness and frame-2 prediction (review revL2 S2-1: not the ini bit alone; else = value 1).
+bool MapHiddenListPasses()
+{
+    return (g_laterKey.load(std::memory_order_relaxed) & 4) && (g_mode.load(std::memory_order_relaxed) & 16) && g_idSetZoom >= 0 &&
+           g_idRequestPos >= 0;
+}
+// L2: may this native on the widget whose list is set aside run without that list?
+bool LaterPass(uint8_t* self, int id, int mode)
+{
+    if (!MapHiddenListPasses() || !(mode & 16) || id < 0 || (id != g_idSetZoom && id != g_idRequestPos)) return false;
+    if (!LaterFor(self) || g_later.done || !LaterAlive() || IconCount(self) != 0 || HiddenPage(self) != 1) return false;
+    if (!g_later.passed) g_later.passed = true, g_later.passId = id;
+    ++g_ls.passed;
+    MS_EV("pre %d %s passes the list set aside", id, IdName(id));
+    return true;
+}
+void LaterBuild(uint64_t* why, int part)
+{
+    if (!g_later.on) return;
+    if (!LaterAlive()) return LaterDrop(&g_ls.gone);  // the map went away: nothing to build the icons in
+    // L2: owed after a pass: the list (and its recorded size pass) with the zoom of when it was set aside, as stock built it then
+    const bool owed = g_later.passed;
+    const int owedId = g_later.passId;
+    float zoomAt[3], zoomNow[3]{};
+    memcpy(zoomAt, g_later.zoomAt, sizeof zoomAt);
+    const int from = g_later.done, total = g_later.p.list.num;
+    const bool more = part > 0 && from + part < total;
+    const int n = more ? part : total - from;
+    ++*(more ? &g_ls.parts : why);
+    g_ls.entries += static_cast<uint64_t>(n);
+    Pending p = g_later.p;
+    const uint64_t at = g_later.at;
+    const double est = LaterEstimate(n);
+    const MapIconWork work = g_work;
+    if (more) g_later.done += n, p.list.num = from + n;
+    else g_later = Later{};
+    g_laterBuiltAt = g_frame;
+    const uint64_t t0 = NowUs();
+    if (from || more) g_listTotal = total;
+    g_listMore = more;
+    g_laterCalmBuild = why == &g_ls.calm;
+    float* const zf[3] = {reinterpret_cast<float*>(p.self + kOffZoom), reinterpret_cast<float*>(p.self + kOffZoomMin),
+                          reinterpret_cast<float*>(p.self + kOffZoomMax)};
+    bool zoomSet = false;
+    if (owed) {
+        if (!from) ++g_ls.owedBuilt;
+        for (int k = 0; k < 3; ++k) memcpy(&zoomNow[k], zf[k], 4), zoomSet |= memcmp(&zoomNow[k], &zoomAt[k], 4) != 0;
+        if (zoomSet)
+            for (int k = 0; k < 3; ++k) memcpy(zf[k], &zoomAt[k], 4);
+    }
+    RunKept(p, from, more);
+    if (zoomSet) {  // the zoom of now back, unless the build wrote one itself (a handler; review revL2 S3-2): that one stays, as in stock
+        bool kept = true;
+        for (int k = 0; k < 3; ++k) kept &= memcmp(zf[k], &zoomAt[k], 4) == 0;
+        if (kept)
+            for (int k = 0; k < 3; ++k) memcpy(zf[k], &zoomNow[k], 4);
+    }
+    g_laterCalmBuild = false;
+    g_listTotal = 0;
+    g_listMore = false;
+    g_work = work;  // not a part of the open: MapOpenSplit reads g_work as the open's icon cost (review mapcoldrev S3-5)
+    const double ms = (NowUs() - t0) / 1000.0;
+    if (est > 0) {
+        const double s = (g_laterScale + ms / (est / g_laterScale)) / 2;
+        g_laterScale = s < 1 ? 1 : s > 4 ? 4 : s;
+    }
+    static int logged = 0;
+    if (logged++ < 6)
+        Log("[mapspread] MapHiddenListLater: the hidden map's %d markers%s built %llu frames later (%s), %.1f ms (estimated %.1f)", n,
+            more ? " (a part of them)" : from ? " (the last part)" : "", static_cast<unsigned long long>(g_frame - at), why == &g_ls.calm ? "a calm frame" : why == &g_ls.shown ? "its page came up"
+            : "its map was touched", ms, est);
+    static int owedLogged = 0;
+    if (owed && !from && owedLogged++ < 6)
+        Log("[mapspread] MapHiddenListLater + 4: the list let pass by %s was needed before its clear (%s): built with the zoom of before that call%s",
+            owedId == g_idSetZoom ? "SetMapZoom" : "the position request", why == &g_ls.calm ? "a calm frame" : why == &g_ls.shown ? "its page came up"
+            : "its map was touched", zoomSet ? " (it had changed)" : "");
+}
+// LoopHook, in the frame's pairing run: true = set aside
+bool LaterTake(uint8_t* self, const TArr* arr, uint8_t flag)
+{
+    if (!g_laterKey.load(std::memory_order_relaxed) || g_later.on || !g_objArray || (!g_peSlot && !g_testAnyCaller)) return false;
+    const WState* const w = Ws(self, false);
+    if ((w && w->built) || IconCount(self) != 0 || HiddenPage(self) != 1) return false;
+    int32_t idx = -1;
+    KItem* const it = LiveItem(self, &idx);
+    if (!it) return false;
+    Pending p{};
+    p.self = self;
+    p.list = CopyList(*arr);
+    p.flag = flag;
+    if (!p.list.data) return false;  // out of memory: as without the key
+    g_later.on = true;
+    g_later.p = p;
+    g_later.index = idx;
+    g_later.serial = it->serial;
+    g_later.at = g_frame;
+    memcpy(&g_later.zoomAt[0], self + kOffZoom, 4);  // L2: an owed build uses the zoom of now (review revL2 S3-1)
+    memcpy(&g_later.zoomAt[1], self + kOffZoomMin, 4);
+    memcpy(&g_later.zoomAt[2], self + kOffZoomMax, 4);
+    ++g_ls.held;
+    return true;
+}
+double g_lastBusyMs = -1;  // the newest whole frame's interval without the frame cap's wait
+double g_testBusyMs = -1;  // self-test
+int64_t g_testPageUs = -1;
+void LaterStep(bool frameEnd)
+{
+    if (frameEnd) {
+        static uint64_t last = 0;
+        const uint64_t now = NowUs();
+        const double iv = last ? (now - last) / 1000.0 : -1, sl = static_cast<double>(NpcPacingLastSleepUs()) / 1000.0;
+        g_lastBusyMs = g_testBusyMs >= 0 ? g_testBusyMs : iv > sl ? iv - sl : iv;
+        last = now;
+    }
+    if (!g_later.on || g_inFlush) return;
+    if (!LaterAlive()) return LaterDrop(&g_ls.gone);
+    if (HiddenPage(g_later.p.self) != 1) return LaterBuild(&g_ls.shown);
+    if (!frameEnd) return;
+    const int key = g_laterKey.load(std::memory_order_relaxed);
+    if (!key) return LaterBuild(&g_ls.needed);
+    if ((key & 3) == 2 || g_frame - g_later.at < kLaterMin || g_lastBusyMs < 0) return;  // 2: lab, see above (+ 4: L2)
+    int32_t named = 0, mode = 0;
+    if (g_testBusyMs < 0 && ReadMenuFreeze(&named, &mode) && mode == 1) return;  // a loading screen: the map is about to go
+    if ((g_testPageUs >= 0 ? g_testPageUs : static_cast<int64_t>(MenuPageAheadEndUs())) > 1000) ++g_ls.pageBuild;  // a spare page was made just now
+    else {  // the whole rest if it is short, else as much as a part may take
+        const int left = g_later.p.list.num - g_later.done;
+        int n = left;
+        while (n > kLaterSliceMin && (LaterEstimate(n) > kLaterSliceMs || g_lastBusyMs + LaterEstimate(n) > kLaterRoomMs)) --n;
+        if (g_lastBusyMs + LaterEstimate(n) > kLaterRoomMs) ++g_ls.noRoom;
+        else LaterBuild(&g_ls.calm, n < left ? n : 0);
+    }
+}
+
+// ---- MapIconAhead (worker mapcold, 2026-12-15; S-051; design mapdesign L4) ----
+// The first map open after every door, fast travel and save load makes each marker's icon anew: MapIconKeep's kept icons
+// belong to the world that was left (their player context, their cached world) and go when the loading screen begins. A new
+// icon costs ~0.37 ms (its widget tree from the class archetype ~0.25, its Slate tree ~0.1) against ~0.1 for a kept one: 42 ms
+// for 112 markers, plus 10 ms for a local list of 32 (findings "mapcold").
+// With [Fixes] MapIconAhead 1 (needs MapIconKeep) as many icons as the last world map list needed are made behind the loading screen,
+// once the player's controller is in the destination world (a travel inside one world: once its area is in, StreamBehindDestinationUp), at
+// most g_aheadSliceUs per frame, a quarter of that once the fade to the game has begun, until the loading screen's freeze ends: the game's own UUserWidget::CreateInstanceInternal with the arguments its CreateWidget passes (class, the world and
+// the local player; outer /Engine/Transient and no name until the icon is used), then the game's own UWidget::TakeWidget.
+// Like the kept icons they are rooted and their Slate tree is held by our reference. At a build of the map's list an icon no
+// kept one serves gets a spare: renamed into the map's widget tree to exactly the name the game asks for (tested first:
+// REN_Test; a taken name or any doubt = the game's own CreateWidget), then finished as a kept icon is (FinishHandOut:
+// NativeDestruct, the new-icon fields, the rebuild after the canvas add).
+// Are they what the game would make now? Per list, the first icon a spare could serve is still the game's own, and its
+// new-icon fields must equal those the first spare had when it was made (a changed UI scale or setting): else all spares go.
+// The controller and the world must be the ones they were made for. All go: at the next loading screen (made again behind it),
+// after a loading screen that ended unseen (a fade to the game that is not the own one: an interior's freeze ends ~0.5 s before its fade,
+// so one more is expected then), when the settings were opened (MenuPrebuildLoad's count), with the key off. Nothing is
+// made before the session's first map open (no class, no player known). Nothing of the game's state changes: icons without
+// data that are in no tree and not shown.
+// Before the session's first map opening (mapfirst, 2026-12-15) there is no last list. Then the number comes from the old engine's own
+// marker lists (map_marker_count.cpp: the places known now in the world the map would show; asked until two reads kFirstApart frames
+// apart agree), and the marker class and the player from the map page that MapPageAhead has made behind the same loading screen
+// (AheadFirst). That page's map parts and marker class must be the game's own (MapOpenSplitMapStock), else nothing is made. Without a
+// page, a number or a loaded game: nothing, as before. Not opened for kFirstKeepUs: they go. The first list that is built is the
+// "last list" from then on.
+// Known misses, all safe (the game makes its icons as without the key): a second travel under the same loading screen (the
+// world is not looked at again once all are made; the hand-out finds another world and lets them go); no controller in the
+// loading screen's first frame (the world being left is not known then, so they can be made in it); a travel that keeps the
+// world object with StreamBehindLoadingScreen off and no frame of its fade under the freeze (none made, logged); a save with other known places than the last one's (too many or too few).
+// Bits (mapsplitfirst, 2026-12-17; S-051 levers L1 and C2 of the mapindoor-red design): 1 = on as above. + 2 (L1): the local map's
+// list gets spares too (as many as its last list had), and MapIconsReady counts only the list of the map the open shows: on the local
+// page with MapHiddenListLater on, the world map's list is set aside and built later in calm frames, so the world list's count is the
+// wrong test there (7 of 7 first opens after a door were refused for "too few spare markers": the local list had taken 2-5 of the world
+// count's spares just before the decision). + 4 (C2): spares still missing when the loading screen's freeze ends are made after it,
+// kFinishUs per frame end (after LaterStep, judged on the frame just ended): freely while the screen's fade is still to come, after it
+// only once kFinishCalm frames in a row left room (busy + kFinishUs <= kLaterRoomMs, MapHiddenListLater's room) and no spare page was
+// made in that frame end, until the count is reached, the spares go, or any map list is built after the screen (the game then made the
+// rest itself; for good); and MapIconsReady accepts up to kShortMax missing ones (MapOpenSplit's prediction adds 0.4 ms each and decides). Spares are
+// the same objects either way; what is made later is made by the same calls, for the same world, controller and class.
+using CreateInternalFn = void* (*)(void* outer, void* cls, uint64_t name, void* world, void* lp);
+using TakeWidgetFn = void* (*)(void* widget, Pin* out);
+CreateInternalFn g_createInternal = nullptr;
+TakeWidgetFn g_takeWidget = nullptr;
+std::atomic<bool> g_aheadWanted{false};
+std::atomic<int> g_aheadKey{0};
+constexpr int kMaxAhead = 512, kAheadAfter = 31;  // frames behind the loading screen first (MenuPageAhead's rule: 31)
+uint64_t g_aheadSliceUs = 8000;
+struct ObjRef {
+    void* obj = nullptr;
+    int32_t index = -1, serial = 0;
+};
+struct Ahead {
+    ObjRef lp, cls;
+    void* holder = nullptr;  // /Engine/Transient (GTransientPackage: never collected)
+    int last[2] = {};        // markers of the last list per kind (world, local)
+    bool first = false;      // last[0] is the old engine's count: no list was built yet
+    int firstSeen = -1, firstAt = 0;  // the count's last read and its frame
+    bool firstEnd = false;   // the last read of this screen (the fade began) is done
+    int reads = 0, changes = 0;  // this screen's reads, and the changes after the first spares were asked for
+    uint64_t readUs = 0, readMaxUs = 0;  // the last read's time, the longest
+    uint64_t endUs = 0;      // when the loading screen ended
+    uint64_t handedAtEnd = 0;  // spares used in the session by then
+    uint64_t listsAtEnd = 0;   // map lists built in the session by then (C2 stops at the next one)
+    bool inLoad = false, done = false, stale = false;
+    int frames = 0;
+    uint32_t fadeAtStart = 0, fadeNow = 0;  // fadeNow: the count the spares are good for
+    bool fadeOwed = false;   // the freeze ended before the screen's own fade: one more is still to come
+    void* worldAtStart = nullptr;
+    void *world = nullptr, *pc = nullptr;
+    uint32_t epoch = 0;
+    VIcon tpl{};             // the new-icon fields of the first spare
+    int n = 0;
+    Kept sp[kMaxAhead]{};
+    int listState = 0;       // this list: 0 not asked, 1 the game's own is being compared, 2 spares allowed, 3 not
+    uint64_t us = 0;
+    int made = 0, slices = 0;
+} g_ah;
+struct AheadStats {
+    uint64_t made, handed, dropped, screens, nameTaken, renameFail, nameDiff, text, compared, differs, stale, refused, us;
+    const char* why;
+} g_as{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ""};
+ObjRef RefOf(void* obj)
+{
+    ObjRef r;
+    if (KItem* const it = LiveItem(obj, &r.index)) r.obj = obj, r.serial = it->serial;
+    else r.index = -1;
+    return r;
+}
+bool RefLive(const ObjRef& r)
+{
+    const KItem* const it = r.obj ? KItemAt(r.index) : nullptr;
+    return it && it->object == r.obj && SameSerial(it, r.serial) && !(it->flags & kBadItem);
+}
+void* (*g_testPc)(void* lp) = nullptr;       // self-test: the controller of a local player (nullptr: the local player itself)
+void* (*g_testWorldOf)(void* pc) = nullptr;
+void* PcOf(void* lp) { return g_testPc ? g_testPc(lp) : PtrField(lp, PropOff(lp, "PlayerController", nullptr, true)); }
+void* WorldOf(void* pc)  // the outer chain up to the object of class World; not the seamless travel's transition map
+{
+    if (g_testWorldOf) return g_testWorldOf(pc);
+    void* o = pc;
+    for (int d = 0; o && d < 6; ++d, o = PtrField(o, kObjOuter)) {
+        char nm[96];
+        KName(PtrField(o, kObjClass), nm, sizeof nm);
+        if (strcmp(nm, "World")) continue;
+        KName(o, nm, sizeof nm);
+        return strcmp(nm, "L_SeamlessTransition") ? o : nullptr;
+    }
+    return nullptr;
+}
+void AheadDropOne()
+{
+    Kept& k = g_ah.sp[--g_ah.n];
+    Unroot(k);            // garbage from now on, as an icon the game's clear dropped
+    QueueRelease(k.pin);  // its Slate in slices at frame ends (KeepFrameEnd), all at once behind a loading screen
+    k = Kept{};
+    ++g_as.dropped;
+}
+void AheadStale(const char* why)
+{
+    if (g_ah.n && !g_ah.stale) {
+        ++g_as.stale;
+        g_as.why = why;
+        Log("[mapkeep] MapIconAhead: %d spare map icons go, %d per frame: %s", g_ah.n, kDropPerFrame, why);
+    }
+    g_ah.stale = true;
+}
+// the name's exact text (None and anything but plain ASCII: false; then the game makes the icon)
+bool NameText(NameId n, wchar_t* out, size_t size)
+{
+    if (g_testPc) return swprintf_s(out, size, L"%u_%u", n.index, n.number) > 0;
+    uint8_t fake[0x20] = {};
+    memcpy(fake + 0x18, &n, 8);
+    char t[160];
+    KName(fake, t, sizeof t);
+    const size_t len = strlen(t);
+    if (!n.index || !len || len + 1 > size || strchr(t, '?')) return false;
+    for (size_t i = 0; i <= len; ++i) out[i] = static_cast<wchar_t>(static_cast<unsigned char>(t[i]));
+    return true;
+}
+const char* AheadOne(void* world)
+{
+    void* ic = nullptr;
+    __try {
+        ic = g_createInternal(g_ah.holder, g_ah.cls.obj, 0, world, g_ah.lp.obj);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return "CreateInstanceInternal faulted";
+    }
+    int32_t idx = -1;
+    KItem* const it = LiveItem(ic, &idx);
+    if (!it) return "CreateInstanceInternal returned nothing";
+    if (!g_ah.n) {
+        memset(&g_ah.tpl, 0, sizeof g_ah.tpl);
+        g_ah.tpl.cls = g_ah.cls.obj;
+        SnapIcon(ic, g_ah.tpl, false);
+    }
+    Pin ref{}, pin{};
+    g_takeWidget(ic, &ref);
+    const bool held = TakePin(ic, &pin);
+    ReleasePin(ref);
+    if (!held) return "TakeWidget left no Slate tree";  // the icon is garbage, nothing holds it
+    if (!g_ah.n && SlateWhyNot(ic, nullptr) != kSlateOk) {  // class-wide conditions, on the first one
+        ReleasePin(pin);
+        return "the icon class binds input or holds state in its Slate";
+    }
+    _InterlockedOr(reinterpret_cast<volatile long*>(&it->flags), kRootBit);
+    g_ah.sp[g_ah.n++] = Kept{ic, idx, it->serial, g_ah.cls.obj, NameOf(ic), 0, pin};
+    ++g_ah.made;
+    ++g_as.made;
+    return nullptr;
+}
+bool AheadPages() { return (g_aheadKey.load(std::memory_order_relaxed) & 2) != 0; }   // L1, see the bits above
+bool AheadFinish() { return (g_aheadKey.load(std::memory_order_relaxed) & 4) != 0; }  // C2
+constexpr int kShortMax = 4;          // C2: spares that may be missing at a split first open (else one, the list's first icon)
+constexpr uint64_t kFinishUs = 2000;  // C2: per frame after the loading screen (a quarter slice, as in its fade)
+int AheadWant()
+{
+    // the last world list's count: one more than it takes (the first stays the game's); 0 = no world list known yet (the session's first
+    // opening is still to come: AheadFirst). L1: + the last local list's count (its first icon stays the game's too)
+    const int w = g_ah.last[0], l = w > 0 && AheadPages() ? g_ah.last[1] : 0;
+    return w + l < kMaxAhead ? w + l : kMaxAhead;
+}
+int AheadLeft() { return g_ah.stale || g_ah.inLoad ? 0 : g_ah.n; }
+int g_testLoad = -1, g_testDestUp = -1;
+// ---- before the session's first map opening: class, player, holder and number (S-051, mapfirst)
+constexpr int kFirstApart = 5;                             // frames between two reads of the count that must agree (more when a read is slow)
+constexpr uint64_t kFirstKeepUs = 30ull * 60 * 1000000;   // as MapPageAhead's first page
+void* (*g_testFirstPage)(void** lp, void** world) = nullptr;  // self-test: the spare page (its map at +0x100), the player, the world
+int (*g_testCount)() = nullptr;                            // self-test: the old engine's count
+bool g_testStock = true;                                   // self-test: the page's map parts are the game's own
+uint64_t g_testAgeUs = 0;                                  // self-test: added to the first spares' age
+int FirstCount(const char** why)
+{
+    const uint64_t t0 = NowUs();
+    const int n = g_testCount ? g_testCount() : MapMarkerCount(why);
+    g_ah.readUs = NowUs() - t0;
+    if (g_ah.readUs > g_ah.readMaxUs) g_ah.readMaxUs = g_ah.readUs;
+    g_ah.firstAt = g_ah.frames;
+    ++g_ah.reads;
+    return n;
+}
+// time to read again? The screen's first read at once; a read of 1 ms or more is repeated less often (on average at most about 0.2 ms
+// a frame); a failed one keeps the same distance (it fails while the game rewrites the lists, so asking every frame would only cost)
+bool FirstDue()
+{
+    const int slow = g_testCount ? 0 : static_cast<int>(g_ah.readUs / 1000);
+    return !g_ah.reads || g_ah.frames - g_ah.firstAt >= kFirstApart * (1 + slow);
+}
+// Two equal reads prove only that nothing changed between them: the save's discovered places may be read in later, after a stable
+// but smaller number. So the number is read on while the loading screen's freeze lasts (a door into a
+// building: it ends before the fade), and once more if the fade begins in it; two equal reads again (at the fade's
+// start one, if it is larger) change it. More places: the missing markers are made in the same steps. Fewer: the surplus waits
+// unused until the next loading screen.
+void AheadRecount(bool fading)
+{
+    if (!g_ah.first || g_ah.firstEnd || (!fading && !FirstDue())) return;
+    g_ah.firstEnd = fading;
+    const char* why = "";
+    const int n = FirstCount(&why), was = g_ah.last[0], now = n < kMaxAhead ? n : kMaxAhead;
+    const bool same = n == g_ah.firstSeen;
+    g_ah.firstSeen = n;
+    if (n <= 0 || now == was || (!same && !(fading && now > was))) return;
+    if (++g_ah.changes <= 8)
+        Log("[mapkeep] MapIconAhead: %d places known on the map instead of %d, at frame %d of the loading screen%s", now, was, g_ah.frames,
+            fading ? " (its fade begins)" : "");
+    const bool complete = g_ah.done && g_ah.n >= AheadWant();  // not after a marker that could not be made (was = last[0]: the same without L1)
+    g_ah.last[0] = now;
+    if (complete && g_ah.n < AheadWant()) g_ah.done = false;
+}
+const char* AheadFirst(bool* wait)  // nullptr: class, player, holder and last[0] are set; *wait: ask again next frame
+{
+    *wait = true;
+    void *lp = nullptr, *pageWorld = nullptr;
+    void* const page = g_testFirstPage ? g_testFirstPage(&lp, &pageWorld) : g_testPc ? nullptr : MapPageAheadFirstSpare(&lp, &pageWorld);
+    if (!page) return "no markers known from a map opening in this session, and no map page was made ahead for a first one (MapPageAhead)";
+    if (WorldOf(PcOf(lp)) != pageWorld) return "the map page made ahead is of another world";
+    const char* why = "";
+    if (FirstDue()) {
+        const int n = FirstCount(&why);
+        const bool same = n >= 0 && n == g_ah.firstSeen;
+        g_ah.firstSeen = n;
+        if (n <= 0) return n < 0 ? why : "no place is known on the map yet";  // 0: the save may not be read in yet, asked again
+        if (!same) return "the number of markers is not settled yet";
+    } else {
+        return g_ah.firstSeen < 0 ? "the places known on the map could not be read yet"
+               : g_ah.firstSeen ? "the number of markers is not settled yet"
+                                : "no place is known on the map yet";
+    }
+    *wait = false;
+    if (g_testFirstPage ? !g_testStock : !MapOpenSplitMapStock(page, FindFNameCtor())) return "the map or its marker class is not the game's own (a UI mod?)";
+    void* const part = g_testFirstPage ? nullptr : PtrField(page, PropOff(page, "WorldMapPage", nullptr, true));
+    void* const map = g_testFirstPage ? PtrField(page, 0x100) : PtrField(part, PropOff(part, "MapWidget", nullptr, true));
+    const ObjRef cls = RefOf(PtrField(map, 0x4E8)), player = RefOf(lp);
+    if (!map || !cls.obj || !player.obj) return "the map page made ahead has no marker class";
+    void* const h = Outermost(map);
+    char hn[64];
+    KName(h, hn, sizeof hn);
+    if (!g_testHolderOk && strcmp(hn, "/Engine/Transient")) return "the map page made ahead is not in the transient package";
+    g_ah.cls = cls, g_ah.lp = player, g_ah.holder = h;
+    g_ah.last[0] = g_ah.firstSeen < kMaxAhead ? g_ah.firstSeen : kMaxAhead;
+    g_ah.first = true;
+    Log("[mapkeep] MapIconAhead: no map opened yet: %d places known on the map, at frame %d of the loading screen (a read %.2f ms)", g_ah.firstSeen,
+        g_ah.frames, g_ah.readUs / 1000.0);
+    return nullptr;
+}
+// another loading screen's fade since the spares' own one
+bool AheadOtherFade(uint32_t fade) { return fade != g_ah.fadeNow && !(g_ah.fadeOwed && fade == g_ah.fadeNow + 1); }
+// C2: after the loading screen, the spares it had no time for (bit 4; see the bits above). At a frame end, never in a loading screen.
+const char* AheadCurrent();
+struct AheadFinishStats {  // this screen's finishing (reset when its freeze ends)
+    uint64_t steps, made, us;
+} g_af{};
+bool g_afOpen = false;  // this screen's finishing has begun and not been logged
+bool g_afDue = false;   // AheadFrameEnd: a step may run at this frame end, after LaterStep (AheadFrameEndLate)
+int g_afCalm = 0;       // frames in a row since the screen with room (-1: the frame that just ended was still the screen's)
+constexpr int kFinishCalm = 3;  // C2: so many frames with room in a row before a step (none while the screen is still up)
+uint64_t g_finishUs = kFinishUs;  // self-test: a longer step
+void AheadFinishLog(const char* how)
+{
+    if (!g_afOpen) return;
+    g_afOpen = false;
+    static int logged = 0;
+    if (logged++ < 6)
+        Log("[mapkeep] MapIconAhead: after the loading screen %d spare map icons there of %d asked for (%s); made after it %llu in %llu frames, %.1f ms",
+            g_ah.n, AheadWant(), how, static_cast<unsigned long long>(g_af.made), static_cast<unsigned long long>(g_af.steps), g_af.us / 1000.0);
+}
+double g_testFinishBusyMs = -1;  // self-test: the last frame's busy time
+// C2's step at a frame end, after LaterStep(true): g_lastBusyMs is the frame that has just ended. While the screen is still up (its fade
+// to come: an interior's freeze ends ~0.5 s before it) each frame end may take kFinishUs; after it only once kFinishCalm frames in a
+// row left room (busy + kFinishUs <= kLaterRoomMs, MapHiddenListLater's room), never in a frame end that built a spare page or the
+// hidden list. It stops for good at the first map list built after the screen (an open: the game made what was missing).
+void AheadFinishStep()
+{
+    // made for this screen's world and controller in a slice of it (slices > 0), none failed (done), no list built since its end
+    const bool used = g_as.handed != g_ah.handedAtEnd || g_listsBuilt != g_ah.listsAtEnd;
+    if (!AheadFinish() || g_ah.done || g_ah.stale || !g_ah.slices || g_ah.made >= AheadWant() || used) {
+        if (used) g_ah.done = true;  // for good: the spares left serve the next opens
+        return AheadFinishLog(g_ah.made >= AheadWant() ? "all made" : used ? "a map list was built" : "stopped");
+    }
+    const double busy = g_testFinishBusyMs >= 0 ? g_testFinishBusyMs : g_lastBusyMs;
+    const bool room = busy >= 0 && busy + kFinishUs / 1000.0 <= kLaterRoomMs;
+    if (!g_ah.fadeOwed) {  // the screen is gone: only after calm frames
+        g_afCalm = room ? g_afCalm + 1 : 0;
+        if (g_afCalm < kFinishCalm) return;
+    }
+    if (g_testFinishBusyMs < 0 && MenuPageAheadEndUs() > 1000) return;  // a spare page was made in this frame end
+    if (g_laterBuiltAt == g_frame && g_testFinishBusyMs < 0) return;   // the hidden map's list was built in this frame
+    if (g_ah.n && g_ah.sp[0].cls != g_ah.cls.obj) return;             // a list of another marker class came since: the hand-out lets them go
+    if (AheadCurrent()) return;  // another world or controller, or the settings: the hand-out lets them go
+    if (!RefLive(g_ah.lp) || !RefLive(g_ah.cls) || !g_ah.holder) return;
+    g_afOpen = true;
+    const uint64_t t0 = NowUs();
+    const int want = AheadWant();
+    ++g_af.steps;
+    uint64_t one = 0;  // the last icon's time: no icon begun that would end past the step's time
+    while (g_ah.made < want && g_ah.n < kMaxAhead && NowUs() - t0 + one < g_finishUs) {
+        const uint64_t ti = NowUs();
+        if (const char* const why = AheadOne(g_ah.world)) {
+            g_ah.done = true;
+            ++g_as.refused;
+            Log("[mapkeep] MapIconAhead: no more spare map icons after the loading screen: %s", why);
+            AheadStale(why);  // the ones made go kDropPerFrame per frame end, as other drops after the screen
+            g_as.why = why;
+            break;
+        }
+        one = NowUs() - ti;
+        ++g_af.made;
+    }
+    if (g_ah.made >= want) g_ah.done = true;
+    const uint64_t us = NowUs() - t0;
+    g_af.us += us;
+    g_as.us += us;
+}
+void AheadFrameEnd()
+{
+    const bool key = g_aheadKey.load(std::memory_order_relaxed) && KeepSlate(g_keepMode.load(std::memory_order_relaxed)) && g_createInternal &&
+                     g_takeWidget;
+    if (!key && !g_ah.n && !g_ah.inLoad) return;
+    int32_t named = 0, mode = 0;
+    const bool loading = g_testLoad >= 0 ? g_testLoad == 1 : ReadMenuFreeze(&named, &mode) && mode == 1;
+    bool hooked = false;
+    const uint32_t fade = g_fadeCalls(&hooked);
+    if (!loading) {
+        if (g_ah.inLoad) {
+            g_ah.inLoad = false;
+            g_ah.endUs = NowUs();
+            g_ah.handedAtEnd = g_as.handed;
+            g_ah.listsAtEnd = g_listsBuilt;
+            g_af = AheadFinishStats{};
+            g_afCalm = -1;
+            g_ah.fadeNow = fade;
+            g_ah.fadeOwed = hooked && fade == g_ah.fadeAtStart;
+            if (key && !g_ah.done && !AheadWant() && g_ah.frames >= kAheadAfter) ++g_as.refused;  // before the first map opening: g_as.why says what was missing
+            if (key && !g_ah.done && !g_ah.made && AheadWant() && g_ah.frames >= kAheadAfter) g_as.why = "the controller was in no other world than before", ++g_as.refused;
+            if (key)
+                Log("[mapkeep] MapIconAhead: %d spare map icons made behind the loading screen in %d frames, %.1f ms (%d asked for)%s%s%s",
+                    g_ah.made, g_ah.slices, g_ah.us / 1000.0, AheadWant(), *g_as.why ? "; " : "", g_as.why,
+                    g_ah.fadeOwed ? " (the screen's fade still to come)" : "");
+            if (key && g_ah.reads)
+                Log("[mapkeep] MapIconAhead: the places known on the map were read %d times (longest %.2f ms), changed %d times", g_ah.reads,
+                    g_ah.readMaxUs / 1000.0, g_ah.changes);
+        }
+        if (g_ah.n && !g_ah.stale) {
+            if (!key) AheadStale("the key is off");
+            else if (AheadOtherFade(fade)) AheadStale("a loading screen ended unseen");
+            else if (MenuPrebuildSettingsEpoch() != g_ah.epoch) AheadStale("the settings were opened");
+            else if (g_ah.first && NowUs() + g_testAgeUs - g_ah.endUs > kFirstKeepUs) AheadStale("no map opened for half an hour");
+        }
+        if (fade != g_ah.fadeNow) {
+            if (g_ah.fadeOwed) g_afCalm = -1;  // the frame that just ended was still the screen's
+            g_ah.fadeNow = fade, g_ah.fadeOwed = false;
+        }
+        if (g_ah.stale)
+            for (int i = 0; i < kDropPerFrame && g_ah.n; ++i) AheadDropOne();
+        else if (key)
+            g_afDue = true;  // C2 (bit 4): the rest of this screen's spares in frames with room, after LaterStep (AheadFrameEndLate)
+        return;
+    }
+    if (!g_ah.inLoad) {  // the screen's first frame: the old world's spares go at once, as the kept icons
+        AheadFinishLog("a new loading screen");
+        g_afDue = false;
+        g_ah.inLoad = true;
+        g_ah.done = false;
+        g_ah.frames = g_ah.made = g_ah.slices = 0;
+        g_ah.us = 0;
+        g_ah.fadeAtStart = fade;
+        g_as.why = "";
+        while (g_ah.n) AheadDropOne();
+        g_ah.stale = false;
+        if (g_ah.first) g_ah.first = false, g_ah.last[0] = 0, g_ah.cls = g_ah.lp = ObjRef{};  // still no map opening: read again
+        g_ah.firstSeen = -1, g_ah.firstEnd = false;
+        g_ah.reads = g_ah.changes = 0;
+        g_ah.readUs = g_ah.readMaxUs = 0;
+        g_ah.worldAtStart = RefLive(g_ah.lp) ? WorldOf(PcOf(g_ah.lp.obj)) : nullptr;
+        ++g_as.screens;
+    }
+    ++g_ah.frames;
+    if (!key || g_ah.frames < kAheadAfter) return;
+    const char* why = nullptr;
+    const uint64_t t0 = NowUs();
+    AheadRecount(fade != g_ah.fadeAtStart);  // before the session's first map opening: its time counts in this frame's step
+    if (g_ah.done) {
+        if (g_ah.first) g_ah.us += NowUs() - t0;
+        return;
+    }
+    if (hooked && !AheadWant()) {  // before the session's first map opening: the old engine's count, the spare page's marker class
+        bool wait = false;
+        why = AheadFirst(&wait);
+        g_as.why = why ? why : "";
+        if (why && wait) {
+            g_ah.us += NowUs() - t0;
+            return;
+        }
+    }
+    const int want = AheadWant();
+    if (!why && !hooked) why = "no fade-to-game hook";
+    else if (!why && (!RefLive(g_ah.lp) || !RefLive(g_ah.cls) || !g_ah.holder)) why = "the local player or the icon class is gone";
+    if (why) {
+        g_ah.done = true;
+        g_as.why = why;
+        ++g_as.refused;
+        return;
+    }
+    void* const pc = PcOf(g_ah.lp.obj);
+    void* const world = pc ? WorldOf(pc) : nullptr;
+    const bool fading = fade != g_ah.fadeAtStart;
+    // the controller is not in the destination world yet: asked again next frame. The same world as before: there once the area is in
+    if (!world || (world == g_ah.worldAtStart && !fading && !(g_testDestUp >= 0 ? g_testDestUp == 1 : StreamBehindDestinationUp()))) return;
+    if (g_ah.n && (world != g_ah.world || pc != g_ah.pc)) {  // moved on while they were made: again from the start
+        while (g_ah.n) AheadDropOne();
+        g_ah.made = 0;
+    }
+    g_ah.world = world;
+    g_ah.pc = pc;
+    g_ah.epoch = MenuPrebuildSettingsEpoch();
+    const uint64_t slice = fading ? g_aheadSliceUs / 4 : g_aheadSliceUs;
+    ++g_ah.slices;
+    while (g_ah.n < want && NowUs() - t0 < slice)
+        if ((why = AheadOne(world)) != nullptr) {
+            g_ah.done = true;
+            g_as.why = why;
+            ++g_as.refused;
+            while (g_ah.n) AheadDropOne();
+            Log("[mapkeep] MapIconAhead: no spare map icons at this loading screen: %s", why);
+            break;
+        }
+    if (g_ah.n >= want) g_ah.done = true;
+    const uint64_t us = NowUs() - t0;
+    g_ah.us += us;
+    g_as.us += us;
+}
+void AheadListBegin() { g_ah.listState = 0; }
+// the spares still belong to the present: nullptr, or why not (asked at the first hand-out of each list and by MapIconsReady)
+const char* AheadCurrent()
+{
+    void* const pc = RefLive(g_ah.lp) ? PcOf(g_ah.lp.obj) : nullptr;
+    if (!pc || pc != g_ah.pc) return "made for another player controller";
+    if (WorldOf(pc) != g_ah.world) return "made for another world";
+    if (AheadOtherFade(g_fadeCalls(nullptr))) return "a loading screen ended since";
+    if (MenuPrebuildSettingsEpoch() != g_ah.epoch) return "the settings were opened since";
+    return nullptr;
+}
+// CreateIconHook, no kept icon fits: may a spare serve this one?
+bool AheadWants(void* owner, void* cls)
+{
+    if (!g_ah.n || g_ah.stale || g_ah.inLoad || g_inVerifyFresh || g_listFlag < 0 || owner != g_listSelf || !IsGt()) return false;
+    if (g_ah.listState == 1) g_ah.listState = 3;  // the first one was not compared (the game made none): no spares in this list
+    return g_ah.listState != 3 && cls == g_ah.cls.obj && g_aheadKey.load(std::memory_order_relaxed) != 0;
+}
+void* AheadHand(void* owner, void* cls, uint64_t name)
+{
+    if (g_ah.listState == 0) {
+        if (const char* const why = AheadCurrent()) {
+            g_ah.listState = 3;
+            AheadStale(why);
+            return nullptr;
+        }
+        g_ah.listState = 1;  // this one is the game's own (CreateIconHook -> AheadCompare)
+        return nullptr;
+    }
+    NameId want;
+    memcpy(&want, &name, 8);
+    wchar_t text[160];
+    if (!NameText(want, text, 160)) {
+        ++g_as.text;
+        return nullptr;
+    }
+    const int to = g_testTreeOff ? g_testTreeOff : PropOff(owner, "WidgetTree");
+    void* const tree = PtrField(owner, to);
+    if (!tree) return nullptr;
+    const Kept k = g_ah.sp[g_ah.n - 1];
+    KItem* const it = KItemAt(k.index);
+    if (!it || it->object != k.obj || !SameSerial(it, k.serial) || (it->flags & kBadItem) || PtrField(k.obj, kObjClass) != cls) {
+        AheadStale("a spare is gone");
+        return nullptr;
+    }
+    bool ok = false;
+    __try {
+        if (!g_rename(k.obj, text, tree, kRenFlags | 2)) {  // REN_Test: the name is taken in the map's tree (a rename would be fatal)
+            ++g_as.nameTaken;
+            return nullptr;
+        }
+        ok = g_rename(k.obj, text, tree, kRenFlags);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+    --g_ah.n;
+    g_ah.sp[g_ah.n] = Kept{};
+    Unroot(k);
+    Pin pin = k.pin;
+    const NameId got = NameOf(k.obj);
+    if (!ok || got.index != want.index || got.number != want.number) {
+        ++(ok ? g_as.nameDiff : g_as.renameFail);
+        __try {
+            g_rename(k.obj, nullptr, g_ah.holder, kRenFlags);  // out of the tree again, unrooted: garbage
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        QueueRelease(pin);
+        return nullptr;
+    }
+    ++g_as.handed;
+    FinishHandOut(owner, k.obj, pin, g_ah.tpl);
+    return k.obj;
+}
+// the game's own new icon against the spares' template
+void AheadCompare(void* icon, void* cls)
+{
+    if (g_ah.listState != 1) return;
+    static VIcon now;
+    memset(&now, 0, sizeof now);
+    now.cls = cls;
+    SnapIcon(icon, now, false);
+    ++g_as.compared;
+    for (int f = kNumSlotFields; f < kNumVFields; ++f)
+        if (now.sizes[f] != g_ah.tpl.sizes[f] || (now.sizes[f] > 0 && memcmp(now.bytes[f], g_ah.tpl.bytes[f], now.sizes[f]))) {
+            ++g_as.differs;
+            g_ah.listState = 3;
+            Log("[mapkeep] MapIconAhead: a new icon's %s%s%s differs from the spares'", kVFields[f].child ? kVFields[f].child : "",
+                kVFields[f].child ? "." : "", kVFields[f].prop);
+            AheadStale("a new icon is not as the spares were made");
+            return;
+        }
+    g_ah.listState = 2;
+}
+// after each outermost list of the game's: what the next loading screen needs
+void AheadNoteList(uint8_t* self, int num, uint8_t flag)
+{
+    if (!g_aheadKey.load(std::memory_order_relaxed) || !g_createInternal || flag > 1 || num <= 0) return;
+    if (g_ah.first && flag == 0) {
+        g_ah.first = false;
+        Log("[mapkeep] MapIconAhead: the session's first world map list has %d markers (%d counted before it); spares used %llu, %d left%s%s", num,
+            g_ah.last[0], g_as.handed - g_ah.handedAtEnd, AheadLeft(), g_ah.stale ? ", let go: " : "", g_ah.stale ? g_as.why : "");
+    }
+    g_ah.last[flag] = num < kMaxAhead ? num : kMaxAhead;
+    void* const cls = PtrField(self, 0x4E8);
+    if (!RefLive(g_ah.cls) || g_ah.cls.obj != cls) g_ah.cls = RefOf(cls);
+    if (!RefLive(g_ah.lp)) {
+        void* const fn = g_testPc ? nullptr : FindFunc(self, "GetOwningPlayer");  // BlueprintCallable, one result: the controller
+        if (g_testPc || FuncShape(fn, 1, 8)) {
+            void* pc = nullptr;
+            if (!g_testPc) reinterpret_cast<PeFn>(g_processEvent)(self, fn, &pc);
+            void* const lp = g_testPc ? g_testPc(nullptr) : PtrField(pc, PropOff(pc, "Player", nullptr, true));
+            if (lp) g_ah.lp = RefOf(lp);
+        }
+    }
+    if (!g_ah.holder) {
+        void* const h = Outermost(self);
+        char hn[64];
+        KName(h, hn, sizeof hn);
+        if (g_testHolderOk || !strcmp(hn, "/Engine/Transient")) g_ah.holder = h;
+    }
 }
 void* CreateIconHook(void* owner, void* cls, uint64_t name)
 {
     if (IsGt() && KeepOn(g_keepMode.load(std::memory_order_relaxed)) && !g_inVerifyFresh && g_listFlag >= 0 && owner == g_listSelf)
         if (void* const k = HandOut(owner, cls, name)) return k;
+    const bool spares = AheadWants(owner, cls);
+    if (spares)
+        if (void* const k = AheadHand(owner, cls, name)) return k;
     void* const r = g_origCreate(owner, cls, name);
-    if (r && IsGt()) NoteFresh(r, cls);  // every icon the game makes: the state a new icon has
+    if (spares && r) AheadCompare(r, cls);  // the list's first icon that a spare could serve: the game's own, compared
+    // every icon the game makes while the key is on: the state a new icon has (off: none noted, the templates were dropped at
+    // the switch, #84; the first new icon of each class after switching on notes its template again)
+    if (r && IsGt() && KeepOn(g_keepMode.load(std::memory_order_relaxed))) NoteFresh(r, cls);
     return r;
 }
 
@@ -1686,6 +3161,7 @@ void KeepFrameEnd()
         int expect = want;
         if (g_keepWant.compare_exchange_strong(expect, -1)) {
             g_keepMode.store(want, std::memory_order_relaxed);
+            if (!KeepOn(want)) g_numFresh = 0;  // #84: no template outlives the off time (a setting may change meanwhile)
             if (!KeepOn(want) && g_numKept)
                 Log("[mapkeep] MapIconKeep off: %d kept map icons go, %d per frame", g_numKept, kDropPerFrame);
         }
@@ -1711,10 +3187,31 @@ void KeepFrameEnd()
 // ClearHook's stock path: at a map close (called from NativeDestruct) the icons are kept after the game's clear
 bool KeepAtClose(uint8_t* self, const void* ret)
 {
-    if (!g_keepReady || !KeepOn(g_keepMode.load(std::memory_order_relaxed)) || ret != g_destructRet) return false;
+    if (!g_keepReady || ret != g_destructRet) return false;
     const int fl = FlagOf(self);
-    if (fl < 0) return false;
+    ForgetFlag(self);
+    if (!KeepOn(g_keepMode.load(std::memory_order_relaxed)) || fl < 0) return false;
     KeepClear(self, static_cast<uint8_t>(fl));
+    return true;
+}
+// MapIconKeepInOpen (maplocal 2026-12-15, S-051): the game clears a map's icons while the map is open and builds the list anew right
+// after (the local map about 0.1 s after the open, when it centres on the player). Those icons are kept as at a close, so the
+// list that follows takes them back (same name = same entry, same kind) instead of making each one new; what it does not ask
+// for goes after it. The game can clear twice before that list comes (a kept, not yet built list is thrown away and asked for again in the
+// same frame: both other 112-marker cases of mapcold's d1): an empty map has nothing to keep and must not count as "a second close",
+// which would drop the waiting icons (review maplocalrev S2-1). Needs MapIconKeep with its Slate part.
+std::atomic<bool> g_keepInOpen{false};
+bool KeepInOpen(uint8_t* self)
+{
+    if (!g_keepInOpen.load(std::memory_order_relaxed) || !g_keepReady || g_inVerifyFresh) return false;
+    if (!KeepOn(g_keepMode.load(std::memory_order_relaxed)) || !KeepSlate(g_keepMode.load(std::memory_order_relaxed))) return false;
+    const int fl = FlagOf(self);
+    if (fl < 0 || fl > 1 || g_listFlag >= 0) return false;  // never inside a list being built
+    if (IconCount(self) <= 0) {
+        ++g_ks.inOpenEmpty;
+        return false;  // the game's clear; icons that wait for their list go on waiting
+    }
+    KeepClear(self, static_cast<uint8_t>(fl), true);
     return true;
 }
 // every list the game builds runs through here (g_origLoop while MapIconKeep is installed)
@@ -1728,15 +3225,23 @@ void KeepLoop(uint8_t* self, TArr* arr, uint8_t flag)
     g_listSelf = self;
     if (!g_inVerifyFresh) {
         NoteFlag(self, flag);
-        if (pf < 0) g_numHanded = 0;  // outermost list only (a nested one must not lose the outer one's held Slate)
+        if (pf < 0) g_numHanded = 0, AheadListBegin();  // outermost list only (a nested one must not lose the outer one's held Slate)
     }
     g_usedThisList = false;
+    if (pf < 0 && !g_inVerifyFresh) FaultBegin();
     g_realLoop(self, arr, flag);
+    if (pf < 0) FaultOnce();
     const bool used = g_usedThisList;
     g_listFlag = pf;
     g_listSelf = ps;
     g_usedThisList = pu;
     if (g_inVerifyFresh) return;
+    if (pf < 0) {
+        ++g_listsBuilt;
+        if (!g_laterCalmBuild && flag == 0) ++g_worldListsBuilt;
+        if (!g_laterCalmBuild && flag == 1) ++g_localListsBuilt;
+    }
+    if (pf < 0) AheadNoteList(self, g_listTotal ? g_listTotal : arr ? arr->num : 0, flag);  // MapIconAhead: how many icons the next loading screen makes
     // bit 16: a handed-out icon the game did not add (cannot happen in UpdateOrCreateMapIcon): its build half now
     if (pf < 0)
         while (g_numPendBuild) {
@@ -1764,21 +3269,30 @@ void KeepLoop(uint8_t* self, TArr* arr, uint8_t flag)
     }
     // (the key switched off is applied at the frame end: KeepFrameEnd, which also drops what is kept then, in slices)
     const int before = g_numKept;
-    if (KeepOn(g_keepMode.load(std::memory_order_relaxed)) && !g_dropSlices)
+    if (KeepOn(g_keepMode.load(std::memory_order_relaxed)) && !g_dropSlices && !g_listMore) {  // g_listMore: the next part may ask for them
+        g_listLeftovers = true;
         DropKind(flag);  // the open's build of this kind took what it needed: the rest is what stock's clear dropped
+        g_listLeftovers = false;
+    }
     (void)before;
     (void)used;
     (void)arr;
 }
 
-void ClearHook(uint8_t* self)
+// ret: the game's call site (ClearHook's return address); a parameter so the self-test can name the close call
+void ClearHookAt(uint8_t* self, const void* ret)
 {
     if (!IsGt() || g_inFlush) return g_origClear(self);
     const int mode = EffMode();
     if (!mode) {
         if (Outstanding()) DrainAll();  // stock order: kept work first
-        if (KeepAtClose(self, _ReturnAddress())) return;  // MapIconKeep: the game's clear, then its icons kept
+        if (KeepAtClose(self, ret)) return;  // MapIconKeep: the game's clear, then its icons kept
         return g_origClear(self);
+    }
+    const bool partial = LaterFor(self) && g_later.done > 0;
+    if (LaterFor(self)) {  // MapHiddenListLater: never built (or only a part of it), never seen
+        if (g_later.passed) ++g_ls.passDropped;  // L2: the passed natives' list goes as in stock, unseen
+        LaterDrop(&g_ls.dropped);
     }
     const int i = FindPend(self);
     if (i >= 0) {  // kept work for this widget is removed unseen
@@ -1793,17 +3307,64 @@ void ClearHook(uint8_t* self)
         ++g_rs.heldRun;
         RunClear(self);
     }
-    if ((mode & 4) && g_window && w->clean && ReuseGuards(self)) {
+    // The map's close (ClearAllMapIcons from NativeDestruct, g_destructRet, set only while MapIconKeep is installed) is never
+    // held. A widget can still be clean at the close (an open with no pointer event at all, e.g. a gamepad player's, or
+    // MapPopupSpreadMouseQuiet); a held close clear ran later through RunHeldClears and skipped MapIconKeep's KeepAtClose:
+    // no icons kept, the next open built every marker fresh (chain r3 phase N, no pointer event, key off: frame A 189-218 ms
+    // on 7 of 7 next opens instead of ~110; our bug since 2.0.1). No equal list follows a close, so holding it gains nothing;
+    // the stock game runs it at once too.
+    const bool closeClear = g_destructRet && ret == g_destructRet;
+    if (closeClear) w->built = false;  // MapHiddenListLater: the next widget at this address is a new one
+    if ((mode & 4) && g_window && w->clean && !closeClear && ReuseGuards(self)) {
         w->clearPending = true;
         ++g_rs.held;
         MS_EV("clear HELD");
         return;
     }
     MS_EV("clear RUN");
-    if ((mode & 4) && w->clean) ++g_rs.fbGuard;
+    if ((mode & 4) && w->clean) ++(closeClear ? g_rs.closeNotHeld : g_rs.fbGuard);
     w->clean = false;
-    if (KeepAtClose(self, _ReturnAddress())) return;  // MapIconKeep: the game's clear, then its icons kept
+    g_clearPartial = partial;
+    const bool keptIcons = KeepAtClose(self, ret) ||  // MapIconKeep: the game's clear, then its icons kept
+                           (!closeClear && KeepInOpen(self));  // MapIconKeepInOpen: the same for a clear while the map is open
+    g_clearPartial = false;
+    if (keptIcons) return;
     g_origClear(self);
+}
+void ClearHook(uint8_t* self) { ClearHookAt(self, _ReturnAddress()); }
+
+// MapLocalListOnce: do the local map's capture components stand elsewhere than at the build? Not known at either time: yes after the
+// map was centred (only this key would keep those icons), no otherwise (as without the key).
+bool PlacedElsewhere(const WState& w)
+{
+    const uint64_t now = g_testPlace ? g_testPlace() : MapLocalPlacement();
+    return w.place && now ? w.place != now : w.moved;
+}
+inline bool FaultOn(int) { return false; }
+
+// "Update Icons" of the LOCAL map centres the map on the player right after its list (TriggerCenterOnPlayer): only if the widget's PlayerIcon
+// has the player's type 14, which the player's marker sets when it is made. That read is the Blueprint's own, no hook sees it. With the list
+// held back and no marker made before, the centring was left out: the session's first map opened inside a building or dungeon (its
+// first local list is empty, the filled one comes last) showed empty parchment (2026-12-16, worker mapinframe). Such a list is built at
+// once, as in the game. Once the marker is known the centring reads the player's position through a native, which builds a held list first.
+int (*g_testPlayer)(const uint8_t* self) = nullptr;  // self-test
+bool PlayerKnown(const uint8_t* self)
+{
+    if (g_testPlayer) return g_testPlayer(self) != 0;
+    if (g_testAnyCaller) return true;
+    const int off = PropOff(self, "PlayerIcon", nullptr, true);
+    __try {
+        return off > 0 && self[off + 0x30] == 14;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+bool CentresNext(uint8_t* self, uint8_t flag)
+{
+    if (flag != 1 || PlayerKnown(self)) return false;
+    if (LocalOnce(1) && !Ws(self, false)) return false;  // MapLocalListOnce: the page's first list, made before it can have the focus: nothing centres
+    if (++g_st.centreNow <= 5 && !g_testAnyCaller) Log("[mapspread] the local map's list is built at once: its player marker is not there yet, and the game centres on it next");
+    return true;
 }
 
 void LoopHook(uint8_t* self, TArr* arr, uint8_t flag)
@@ -1827,8 +3388,11 @@ void LoopHook(uint8_t* self, TArr* arr, uint8_t flag)
         ws->clearPending = false;
         if ((mode & 4) && thunkCopy) {
             if (ws->flag != flag) ++g_rs.fbFlag;  // M-S1: icons made for the other kind of map are never kept
+            else if (flag == 1 && LocalOnce(2) && PlacedElsewhere(*ws) && !FaultOn(4)) ++g_lo.movedOther;  // MapLocalListOnce
             else if (TryReuse(self, arr)) {  // the icons stay (clean), with the new entries
                 MS_EV("list REUSED");
+                if (ws->moved) ++g_lo.reused, ws->moved = false;
+                ++g_work.reused;
                 return;
             }
             MS_EV("list not reused (count %llu holes %llu entry %llu flag %llu disc %llu prop %llu)",
@@ -1840,9 +3404,14 @@ void LoopHook(uint8_t* self, TArr* arr, uint8_t flag)
         ws->clean = false;
         RunClear(self);
     }
+    if (LaterFor(self)) LaterBuild(&g_ls.needed);
     const int at = FindPend(self);
     if (at >= 0) Flush(at);  // stock order: the earlier list first
-    if ((mode & 1) && g_window && thunkCopy && arr->num > 0) {
+    if ((mode & 1) && (mode & 16) && g_window && thunkCopy && arr->num > 0 && LaterTake(self, arr, flag)) {  // MapHiddenListLater
+        MS_EV("list set aside (its page is hidden)");
+        return;
+    }
+    if ((mode & 1) && g_window && thunkCopy && arr->num > 0 && !CentresNext(self, flag)) {
         if (g_numPend == kMaxPending) FlushAll();
         Pending& p = g_pend[g_numPend++];
         p = Pending{};
@@ -1861,7 +3430,11 @@ void LoopHook(uint8_t* self, TArr* arr, uint8_t flag)
     MS_EV("list RUN");
     if (mode & 1) ++g_st.notKept;
     ++g_inFlush;
+    const uint64_t t0 = NowUs();
     g_origLoop(self, arr, flag);
+    ++g_work.lists;
+    g_work.entries += static_cast<uint64_t>(arr->num > 0 ? arr->num : 0);
+    g_work.us += NowUs() - t0;
     --g_inFlush;
     MarkBuilt(self, flag);
 }
@@ -1871,6 +3444,18 @@ void SizeHook(uint8_t* self)
     MS_EV("size%s", g_inFlush ? " (in our run)" : "");
     const int mode = IsGt() && !g_inFlush ? EffMode() : 0;
     if (!mode && IsGt() && !g_inFlush && Outstanding()) DrainAll();
+    if (mode && LaterFor(self)) {
+        if (Pending& p = g_later.p; !p.size && !g_later.done && IconCount(self) == 0) {  // as for a kept list, below
+            p.size = true;
+            memcpy(&p.zoom[0], self + kOffZoom, 4);
+            memcpy(&p.zoom[1], self + kOffZoomMin, 4);
+            memcpy(&p.zoom[2], self + kOffZoomMax, 4);
+            ++g_st.sizeKept;
+            MS_EV("size waits with the list set aside");
+            return;
+        }
+        LaterBuild(&g_ls.needed);
+    }
     if (mode) {
         if (WState* const ws = Ws(self, false); ws && ws->clearPending) {
             ws->clearPending = false;
@@ -2022,7 +3607,10 @@ NativeTable FindNativeTable(const GameModule& game, const char* first)
 // world state, flags +0x4F0..+0x4F2) and the pure coordinate / zoom-clamp helpers. So whether they run before or after the
 // kept work, and whether a held clear or reuse is pending, gives the same results as stock: they cannot affect the spread.
 // Kept (1): the three the hooks decide on, every native that reads or writes the icons, the hover (+0x608), the zoom or the
-// map size, and the map-moving / drag / input natives (not argued; they run only on player input with the map open).
+// map size, and the map-moving / drag / input natives (not argued). Correction (mapa1 / mapspreadrace 2026-12-13): they do not
+// run "only on player input": HandleMouseMove runs from the MapImage's mouse-move binding on every Slate mouse move, which
+// Slate also synthesizes each frame while the map is open (about 40 per second with the cursor still, from 0.18-0.58 s after
+// every open). Its audit is with MapPopupSpreadMouseQuiet (before PeHook); the others are still not argued.
 // The list holds only for this exact table: any other map widget table (a game update adding, removing or renaming a
 // native) wraps every entry, as before (log line). The self-test pins the wrapped set on the mapped exe.
 struct Audited {
@@ -2249,6 +3837,10 @@ int PatchTables(const Sites& s)
                 if (strcmp(name, "ClearAllMapIcons") == 0) g_idClearThunk = id;
                 if (strcmp(name, "UpdateOrCreateMapIcons") == 0) g_idIconsThunk = id;
                 if (strcmp(name, "UpdateIconsSizeSmoothly") == 0) g_idSizeThunk = id;
+                if (strcmp(name, "GetPlayerPosition") == 0 && s.mapAudited) g_idPlayerPos = id;  // MapLocalListOnce: audited exe only
+                if (strcmp(name, "RequestMapPositionUpdateWithGeometryValidation") == 0 && s.mapAudited) g_idRequestPos = id;
+                if (strcmp(name, "SetMapZoom") == 0 && s.mapAudited) g_idSetZoom = id;  // MapHiddenListLater + 4: audited exe only
+                if (strcmp(name, "HandleMouseMove") == 0 && s.mapAudited) g_idMouseMove = id;  // MouseQuiet (c): audited exe only
             }
             BuildNotifyStub(stubs + i * 128, id, pair[1]);
         }
@@ -2313,6 +3905,37 @@ const char* FindSlateOffsets(const GameModule& game, int* gc, int* sync, int* re
 // bit 16: the AddChildToCanvas call right after UpdateOrCreateMapIcon's CreateWidget call (between them only the IsA check):
 // mov rcx,[rsi+canvas]; mov rdx,rbx; mov [rbp+x],rbx; call AddChildToCanvas
 constexpr char kAddCallBytes[] = "48 8B 8E ?? ?? 00 00 48 8B D3 48 89 5D ?? E8";
+// MapIconAhead: UUserWidget::CreateInstanceInternal without its first 18 bytes (MenuPageAhead may have detoured them already) and
+// UWidget::TakeWidget, told from functions of the same shape by its callee holding the tail FindSlateOffsets found
+constexpr char kCreateInternalTail[] =
+    "48 81 EC C8 01 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 B0 00 00 00 4C 8B BD 20 01 00 00 4D 8B E1 49 8B D8 48 8B FA 4C "
+    "8B F1 48 85 D2 0F 84";
+constexpr size_t kCreateInternalTailAt = 18;
+constexpr char kTakeWidgetBytes[] =
+    "40 53 48 83 EC 30 48 8D 44 24 48 48 8B DA 48 89 44 24 28 4C 8D 44 24 20 48 8D 05 ?? ?? ?? ?? 48 89 44 24 20 E8 ?? ?? ?? ?? "
+    "48 8B C3 48 83 C4 30 5B C3";
+constexpr size_t kTakeWidgetCallAt = 36;
+const char* FindAhead(const GameModule& game, uint8_t** create, uint8_t** take)
+{
+    const auto c = FindAll(game.text, ParsePattern(kCreateInternalTail));
+    if (c.size() != 1) return "UUserWidget::CreateInstanceInternal";
+    uint8_t* const at = c[0] - kCreateInternalTailAt;
+    if (!game.text.Contains(at) || !(MatchesAt(at, ParsePattern("40 55 53 57 41 54 41 56 41 57 48 8D AC 24")) || at[0] == 0xE9 ||
+                                     (at[0] == 0xFF && at[1] == 0x25)))
+        return "UUserWidget::CreateInstanceInternal's start";
+    const auto tail = FindAll(game.text, ParsePattern(kTakeTailBytes));
+    if (tail.size() != 1) return "UWidget::TakeWidget_Private's tail";
+    uint8_t* hit = nullptr;
+    int n = 0;
+    for (uint8_t* h : FindAll(game.text, ParsePattern(kTakeWidgetBytes))) {
+        uint8_t* const to = RipTarget(h + kTakeWidgetCallAt, 1, 5);
+        if (to < tail[0] && tail[0] - to < 0x800) hit = h, ++n;
+    }
+    if (n != 1) return "UWidget::TakeWidget";
+    *create = at;
+    *take = hit;
+    return nullptr;
+}
 uint8_t* FindAddCall(const GameModule& game, uint8_t* createSite, int* canvasOff)
 {
     if (!createSite) return nullptr;
@@ -2412,9 +4035,50 @@ void InstallKeep(const GameModule& game, const Sites& s)
             Log("[mapkeep] MapIconKeep: the map's AddChildToCanvas call not found: kept icons keep no Slate tree (each gets a new one, as stock)");
         else Log("[mapkeep] MapIconKeep: kept icons keep their Slate tree (rebuild replayed after the canvas add exe+0x%llX)",
                  static_cast<unsigned long long>(add - game.base));
+        if (g_addReady && g_aheadWanted.load()) {
+            uint8_t *mk = nullptr, *tk = nullptr;
+            if (const char* const miss2 = FindAhead(game, &mk, &tk)) {
+                Log("[mapkeep] MapIconAhead: %s not found: no spare map icons", miss2);
+            } else {
+                g_createInternal = reinterpret_cast<CreateInternalFn>(mk);
+                g_takeWidget = reinterpret_cast<TakeWidgetFn>(tk);
+                Log("[mapkeep] MapIconAhead ready: CreateInstanceInternal exe+0x%llX, TakeWidget exe+0x%llX",
+                    static_cast<unsigned long long>(mk - game.base), static_cast<unsigned long long>(tk - game.base));
+            }
+        }
         if (g_addReady) Log("[mapkeep] MapIconKeep Slate offsets: MyGCWidget +0x%X, vtable SynchronizeProperties +0x%X, OnWidgetRebuilt "
             "+0x%X, NativeDestruct +0x%X", gc, sy, rb, de);
     }
+}
+// MapOpenSplitIcons: the hover finder's helper (called at +0x33) and the three functions it calls, with every field it reads at
+// the place and offset CarryFinderMisses uses. False = not recognised: then the finder never passes (the icons are built first).
+bool FindHitFns(const GameModule& game, const uint8_t* finder, HitFns* out)
+{
+    if (!finder || finder[0x33] != 0xE8) return false;
+    const uint8_t* const h = RipTarget(const_cast<uint8_t*>(finder) + 0x33, 1, 5);
+    if (!game.text.Contains(h) || !game.text.Contains(h + 0x200)) return false;
+    const struct { size_t at; const char* bytes; } want[] = {
+        {0x18, "48 83 7A 30 00"},                    // the icon's slot
+        {0x98, "F3 44 0F 10 8F 80 05 00 00"},        // zoom
+        {0xA4, "F2 0F 10 BF 70 05 00 00"},           // the map's size, both axes
+        {0xAC, "F2 44 0F 10 97 78 05 00 00"},
+        {0xE2, "48 8B 8F 20 06 00 00"},              // the cursor's canvas slot
+        {0x112, "F3 0F 10 8F 28 05 00 00"},          // the cursor's radius
+        {0x18D, "F2 0F 58 C1 66 0F 2F E0 77"},       // |dx| > half width + radius: no hit
+        {0x1A0, "F2 0F 58 C1 66 0F 2F D0 77"},       // |dy| > half height + radius: no hit
+    };
+    for (const auto& w : want)
+        if (!MatchesAt(h + w.at, ParsePattern(w.bytes))) return false;
+    uint8_t* const b = const_cast<uint8_t*>(h);
+    if (b[0xC3] != 0xE8 || b[0xED] != 0xE8 || b[0xFD] != 0xE8) return false;
+    uint8_t* const geo = RipTarget(b + 0xC3, 1, 5);
+    uint8_t* const pos = RipTarget(b + 0xED, 1, 5);
+    uint8_t* const map = RipTarget(b + 0xFD, 1, 5);
+    if (!game.text.Contains(geo) || !game.text.Contains(pos) || !game.text.Contains(map)) return false;
+    out->cachedGeometry = reinterpret_cast<decltype(out->cachedGeometry)>(geo);
+    out->slotPosition = reinterpret_cast<decltype(out->slotPosition)>(pos);
+    out->toMap = reinterpret_cast<decltype(out->toMap)>(map);
+    return true;
 }
 bool InstallOn(const GameModule& game, const Sites& s)
 {
@@ -2473,6 +4137,10 @@ bool InstallOn(const GameModule& game, const Sites& s)
         return false;
     }
     g_installed = true;
+    if (!FindHitFns(game, s.entries[0], &g_hit)) {
+        g_hit = HitFns{};
+        Log("[mapspread] MapOpenSplitIcons: the hover finder's helper was not recognised: a gamepad's split open builds the markers in its first frame");
+    }
     InstallKeep(game, s);
     int mapWrapped = 0;
     for (int i = 0; i < s.tables[0].count; ++i) mapWrapped += WrapEntry(0, i, s.mapAudited);
@@ -2534,17 +4202,26 @@ int MapIconKeepMode(int raw)
 
 // MapIconKeep: installed at start-up only when != 0 (with MapPopupSpread), then live; the monitor calls this about once a second.
 // A change is applied at the next frame end (KeepFrameEnd).
+void SetMapLocalListOnce(int mode)  // live
+{
+    const int bits = mode ? 3 : 0;
+    if (g_localOnce.exchange(bits) != bits) Log("[mapspread] MapLocalListOnce %d", mode);
+}
+void SetMapIconKeepInOpen(bool on)
+{
+    if (g_keepInOpen.exchange(on) != on) Log("[mapkeep] MapIconKeepInOpen %d%s", on ? 1 : 0, on && !g_keepReady ? " (needs MapIconKeep: no effect yet)" : "");
+}
 void SetMapIconKeep(int raw)
 {
     const int mode = MapIconKeepMode(raw);
     if (!g_installed) g_keepWanted.store(KeepOn(mode));
-    if (g_keepReady && KeepOn(mode) && !g_kpool.load() && g_kpoolTries < 5) {
+    if (((g_keepReady && KeepOn(mode)) || g_installed) && !g_kpool.load() && g_kpoolTries < 5) {  // also for PlayerKnown (MapPopupSpread alone)
         const uint8_t* const pool = FindFNamePool(Game());  // core/mem.cpp: the shared scan (S-103)
         ++g_kpoolTries;
         g_kpool.store(pool, std::memory_order_release);
         if (pool) Log("[mapkeep] FName pool at exe+0x%X", static_cast<unsigned>(pool - Game().base));
-        else if (g_kpoolTries < 5) Log("[mapkeep] FName pool not found (try %d of 5): map icons are not kept yet", g_kpoolTries);
-        else Log("[mapkeep] FName pool not found (5 tries): MapIconKeep stays off");
+        else if (g_kpoolTries < 5) Log("[mapkeep] FName pool not found (try %d of 5): map icons are not kept yet, every local map list is built at once", g_kpoolTries);
+        else Log("[mapkeep] FName pool not found (5 tries): MapIconKeep stays off, every local map list is built at once");
     }
     static int last = 0;
     if (mode == last) return;
@@ -2558,6 +4235,14 @@ void SetMapIconKeep(int raw)
 void SetMapOnceShapeGuard(int on)
 {
     (void)on;
+}
+void SetMapPopupSpreadMouseQuiet(int on)
+{
+    on = on ? 1 : 0;
+    const int was = g_mouseQuiet.exchange(on, std::memory_order_relaxed);
+    if (was != on)
+        Log("[mapspread] MapPopupSpreadMouseQuiet=%d (the open map's per-frame pointer events %s)", on,
+            on ? "no longer count as marker changes (needs MapPopupSpread with 16)" : "count as marker changes, as before");
 }
 void SetMapOnceQuiet(int mask)
 {
@@ -2573,12 +4258,123 @@ void MapPopupSpreadPairing(bool begin)
         g_runMode = g_mode.load(std::memory_order_relaxed);  // one mode for the whole run
         g_window = true;
         MS_EV("win begin");
+        MapLocalCaptureStep(true, g_frame, -1, false);
         return;
     }
-    MS_EV("win end pend %d held %d", g_numPend, ClearHeld());
+    MS_EV("win end pend %d held %d carry %d", g_numPend, ClearHeld(), g_carry.armed);
     g_window = false;
+    MapLocalCaptureStep(false, g_frame, g_lastBusyMs, !g_later.on && g_frame - g_laterBuiltAt >= 2);  // MapLocalCaptureOnce
     RunHeldClears();
+    const bool carry = g_carry.armed;
+    g_carry.armed = false;
+    if (carry && g_numPend && (g_mode.load(std::memory_order_relaxed) & 1)) {  // MapOpenSplitIcons: until the replay
+        for (int i = g_numPend - 1; i >= 0; --i) {
+            g_pend[i].carried = CarryItem(&g_pend[i]);
+            if (!g_pend[i].carried) Flush(i);  // not a live object of the array (cannot happen): built now, as without the key
+        }
+        g_carry.on = g_numPend > 0;
+        return;
+    }
     if (g_numPend) FlushAll();
+}
+
+// MapOpenSplitIcons, called by MapOpenSplit on the game thread. Arm: the open's push is held (inside the open command, so inside
+// the pairing run): that run's end leaves the kept lists. End: the replay begins (or the hold is given up): from here on the
+// lists are kept work of the replay's own pairing scope again; drop = no replay comes (the shell or its UI subsystem is gone):
+// the lists that waited are let go, nobody will see that map (review mapzerorev S3-4).
+void MapPopupSpreadCarryArm(const uint8_t* objArray)
+{
+    if (!g_installed) return;
+    const uint8_t* const arr = objArray;
+    g_carry = Carry{};
+    g_carry.array = arr;
+    g_carry.armed = true;
+}
+MapIconCarry MapPopupSpreadCarryEnd(bool drop)
+{
+    MapIconCarry r{};
+    if (!g_installed) return r;
+    r.waiting = g_numPend;
+    if (drop && g_carry.on)
+        while (g_numPend) {
+            Pending p = TakePend(0);
+            ++g_carry.gone;
+            DestroyList(p.list);
+        }
+    g_carry.armed = false;
+    g_carry.on = false;
+    r.readers = g_carry.readers;
+    r.early = g_carry.early;
+    r.earlyWhy = g_carry.earlyWhy;
+    r.gone = g_carry.gone;
+    // the lists keep their carried mark: their widget is checked again when they are built
+    g_carry.readers = g_carry.early = g_carry.earlyWhy = g_carry.gone = 0;
+    return r;
+}
+MapIconWork MapPopupSpreadWork() { return g_work; }
+
+// mapcold (S-051): live switches. MapIconAhead finds its two functions at the start only when it is on then.
+void SetMapColdKeys(int playerTurnReuse, int iconAhead, int hiddenListLater)
+{
+    const int t = playerTurnReuse != 0, a = iconAhead > 0 ? (iconAhead & 7) | 1 : iconAhead != 0;  // MapIconAhead: 1 + bits 2 (L1), 4 (C2)
+    const int base = hiddenListLater != 0;
+    const int l = base ? base | (hiddenListLater & 4) : 0;  // + 4: L2 (SetMapZoom / the position request pass the set-aside list)
+    if (a && !g_installed) g_aheadWanted.store(true);
+    const int wt = g_turnKey.exchange(t), wa = g_aheadKey.exchange(a), wl = g_laterKey.exchange(l);
+    if (g_installed && (wt != t || wa != a || wl != l))
+        Log("[mapkeep] MapPlayerTurnReuse %d, MapIconAhead %d%s, MapHiddenListLater %d", t, a,
+            a && !g_createInternal ? " (not ready: needs MapIconKeep, and to be on when the game starts)" : "", l);
+}
+// MapOpenSplit (after a loading screen): are the next open's markers ready, so that its second frame only fills them in?
+// nullptr = yes, else the reason. need = markers of the last list of the map the open shows, have = spares left.
+// shown: the map page the open shows (0 world, 1 local, -1 not known: the world map's list, as without bit 2). L1 (bit 2): on the
+// local page with MapHiddenListLater on, the world map's list is set aside and built later in calm frames with its own estimate,
+// so only the local list counts (the last one's count; none known yet = the world list, as before). *local: that was the case.
+// C2 (bit 4): up to kShortMax missing (else one: the list's first icon is the game's own).
+// MapHiddenListLater + 4 (L2): the world list is set aside on the local page even in the session's first open there (no local list known
+// yet), so the local page's test holds then too, with need = the local list's count (0 = not known: nothing has to be ready). Only when
+// L2 can act (MapHiddenListPasses: on another exe, ids unknown, the world list is built in frame 2: the world test, as with 1).
+const char* MapIconsReadyFor(int shown, int usedByOpen, int* need, int* have, bool* local)
+{
+    const int lk = g_laterKey.load(std::memory_order_relaxed);
+    const bool loc = shown == 1 && AheadPages() && lk && (g_ah.last[1] > 0 || MapHiddenListPasses());  // review revL2 S2-1
+    if (local) *local = loc;
+    *need = loc ? g_ah.last[1] : g_ah.last[0];
+    // local page: the local list is built in the opening frame before the decision and has taken its spares then (usedByOpen: the spares
+    // handed out since the open command began, when a local list was built in it; review revsplitfirst S3-1)
+    *have = AheadLeft() + (loc && usedByOpen > 0 ? usedByOpen : 0);
+    const int mode = g_mode.load(std::memory_order_relaxed);
+    if (!g_installed || (mode & 21) != 21) return "MapPopupSpread is not on with 1 + 4 + 16";
+    if (!KeepSlate(g_keepMode.load(std::memory_order_relaxed))) return "MapIconKeep is off";
+    if (!g_aheadKey.load(std::memory_order_relaxed) || !g_createInternal || !g_takeWidget) return "MapIconAhead is off";
+    if (!g_laterKey.load(std::memory_order_relaxed) && g_ah.last[1] > 0) return "the local map's markers would take the spares (MapHiddenListLater is off)";
+    if (*need <= 0 && !loc) return "no map opened yet in this session";
+    if (g_ah.first && !g_laterKey.load(std::memory_order_relaxed)) return "the local map's markers would take the spares (MapHiddenListLater is off)";
+    if (*have <= 0 && *need > 0) return "no spare markers";
+    if (AheadLeft() > 0 && (!RefLive(g_ah.cls) || g_ah.sp[0].cls != g_ah.cls.obj)) return "the spares are of another marker class";
+    if (AheadLeft() > 0)
+        if (const char* const why = AheadCurrent()) return why;
+    if (*have < *need - (AheadFinish() ? kShortMax : 1)) return "too few spare markers";
+    return nullptr;
+}
+const char* MapIconsReady(int* need, int* have) { return MapIconsReadyFor(-1, 0, need, have, nullptr); }
+bool MapHiddenListLaterPasses() { return MapHiddenListPasses(); }
+uint64_t MapHiddenListOwedBuilt() { return g_ls.owedBuilt; }
+uint64_t MapSpreadListsBuilt(int kind) { return kind == 0 ? g_worldListsBuilt : kind == 1 ? g_localListsBuilt : g_listsBuilt; }
+uint64_t MapSpreadSparesHanded() { return g_as.handed; }
+int MapSpreadHiddenPage(const void* w) { return w ? HiddenPage(const_cast<void*>(w)) : -1; }
+const char* MapIconAheadTestFind(const GameModule& game, uint8_t** create, uint8_t** take) { return FindAhead(game, create, take); }
+const char* MapPopupSpreadReaderName(int why)  // for the log: what made the icons be built early
+{
+    return why == 0 ? "-" : why < kWhyEvent ? "a map function" : why < kWhySafety ? "a map event" : why == kWhySafety ? "the key off" : "another list or the frame's end";
+}
+
+// C2 (bit 4): AheadFinishStep after LaterStep(true), which has just measured the frame that ended (review revsplitfirst S2-1)
+void AheadFrameEndLate()
+{
+    if (!g_afDue) return;
+    g_afDue = false;
+    AheadFinishStep();
 }
 
 // Post-actor tick and the next frame's start: kept work should never get here.
@@ -2586,7 +4382,8 @@ void MapPopupSpreadPostTick()
 {
     if (!g_installed) return;
     RunHeldClears();
-    if (!g_numPend) return;
+    LaterStep(false);
+    if (!g_numPend || g_carry.on) return;  // MapOpenSplitIcons: the split open's lists wait for the replay at this frame's end
     g_st.late += static_cast<uint64_t>(g_numPend);
     FlushAll();
 }
@@ -2595,8 +4392,12 @@ void MapPopupSpreadFrameEnd(uint64_t frame)
 {
     if (!g_installed) return;
     g_frame = frame;
+    AheadFrameEnd();  // MapIconAhead: before KeepFrameEnd, which releases the Slate trees it lets go
     KeepFrameEnd();
     RunHeldClears();
+    LaterStep(true);
+    AheadFrameEndLate();  // C2: after LaterStep, whose busy time is the frame that has just ended
+    g_carry.armed = g_carry.on = false;  // the replay ran before this (frame edge or FrameRun's start): never a second frame
     if (g_numPend) {
         g_st.late += static_cast<uint64_t>(g_numPend);
         FlushAll();
@@ -2606,9 +4407,31 @@ void MapPopupSpreadFrameEnd(uint64_t frame)
 void LogMapPopupSpreadStats()
 {
     static uint64_t keepLogged = 0;  // rev P-3: the [mapkeep] lines only when something changed
-    const uint64_t keepSum = g_ks.closes + g_ks.handed + g_ks.dropped + g_ks.slateReleased + g_ks.slatePinned;
+    const uint64_t keepSum = g_ks.closes + g_ks.inOpen + g_ks.handed + g_ks.dropped + g_ks.slateReleased + g_ks.slatePinned;
     const bool keepNew = keepSum != keepLogged;
     keepLogged = keepSum;
+    static uint64_t coldLogged = 0;  // mapcold (S-051)
+    const uint64_t coldSum = g_as.made + g_as.handed + g_as.dropped + g_as.refused + g_ls.held + g_turns + g_ls.passed;
+    if (coldSum != coldLogged) {
+        coldLogged = coldSum;
+        Log("[mapkeep] MapIconAhead: spare icons made %llu (%.1f ms, %llu loading screens), used %llu, let go %llu, %d now; first new icons "
+            "compared %llu, different %llu; refused %llu, name taken %llu, name not usable %llu, rename failed %llu, name differs %llu%s%s",
+            g_as.made, g_as.us / 1000.0, g_as.screens, g_as.handed, g_as.dropped, g_ah.n, g_as.compared, g_as.differs, g_as.refused, g_as.nameTaken,
+            g_as.text, g_as.renameFail, g_as.nameDiff, *g_as.why ? "; last: " : "", g_as.why);
+        Log("[mapspread] MapPlayerTurnReuse: lists kept with only the player turned %llu; MapHiddenListLater: lists set aside %llu (%llu "
+            "markers built: calm frame %llu (in %llu more parts), page shown %llu, map touched %llu), never built %llu, map gone %llu; frames without room "
+            "%llu, with a spare page made %llu; + 4: calls let pass %llu, their lists dropped by the clear %llu, needed before it %llu",
+            g_turns, g_ls.held, g_ls.entries, g_ls.calm, g_ls.parts, g_ls.shown, g_ls.needed, g_ls.dropped, g_ls.gone, g_ls.noRoom, g_ls.pageBuild,
+            g_ls.passed, g_ls.passDropped, g_ls.owedBuilt);
+        if (g_lo.waited + g_lo.reused + g_lo.movedOther)
+            Log("[mapspread] MapLocalListOnce: calls on the other map that a local list waited over %llu; second lists that took the icons there %llu, "
+                "not (another placement) %llu",
+                g_lo.waited, g_lo.reused, g_lo.movedOther);
+    }
+    if (keepNew && g_ks.inOpen)
+        Log("[mapkeep] cleared while the map was open (MapIconKeepInOpen): %llu x, icons kept %llu: taken back by the list after it %llu, not "
+            "asked for %llu, left for the next open %llu, gone without a list %llu; clears of an empty map %llu",
+            g_ks.inOpen, g_ks.inOpenKept, g_ks.inOpenHanded, g_ks.inOpenLeft, g_ks.inOpenCarried, g_ks.inOpenGone, g_ks.inOpenEmpty);
     if (keepNew && (g_ks.closes || g_ks.handed))
         Log("[mapkeep] map closes %llu: icons kept %llu, not kept %llu, handed out %llu, dropped %llu, rename failed %llu, name taken "
             "%llu, fields reset %llu, no template %llu, holder refused %llu; %d kept now",
@@ -2629,7 +4452,8 @@ void LogMapPopupSpreadStats()
     Log("[mapspread] MapPopupSpread mode %d (since start): lists kept %llu, dropped %llu (%llu icons never built), run later %llu "
         "(%llu icons, %.1f ms), not kept %llu, size passes kept %llu (zoom restored %llu), late %llu; reuse: clears held %llu, "
         "lists reused %llu (%llu icons), held clears run %llu; not reused: count %llu, holes %llu, entry differs %llu, map kind "
-        "%llu, discovery %llu, guards %llu, Properties not matching %llu; once: quiet reads %llu, null hover events %llu",
+        "%llu, discovery %llu, guards %llu, close clears not held %llu, Properties not matching %llu; once: quiet reads %llu, null hover events %llu; "
+        "MouseQuiet %d: quiet pointer events %llu, quiet HandleMouseMove %llu",
         g_mode.load(), static_cast<unsigned long long>(g_st.kept), static_cast<unsigned long long>(g_st.dropped),
         static_cast<unsigned long long>(g_st.droppedEntries), static_cast<unsigned long long>(g_st.flushed),
         static_cast<unsigned long long>(g_st.flushedEntries), g_st.flushUs / 1000.0, static_cast<unsigned long long>(g_st.notKept),
@@ -2639,8 +4463,10 @@ void LogMapPopupSpreadStats()
         static_cast<unsigned long long>(g_rs.heldRun), static_cast<unsigned long long>(g_rs.fbCount),
         static_cast<unsigned long long>(g_rs.fbHole), static_cast<unsigned long long>(g_rs.fbEntry),
         static_cast<unsigned long long>(g_rs.fbFlag), static_cast<unsigned long long>(g_rs.fbDiscover),
-        static_cast<unsigned long long>(g_rs.fbGuard), static_cast<unsigned long long>(g_rs.propMismatch),
-        static_cast<unsigned long long>(g_rs.onceQuiet), static_cast<unsigned long long>(g_rs.onceHoverNull));
+        static_cast<unsigned long long>(g_rs.fbGuard), static_cast<unsigned long long>(g_rs.closeNotHeld),
+        static_cast<unsigned long long>(g_rs.propMismatch),
+        static_cast<unsigned long long>(g_rs.onceQuiet), static_cast<unsigned long long>(g_rs.onceHoverNull), g_mouseQuiet.load(),
+        static_cast<unsigned long long>(g_rs.mouseQuietEv), static_cast<unsigned long long>(g_rs.mouseQuietNative));
 }
 
 // ---- self-test ----
@@ -2683,8 +4509,22 @@ namespace {
 int t_loops = 0, t_sizes = 0, t_frees = 0, t_loopN = 0, t_lastType1 = 0;
 uint8_t* t_lastData = nullptr;
 float t_zoomSeen = 0;
+char t_trace[16];  // L2 tests: 'L' a list, 'S' a size pass, in order, with the zoom each saw
+float t_traceZ[16];
+int t_traceN = 0;
+const uint8_t* t_traceOnly = nullptr;  // the widget traced (nullptr = none)
+bool t_loopWrite = false;               // review revL2 S3-2: the traced widget's list build writes this zoom (a handler)
+float t_loopWriteZoom = 0;
+void Trace(char c, const uint8_t* self)
+{
+    if (!self || self != t_traceOnly || t_traceN >= 16) return;
+    t_trace[t_traceN] = c;
+    memcpy(&t_traceZ[t_traceN++], self + kOffZoom, 4);
+}
 void FakeLoop(uint8_t* self, TArr* arr, uint8_t)
 {
+    Trace('L', self);
+    if (t_loopWrite && self && self == t_traceOnly) memcpy(self + kOffZoom, &t_loopWriteZoom, 4);
     ++t_loops;
     t_loopN = arr->num;
     t_lastData = arr->data;
@@ -2693,6 +4533,7 @@ void FakeLoop(uint8_t* self, TArr* arr, uint8_t)
 }
 void FakeSize(uint8_t* self)
 {
+    Trace('S', self);
     ++t_sizes;
     memcpy(&t_zoomSeen, self + kOffZoom, 4);
 }
@@ -3138,6 +4979,267 @@ int MapSpreadTestLogic()
             g_numPe = savedNumPe;
             g_origPe = savedOrig;
             check(got[0] == 11 && got[1] == 11 && got[2] == 11 && got[3] == 11);
+            // a local list while the widget has no player marker yet: built at once (the game centres on it next), not held; the world map's
+            // and one with the marker known: held; MapLocalListOnce: a widget's very first list still waits, the next one does not
+            static int s_player;
+            g_testPlayer = [](const uint8_t*) { return s_player; };
+            const int wasOnce = g_localOnce.load();
+            auto held = [&](int player, uint8_t kind, int once, bool second) {
+                buildMap();
+                g_numWs = 0;
+                s_player = player;
+                g_localOnce.store(once);
+                g_mode.store(5);
+                MapPopupSpreadPairing(true);
+                if (second) Ws(map, true);
+                t_loops = 0;
+                LoopHook(map, &l, kind);
+                const int r = g_numPend == 1 && t_loops == 0 ? 1 : g_numPend == 0 && t_loops == 1 ? 0 : -1;
+                MapPopupSpreadPairing(false);
+                return t_loops == 1 ? r : -1;
+            };
+            const bool centre = held(0, 1, 0, false) == 0 && held(0, 1, 0, true) == 0 && held(1, 1, 0, true) == 1 && held(0, 0, 0, true) == 1 && held(0, 1, 1, false) == 1 &&
+                                held(0, 1, 1, true) == 0;
+            g_testPlayer = nullptr;
+            g_localOnce.store(wasOnce);
+            g_numWs = 0;
+            check(centre);
+        }
+        // 18 (mapspreadrace, MapPopupSpreadMouseQuiet) in mode 20, between the build and the clear: (a) a no-op event (not
+        // native, no script) keeps the widget clean (held + reused) with the key and disturbs without it; a native one or one
+        // with another script disturbs; (c) HandleMouseMove's id keeps it clean with the key, not without, and not with the
+        // widget's clear held; (b) / (d) the two pointer-event shapes keep it clean, one changed byte of each (event, ubergraph,
+        // SetFilterFocusState's body) makes an ordinary event, and (d) only counts on an object of the event's own class
+        {
+            const int savedNumPe = g_numPe, savedId = g_idMouseMove, savedKey = g_mouseQuiet.load();
+            const PeFn savedOrig = g_origPe;
+            const NameId savedNames[7] = {g_nameUbergraph, g_nameMapClass, g_nameMouseMove, g_nameFilterFocus,
+                                          g_nameNavigate,  g_nameNotEqualBool, g_nameGetSubsystem};
+            g_nameUbergraph = NameId{0x7201, 0};
+            g_nameMapClass = NameId{0x7202, 0};
+            g_nameMouseMove = NameId{0x7203, 0};
+            g_nameFilterFocus = NameId{0x7204, 0};
+            g_nameNavigate = NameId{0x7205, 0};
+            g_nameNotEqualBool = NameId{0x7206, 0};
+            g_nameGetSubsystem = NameId{0x7207, 0};
+            g_origPe = [](void*, void*, void*) {};
+            g_idMouseMove = 120;
+            auto putPtr = [](uint8_t* at, const void* v) { memcpy(at, &v, 8); };
+            auto setName = [](uint8_t* o, const NameId& n) { memcpy(o + kObjName, &n, sizeof n); };
+            auto setScript = [&](uint8_t* fn, const uint8_t* sc, int n) {
+                putPtr(fn + kStructScript, sc);
+                memcpy(fn + kStructScript + 8, &n, 4);
+            };
+            alignas(16) static uint8_t cls[0x80], otherCls[0x80], ubFn[0x100], hmFn[0x100], ffsFn[0x100], noopFn[0x100],
+                nativeFn[0x100], scriptFn[0x100], evMove[0x100], evHov[0x100], callFn[3][0x40];
+            alignas(16) static uint8_t ub[200], evM[72], evH[72], body[299], other5[5];
+            static uint8_t props[8][8];
+            memset(cls, 0, sizeof cls);
+            memset(otherCls, 0, sizeof otherCls);
+            for (uint8_t* o : {ubFn, hmFn, ffsFn, noopFn, nativeFn, scriptFn, evMove, evHov}) memset(o, 0, 0x100);
+            const int savedEnd = g_mapIdEnd;
+            g_mapIdEnd = 165;  // id 120 inside the map table
+            memset(callFn, 0, sizeof callFn);
+            memset(ub, 0, sizeof ub);
+            memset(body, 0, sizeof body);
+            setName(cls, g_nameMapClass);
+            putPtr(cls + kStructChildren, ffsFn);
+            setName(ffsFn, g_nameFilterFocus);
+            putPtr(ffsFn + kObjOuter, cls);
+            setScript(ffsFn, body, 299);
+            setName(ubFn, g_nameUbergraph);
+            putPtr(ubFn + kObjOuter, cls);
+            setScript(ubFn, ub, 200);
+            setName(hmFn, g_nameMouseMove);
+            const uint32_t native = kFuncNative;
+            memcpy(hmFn + kFnFlags, &native, 4);
+            memcpy(nativeFn + kFnFlags, &native, 4);
+            setScript(scriptFn, other5, 5);
+            setName(callFn[0], g_nameNotEqualBool);
+            setName(callFn[1], g_nameGetSubsystem);
+            setName(callFn[2], g_nameNavigate);
+            // S3-8 (review mapspreadrace): the Blueprint bytes come from the game's own dump (build 19115871: the two MapImage
+            // events, the ubergraph's head, code at 5339 / 5323 and its return at 0x20EF, SetFilterFocusState), pointers and
+            // names zeroed and filled in here, so an opcode the checker gets wrong fails this test (the first build's 0x00 /
+            // 0x48 and 0x1B / 0x45 errors passed a test written from the checker's own constants)
+        static const uint8_t kGoldEvMove[72] = {0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x48, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x48, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x46, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x16, 0x04,
+            0x0B, 0x53};
+        static const uint8_t kGoldEvHover[72] = {0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x48, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x48, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x46, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x16, 0x04,
+            0x0B, 0x53};
+        static const uint8_t kGoldUbHead[6] = {0x4C, 0x00, 0x00, 0x00, 0x00, 0x4E};
+        static const uint8_t kGoldUbMove[29] = {0x1C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x16, 0x4D};
+        static const uint8_t kGoldUbHover[16] = {0x45, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x28, 0x16, 0x4D};
+        static const uint8_t kGoldUbTail[3] = {0x04, 0x0B, 0x53};
+        static const uint8_t kGoldFfs[299] = {0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x68, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x16, 0x07, 0x28, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x14, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x07, 0xC5, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5F, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x68, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x17, 0x20, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x16, 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x52, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x19, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x13, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x16, 0x06, 0x28, 0x01, 0x00, 0x00, 0x5F, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x68, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x17, 0x20, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x16, 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x52, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x17, 0x19, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x13, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1C, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x16, 0x04, 0x0B,
+            0x53};
+            const int nM = 10, nH = 50, nT = 190;
+            memcpy(ub, kGoldUbHead, 6);
+            const uint32_t tailAt = nT;
+            memcpy(ub + 1, &tailAt, 4);  // PushExecutionFlow: where PopExecutionFlow continues (Return, Nothing, EndOfScript)
+            memcpy(ub + nT, kGoldUbTail, 3);
+            for (int e = 0; e < 2; ++e) {  // the events: three persistent lets, ExecuteUbergraph(N), Return, EndOfScript
+                uint8_t* const ev = e ? evH : evM;
+                memcpy(ev, e ? kGoldEvHover : kGoldEvMove, 72);
+                for (int i = 0; i < 3; ++i) {
+                    putPtr(ev + 18 * i + 1, props[i]);
+                    putPtr(ev + 18 * i + 10, props[3 + i]);
+                }
+                putPtr(ev + 55, ubFn);
+                memcpy(ev + 64, e ? &nH : &nM, 4);
+                uint8_t* const fo = e ? evHov : evMove;
+                putPtr(fo + kObjOuter, cls);
+                setScript(fo, ev, 72);
+            }
+            uint8_t* c = ub + nM;  // FinalFunction HandleMouseMove(InGeometry, InMouseEvent), PopExecutionFlow
+            memcpy(c, kGoldUbMove, 29);
+            putPtr(c + 1, hmFn);
+            putPtr(c + 10, props[1]);
+            putPtr(c + 19, props[2]);
+            c = ub + nH;  // LocalVirtualFunction SetFilterFocusState(False), PopExecutionFlow
+            memcpy(c, kGoldUbHover, 16);
+            memcpy(c + 1, &g_nameFilterFocus.index, 4);
+            memcpy(c + 5, &g_nameFilterFocus.index, 4);
+            memcpy(c + 9, &g_nameFilterFocus.number, 4);
+            memcpy(body, kGoldFfs, 299);
+            for (int at : {29, 54, 77}) putPtr(body + at, props[6]);  // IsNavigatingOnFilter
+            for (int at : {20, 63}) putPtr(body + at, props[7]);      // the argument
+            for (int at : {2, 44}) putPtr(body + at, props[5]);       // the comparison's result
+            putPtr(body + 11, callFn[0]);
+            putPtr(body + 96, callFn[1]);
+            putPtr(body + 208, callFn[1]);
+            putPtr(body + 174, callFn[2]);
+            putPtr(body + 278, callFn[2]);
+            const bool shapes = PointerEventShape(evMove) == 1 && PointerEventShape(evHov) == 2 && PointerEventShape(scriptFn) == 0 &&
+                                NoOpEvent(noopFn) && !NoOpEvent(nativeFn) && !NoOpEvent(scriptFn);
+            void* noArgs[2] = {nullptr, nullptr};
+            // kind 0 event / 1 native call: run one build, the call, then clear + equal list; 0 = reused, 11 = built again
+            auto run = [&](int key, void* fn, uint8_t* selfCls, bool heldFirst) {
+                buildMap();
+                memcpy(icons[0] + 0x3A8, keys, 0x50);
+                memcpy(icons[1] + 0x3A8, keys + 0x60, 0x50);
+                g_numWs = 0;
+                g_numPe = 0;
+                g_mouseQuiet.store(key);
+                g_mode.store(20);
+                MapPopupSpreadPairing(true);
+                MarkBuilt(map, 1);
+                MapPopupSpreadPairing(false);
+                MapPopupSpreadPairing(true);
+                t_clears = t_loops = 0;
+                if (heldFirst) ClearHook(map);
+                if (fn) {
+                    uint8_t* const keepCls = Rd<uint8_t*>(map + kObjClass);
+                    if (selfCls) putPtr(map + kObjClass, selfCls);
+                    PeHook(map, fn, noArgs);
+                    putPtr(map + kObjClass, keepCls);
+                } else {
+                    PreCall(map, 120, nullptr);
+                }
+                if (!heldFirst) ClearHook(map);
+                LoopHook(map, &l, 1);
+                MapPopupSpreadPairing(false);
+                return t_clears * 10 + t_loops;
+            };
+            const int a1 = run(1, noopFn, nullptr, false), a0 = run(0, noopFn, nullptr, false), aN = run(1, nativeFn, nullptr, false),
+                      aS = run(1, scriptFn, nullptr, false);
+            const int c1 = run(1, nullptr, nullptr, false), c0 = run(0, nullptr, nullptr, false), cH = run(1, nullptr, nullptr, true);
+            const int b1 = run(1, evMove, cls, false), b0 = run(0, evMove, cls, false), d1 = run(1, evHov, cls, false),
+                      dC = run(1, evHov, otherCls, false);
+            ub[nM + 28] = 0x4E;  // the move event's ubergraph changed
+            const int bX = run(1, evMove, cls, false);
+            ub[nM + 28] = 0x4D;
+            evH[63] = 0x1E;  // the hover event's script changed
+            const int dE = run(1, evHov, cls, false);
+            evH[63] = 0x1D;
+            body[52] = 0x0F;  // SetFilterFocusState's body changed
+            const int dB = run(1, evHov, cls, false);
+            body[52] = 0x14;
+            putPtr(body + 278, callFn[0]);  // another function called where NavigateToWidget was
+            const int dF = run(1, evHov, cls, false);
+            putPtr(body + 278, callFn[2]);
+            const int d2 = run(1, evHov, cls, false);  // restored: quiet again
+            const int d0 = run(0, evHov, cls, false);  // (d) without the key: disturbs
+            const int bC = run(1, evMove, otherCls, false);  // (b) on an object of another class: disturbs (class check on kind 6)
+            ub[nT] = 0x0B;  // the ubergraph's return after the pushed flow changed (S3-5)
+            const int bT = run(1, evMove, cls, false);
+            ub[nT] = 0x04;
+            setName(hmFn, g_nameNavigate);  // another function where HandleMouseMove was
+            const int bN = run(1, evMove, cls, false);
+            setName(hmFn, g_nameMouseMove);
+            memset(hmFn + kFnFlags, 0, 4);  // HandleMouseMove not native
+            const int bV = run(1, evMove, cls, false);
+            memcpy(hmFn + kFnFlags, &native, 4);
+            setName(ubFn, g_nameNavigate);  // check 4: not the class's ubergraph
+            const int b4 = run(1, evMove, cls, false);
+            setName(ubFn, g_nameUbergraph);
+            // the close's clear (return address g_destructRet) is never held, with or without the key: run now, the list built
+            // again (11); from another call site held and reused (0) as before
+            static const uint8_t closeSite[2] = {0, 0};
+            const uint8_t* const savedRet = g_destructRet;
+            g_destructRet = closeSite;
+            auto runClose = [&](int key, const void* ret) {
+                buildMap();
+                memcpy(icons[0] + 0x3A8, keys, 0x50);
+                memcpy(icons[1] + 0x3A8, keys + 0x60, 0x50);
+                g_numWs = 0;
+                g_mouseQuiet.store(key);
+                g_mode.store(20);
+                MapPopupSpreadPairing(true);
+                MarkBuilt(map, 1);
+                MapPopupSpreadPairing(false);
+                MapPopupSpreadPairing(true);
+                t_clears = t_loops = 0;
+                ClearHookAt(map, ret);
+                LoopHook(map, &l, 1);
+                MapPopupSpreadPairing(false);
+                return t_clears * 10 + t_loops;
+            };
+            const int e1 = runClose(1, closeSite), e0 = runClose(0, closeSite), eO = runClose(1, closeSite + 1);
+            g_destructRet = savedRet;
+            if (!(shapes && a1 == 0 && a0 == 11 && aN == 11 && aS == 11 && c1 == 0 && c0 == 11 && cH == 11 && b1 == 0 && b0 == 11 &&
+                  d1 == 0 && dC == 11 && bX == 11 && dE == 11 && dB == 11 && dF == 11 && d2 == 0 && e1 == 11 && e0 == 11 && eO == 0 &&
+                  d0 == 11 && bC == 11 && bT == 11 && bN == 11 && bV == 11 && b4 == 11))
+                printf("      mousequiet test: shapes %d (move %d hover %d step %d) a %d %d %d %d c %d %d %d b %d %d d %d %d bX %d dE %d dB %d dF %d d2 %d e %d %d %d new %d %d %d %d %d %d\n",
+                       shapes ? 1 : 0, PointerEventShape(evMove), PointerEventShape(evHov), g_ptrStep, a1, a0, aN, aS, c1, c0, cH, b1, b0,
+                       d1, dC, bX, dE, dB, dF, d2, e1, e0, eO, d0, bC, bT, bN, bV, b4);
+            g_numPe = savedNumPe;
+            g_origPe = savedOrig;
+            g_idMouseMove = savedId;
+            g_mapIdEnd = savedEnd;
+            g_mouseQuiet.store(savedKey);
+            g_nameUbergraph = savedNames[0];
+            g_nameMapClass = savedNames[1];
+            g_nameMouseMove = savedNames[2];
+            g_nameFilterFocus = savedNames[3];
+            g_nameNavigate = savedNames[4];
+            g_nameNotEqualBool = savedNames[5];
+            g_nameGetSubsystem = savedNames[6];
+            check(shapes && a1 == 0 && a0 == 11 && aN == 11 && aS == 11 && c1 == 0 && c0 == 11 && cH == 11 && b1 == 0 && b0 == 11 &&
+                  d1 == 0 && dC == 11 && bX == 11 && dE == 11 && dB == 11 && dF == 11 && d2 == 0 && e1 == 11 && e0 == 11 && eO == 0 &&
+                  d0 == 11 && bC == 11 && bT == 11 && bN == 11 && bV == 11 && b4 == 11);
         }
     }
     // 12: reuse guards: no filter, or a filter showing all (mask 0x7FFF) -> ok, whatever its displayed-icon count (+0x5F0, a
@@ -3213,6 +5315,639 @@ int MapSpreadTestLogic()
     g_st = Stats{};
     g_rs = ReuseStats{};
     return fail;
+}
+
+// MapOpenSplitIcons: the kept list of a split open waits for the replay, with fakes as above; a bit per failed check.
+namespace {
+const void* t_hitSlot = nullptr;
+double t_cursor[2] = {};
+float t_iconSize[2] = {};
+const float* FakeGeometry(const void*) { return t_iconSize; }
+const double* FakeSlotPos(const void* slot, double* out)
+{
+    t_hitSlot = slot;
+    out[0] = t_cursor[0] - 10, out[1] = t_cursor[1] - 20;
+    return out;
+}
+const double* FakeToMap(const void*, double* out, const double* pos)
+{
+    out[0] = pos[0] + 10, out[1] = pos[1] + 20;
+    return out;
+}
+}  // namespace
+int MapSpreadCarryTestLogic()
+{
+    int fail = 0, bit = 1;
+    auto check = [&](bool c) {
+        if (!c) fail |= bit;
+        bit <<= 1;
+    };
+    const LoopFn sl = g_origLoop;
+    const SizeFn ss = g_origSize;
+    const FreeFn sf = g_free;
+    const CopyFn sc = g_copyEntry;
+    const ClearFn scl = g_origClear;
+    const PeFn spe = g_origPe;
+    const HitFns sh = g_hit;
+    const int sm = g_mode.load(), snp = g_numPe, sIdEnd = g_mapIdEnd;
+    const bool si = g_installed;
+    const Stats sst = g_st;
+    const MapIconWork sw = g_work;
+    const ReuseStats srs = g_rs;
+    const NameId sn[9] = {g_nameDesiredFocus, g_nameInputMethod, g_nameUbergraph, g_nameMapClass, g_nameMouseMove,
+                          g_nameFilterFocus, g_nameNotEqualBool, g_nameGetSubsystem, g_nameNavigate};
+    g_origClear = &FakeClear;
+    g_origLoop = &FakeLoop;
+    g_origSize = &FakeSize;
+    g_free = &FakeFree;
+    g_copyEntry = &FakeCopy;
+    g_origPe = [](void*, void*, void*) {};
+    g_testGt = true;
+    g_testAnyCaller = true;
+    g_installed = true;
+    g_mapIdEnd = 165;
+    g_hit = HitFns{&FakeGeometry, &FakeSlotPos, &FakeToMap};
+    alignas(16) static uint8_t self[0x700], other[0x700], slot[0x40];
+    alignas(16) static uint8_t e1[2 * 0x50], e2[3 * 0x50];
+    memset(e1, 0, sizeof e1);
+    memset(e2, 0, sizeof e2);
+    const double at1[2][2] = {{100, 200}, {400, 300}};
+    for (int i = 0; i < 2; ++i) memcpy(e1 + i * 0x50, at1[i], 16), e1[i * 0x50 + 0x30] = 1;
+    const void* const str = slot;  // each entry owns a string (counted by FakeFree)
+    for (int i = 0; i < 2; ++i) memcpy(e1 + i * 0x50 + 0x40, &str, 8);
+    for (int i = 0; i < 3; ++i) memcpy(e2 + i * 0x50 + 0x40, &str, 8);
+    TArr p1{e1, 2, 2}, p2{e2, 3, 3};
+    uint8_t* const map = self;
+    const float zoom = 2.0f, radius = 5.0f;
+    auto reset = [&](int mode) {
+        while (g_numPend) {
+            Pending p = TakePend(0);
+            DestroyList(p.list);
+        }
+        memset(self, 0, sizeof self);
+        memset(other, 0, sizeof other);
+        memcpy(self + kOffZoom, &zoom, 4);
+        memcpy(self + kOffCursorRadius, &radius, 4);
+        const void* sp = slot;
+        memcpy(self + kOffCursorSlot, &sp, 8);
+        t_cursor[0] = 5000, t_cursor[1] = 5000;
+        t_iconSize[0] = t_iconSize[1] = 0;
+        g_numWs = 0;
+        g_numPe = 0;
+        g_mode.store(mode);
+        g_carry = Carry{};
+        t_loops = t_clears = t_frees = t_sizes = t_loopN = 0;
+    };
+    // the open command's run: the list is kept, the push is held (armed or not), the run ends, the post-tick safety point
+    auto run1 = [&](int mode, bool arm, const uint8_t* arr = nullptr, uint8_t flag = 0) {
+        reset(mode);
+        MapPopupSpreadPairing(true);
+        LoopHook(map, &p1, flag);
+        if (arm) MapPopupSpreadCarryArm(arr);
+        MapPopupSpreadPairing(false);
+        MapPopupSpreadPostTick();
+    };
+    // the replay: the push's clear and list (or a push that brings none) in its own pairing scope
+    auto replay = [&](bool update, bool drop = false) {
+        const MapIconCarry c = MapPopupSpreadCarryEnd(drop);
+        if (!drop) {
+            MapPopupSpreadPairing(true);
+            if (update) ClearHook(map), LoopHook(map, &p2, 0);
+            MapPopupSpreadPairing(false);
+        }
+        return c;
+    };
+    // 1: not armed (split off or refused, MapPopupSpread alone): built at the run's end, as before
+    run1(21, false);
+    check(t_loops == 1 && t_loopN == 2 && g_numPend == 0 && !g_carry.on);
+    // 2: armed: nothing in the first frame; the replay drops the list unseen and builds the push's own one, once
+    const uint64_t late0 = g_st.late;
+    run1(21, true);
+    const bool waits = t_loops == 0 && g_numPend == 1 && g_carry.on && !g_window && g_st.late == late0;
+    MapIconCarry c = replay(true);
+    check(waits && c.waiting == 1 && c.early == 0 && c.readers == 0 && t_loops == 1 && t_loopN == 3 && t_clears == 1 && t_frees == 5 &&
+          g_numPend == 0 && !g_carry.on);
+    // 3: a push that brings no list: the waiting one is built at the replay's end; the next run is an ordinary one
+    run1(21, true);
+    c = replay(false);
+    const bool built3 = t_loops == 1 && t_loopN == 2 && g_numPend == 0 && c.waiting == 1;
+    MapPopupSpreadPairing(true);
+    LoopHook(map, &p2, 0);
+    MapPopupSpreadPairing(false);
+    check(built3 && t_loops == 2 && g_numPend == 0);
+    // 4: no replay comes: built at the next frame end at the latest (counted late), never a second frame
+    run1(21, true);
+    MapPopupSpreadFrameEnd(g_frame);
+    check(t_loops == 1 && g_numPend == 0 && !g_carry.on && g_st.late == late0 + 1);
+    // 5: the replay is dropped (the shell is gone): the list is let go; a list of the run still going (armed, not waiting) is kept
+    run1(21, true);
+    c = replay(false, true);
+    const bool letGo = t_loops == 0 && t_frees == 2 && g_numPend == 0 && c.waiting == 1 && c.early == 0 && c.gone == 1 && !g_carry.on;
+    reset(21);
+    MapPopupSpreadPairing(true);
+    LoopHook(map, &p1, 0);
+    MapPopupSpreadCarryArm(nullptr);
+    c = MapPopupSpreadCarryEnd(true);
+    const bool inRun = g_numPend == 1 && c.gone == 0;
+    MapPopupSpreadPairing(false);
+    check(letGo && inRun && t_loops == 1 && g_numPend == 0);
+    // 6: anything that could see the icons finds them built: a map native (7), an unknown native (150), an icon / filter native
+    // (170), an ordinary event; then the push's clear and list run after it, in stock order
+    {
+        alignas(16) static uint8_t fn[0x100];
+        memset(fn, 0, sizeof fn);
+        const NameId nm{0x7201, 0};
+        memcpy(fn + kObjName, &nm, sizeof nm);
+        static const uint8_t body[8] = {0x0B, 0x53};  // some Blueprint body (without one an event does nothing: check 7)
+        const void* const bp = body;
+        const int two = 2;
+        memcpy(fn + kStructScript, &bp, 8);
+        memcpy(fn + kStructScript + 8, &two, 4);
+        bool ok = true;
+        const int ids[4] = {7, 150, 170, 0};
+        for (const int id : ids) {
+            run1(21, true);
+            if (id) PreCall(map, id, nullptr);
+            else PeHook(map, fn, nullptr);
+            const bool first = t_loops == 1 && t_loopN == 2 && g_numPend == 0;
+            c = replay(true);
+            ok &= first && t_loops == 2 && t_loopN == 3 && c.waiting == 0 && c.early == 1 && c.readers == 0 &&
+                  c.earlyWhy == (id ? id : kWhyEvent);
+        }
+        check(ok);
+    }
+    // 7: the hover events and the quiet events: no icon -> let through; with an icon, or a body that is not the audited one -> built
+    {
+        alignas(16) static uint8_t fn[0x100], cls[0x80], ub[0x100], ffs[0x100], call[3][0x40];
+        static uint8_t ev[36], df[22], code[64], body[299], prop[3][8];
+        memset(fn, 0, sizeof fn);
+        memset(ffs, 0, sizeof ffs);
+        memset(code, 0, sizeof code);
+        memset(body, 0, sizeof body);
+        memset(call, 0, sizeof call);
+        memset(cls, 0, sizeof cls);
+        memset(ub, 0, sizeof ub);
+        memset(ev, 0, sizeof ev);
+        memset(df, 0, sizeof df);
+        g_nameDesiredFocus = NameId{0x7202, 0};
+        g_nameInputMethod = NameId{0x7203, 0};
+        g_nameUbergraph = NameId{0x7204, 0};
+        g_nameMapClass = NameId{0x7205, 0};
+        const void* q = cls;
+        memcpy(cls + kObjName, &g_nameMapClass, sizeof(NameId));
+        memcpy(fn + kObjOuter, &q, 8);
+        memcpy(ub + kObjOuter, &q, 8);
+        memcpy(ub + kObjName, &g_nameUbergraph, sizeof(NameId));
+        g_nameFilterFocus = NameId{0x7206, 0};
+        g_nameNotEqualBool = NameId{0x7207, 0};
+        g_nameGetSubsystem = NameId{0x7208, 0};
+        g_nameNavigate = NameId{0x7209, 0};
+        auto put = [](uint8_t* at, const void* v) { memcpy(at, &v, 8); };
+        auto put4 = [](uint8_t* at, uint32_t v) { memcpy(at, &v, 4); };
+        int n = sizeof code;
+        put(ub + kStructScript, code);
+        memcpy(ub + kStructScript + 8, &n, 4);
+        // the ubergraph: its head (where PopExecutionFlow goes on: 60), SetFilterFocusState(False) at 20
+        const int at20 = 20;
+        code[0] = 0x4C, code[1] = 60, code[5] = 0x4E, code[60] = 0x04, code[61] = 0x0B, code[62] = 0x53;
+        code[at20] = 0x45, code[at20 + 13] = 0x28, code[at20 + 14] = 0x16, code[at20 + 15] = 0x4D;
+        put4(code + at20 + 1, g_nameFilterFocus.index);
+        put4(code + at20 + 5, g_nameFilterFocus.index);
+        // SetFilterFocusState's body, as FilterFocusBodyOk wants it (its opcodes are tested against the game's bytes elsewhere)
+        for (const auto& o : kFfsOps) body[o[0]] = static_cast<uint8_t>(o[1]);
+        put4(body + 39, 296), put4(body + 72, 197), put4(body + 193, 296);
+        for (const int at : {29, 54, 77}) put(body + at, prop[0]);
+        for (const int at : {20, 63}) put(body + at, prop[1]);
+        for (const int at : {2, 44}) put(body + at, prop[2]);
+        memcpy(call[0] + kObjName, &g_nameNotEqualBool, sizeof(NameId));
+        memcpy(call[1] + kObjName, &g_nameGetSubsystem, sizeof(NameId));
+        memcpy(call[2] + kObjName, &g_nameNavigate, sizeof(NameId));
+        put(body + 11, call[0]), put(body + 96, call[1]), put(body + 208, call[1]), put(body + 174, call[2]), put(body + 278, call[2]);
+        memcpy(ffs + kObjName, &g_nameFilterFocus, sizeof(NameId));
+        put(ffs + kObjOuter, cls);
+        put(ffs + kStructScript, body);
+        put4(ffs + kStructScript + 8, 299);
+        put(cls + kStructChildren, ffs);
+        const void* clsPtr = cls;
+        auto event = [&](uint8_t kind, void* params) {  // 1 = let through, 0 = built first
+            run1(21, true);
+            memcpy(map + kObjClass, &clsPtr, 8);
+            g_peFns[0] = fn;
+            g_peKind[0] = kind;
+            g_numPe = 1;
+            PeHook(map, fn, params);
+            const bool pass = t_loops == 0 && g_numPend == 1 && g_carry.readers == 1;
+            const bool built = t_loops == 1 && g_numPend == 0 && g_carry.readers == 0;
+            replay(true);
+            return pass && t_loops == 1 ? 1 : built && t_loops == 2 ? 0 : -1;
+        };
+        void* none[2] = {nullptr, nullptr};
+        void* icon[2] = {other, nullptr};
+        check(event(3, none) == 1 && event(3, icon) == 0 && event(3, nullptr) == 0 && event(4, none) == 0);
+        const int pointer = event(5, none);  // a pointer event without a body
+        const int empty = event(2, none);    // no body, not native: ProcessEvent does nothing
+        const uint32_t native = kFuncNative;
+        memcpy(fn + kFnFlags, &native, 4);
+        const int nativeEv = event(2, none) + event(5, none);
+        memset(fn + kFnFlags, 0, 4);
+        // BP_GetDesiredFocusTarget: ReturnValue = Self
+        df[0] = 0x5F, df[10] = 0x17, df[11] = 0x04, df[21] = 0x53;
+        q = df;
+        memcpy(fn + kStructScript, &q, 8);
+        n = 22;
+        memcpy(fn + kStructScript + 8, &n, 4);
+        const int wrongName = event(2, none);
+        memcpy(fn + kObjName, &g_nameDesiredFocus, sizeof(NameId));
+        const int focus = event(2, none);
+        df[10] = 0x00;  // returns something else
+        const int focusOther = event(2, none);
+        // OnMapInputMethodChanged
+        ev[0] = 0x64, ev[18] = 0x46, ev[27] = 0x1D, ev[32] = 0x16, ev[33] = 0x04, ev[34] = 0x0B, ev[35] = 0x53;
+        q = ub;
+        memcpy(ev + 19, &q, 8);
+        n = at20;
+        memcpy(ev + 28, &n, 4);
+        q = ev;
+        memcpy(fn + kStructScript, &q, 8);
+        n = 36;
+        memcpy(fn + kStructScript + 8, &n, 4);
+        memcpy(fn + kObjName, &g_nameInputMethod, sizeof(NameId));
+        const int method = event(2, none);
+        // another Blueprint at any checked place: the code there, its argument, the body of SetFilterFocusState, another class
+        auto changed = [&](uint8_t* at) {
+            ++*at;
+            const int r = event(2, none);
+            --*at;
+            return r;
+        };
+        int methodOther = changed(code + at20) | changed(code + at20 + 1) | changed(code + at20 + 13) | changed(code + at20 + 15) | changed(code) |
+                          changed(code + 60) | changed(body + 38) | changed(body + 52) | changed(body + 72);
+        put4(ffs + kStructScript + 8, 298);
+        methodOther |= event(2, none);
+        put4(ffs + kStructScript + 8, 299);
+        clsPtr = ub;  // the widget's class is not the event's own
+        methodOther |= event(2, none);
+        clsPtr = cls;
+        methodOther |= event(2, none) == 1 ? 0 : 1;
+        check(pointer == 1 && empty == 1 && nativeEv == 0 && wrongName == 0 && focus == 1 && focusOther == 0 && method == 1 && methodOther == 0);
+    }
+    // 8: the hover finder: let through only when no marker of the list can lie under the cursor (position x zoom 2, radius 5,
+    // half the largest kept icon); not for the local map's list, with a hovered icon, without the cursor or the helper, nor in a
+    // mode that does not tell the readers apart
+    {
+        auto finder = [&](double x, double y, int mode = 21, uint8_t flag = 0, void (*edit)(uint8_t*) = nullptr) {
+            run1(mode, true, nullptr, flag);
+            t_cursor[0] = x, t_cursor[1] = y;
+            if (edit) edit(self);
+            PreCall(map, 2, nullptr);
+            return g_numPend == 1 && t_loops == 0 && g_carry.readers == 1 ? 1 : g_numPend == 0 && t_loops == 1 && g_carry.earlyWhy == 2 ? 0 : -1;
+        };
+        const bool far_ = finder(5000, 5000) == 1 && t_hitSlot == slot && finder(207, 400) == 1 && finder(200, 393) == 1 && finder(800, 607) == 1;
+        const bool near_ = finder(200, 400) == 0 && finder(205, 396) == 0 && finder(800, 605) == 0 && finder(std::numeric_limits<double>::quiet_NaN(), 400) == 0;
+        const bool rest = finder(5000, 5000, 5) == 0 && finder(5000, 5000, 21, 1) == 0 &&
+                          finder(5000, 5000, 21, 0, [](uint8_t* m) { memcpy(m + kOffHover, &m, 8); }) == 0 &&
+                          finder(5000, 5000, 21, 0, [](uint8_t* m) { memset(m + kOffCursorSlot, 0, 8); }) == 0 &&
+                          finder(5000, 5000, 21, 0, [](uint8_t*) { g_hit = HitFns{}; }) == 0;
+        g_hit = HitFns{&FakeGeometry, &FakeSlotPos, &FakeToMap};
+        e1[0x30] = 13;  // the player's marker: the finder never returns it
+        const bool player = finder(200, 400) == 1;
+        e1[0x30] = 1;
+        // a kept icon (MapIconKeep) comes back with the size of its last paint: 40 x 10 -> 25 / 10 from the marker, + 1
+        uint8_t* const sArr = g_objArray;
+        const int sKept = g_numKept;
+        const Kept sk0 = g_kept[0];
+        alignas(16) static uint8_t arr8[0x40], item8[2 * 24];
+        static uint8_t* chunk8[1];
+        chunk8[0] = item8;
+        const void* q = chunk8;
+        memcpy(arr8 + 0x10, &q, 8);
+        const int two = 2, one = 1;
+        memcpy(arr8 + 0x24, &two, 4);
+        q = other;
+        memcpy(item8 + 24, &q, 8);
+        g_objArray = arr8;
+        auto sized8 = [&](double x, double y) {
+            run1(21, true);
+            memcpy(other + 0xC, &one, 4);
+            g_numKept = 1;
+            g_kept[0].obj = other;
+            t_iconSize[0] = 40, t_iconSize[1] = 10;
+            t_cursor[0] = x, t_cursor[1] = y;
+            PreCall(map, 2, nullptr);
+            g_numKept = 0;
+            return g_numPend == 1;
+        };
+        const bool sizes = !sized8(225, 400) && sized8(227, 400) && !sized8(200, 410) && sized8(200, 412);
+        g_objArray = sArr;
+        g_numKept = sKept;
+        g_kept[0] = sk0;
+        check(far_ && near_ && rest && player && sizes);
+        run1(21, true);
+        PreCall(other, 2, nullptr);  // the finder of another map widget: its own icons (none wait)
+        check(g_numPend == 1 && t_loops == 0);
+        replay(true);
+    }
+    // 9: in between, outside any run: a clear drops the list unseen; a size pass waits with its list; another list runs after it
+    run1(21, true);
+    ClearHook(map);
+    const bool dropped = t_loops == 0 && t_clears == 1 && t_frees == 2 && g_numPend == 0;
+    c = replay(false);
+    const bool none9 = c.waiting == 0 && c.early == 0 && t_loops == 0;
+    run1(21, true);
+    SizeHook(map);
+    const bool sized = t_sizes == 0 && g_numPend == 1;
+    replay(false);
+    const bool sizedThen = t_loops == 1 && t_sizes == 1;
+    run1(21, true);
+    LoopHook(map, &p2, 0);
+    const bool second = t_loops == 2 && t_loopN == 3 && g_numPend == 0;
+    c = replay(false);
+    check(dropped && none9 && sized && sizedThen && second && c.early == 1 && c.earlyWhy == kWhyWork && t_loops == 2);
+    // 10: MapPopupSpread switched off in between: the next hook builds the list first; with no hook, the frame's end does
+    run1(21, true);
+    g_mode.store(0);
+    PreCall(map, 2, nullptr);
+    c = MapPopupSpreadCarryEnd(false);
+    check(t_loops == 1 && g_numPend == 0 && c.early == 1 && c.earlyWhy == kWhySafety);
+    // 11: the map widget goes away in between (garbage, another object at its index, a new serial number): the list is let go,
+    // nothing is built; a widget that is not in the array at all is never made to wait
+    {
+        alignas(16) static uint8_t arr[0x40], items[4 * 24];
+        static uint8_t* chunks[1];
+        auto world = [&] {
+            memset(arr, 0, sizeof arr);
+            memset(items, 0, sizeof items);
+            chunks[0] = items;
+            const void* q = chunks;
+            memcpy(arr + 0x10, &q, 8);
+            const int num = 4, serial = 77;
+            memcpy(arr + 0x24, &num, 4);
+            q = self;
+            memcpy(items + 2 * 24, &q, 8);
+            memcpy(items + 2 * 24 + 16, &serial, 4);
+        };
+        auto scene = [&](void (*edit)(uint8_t*), bool inArray = true) {
+            reset(21);
+            world();
+            const int index = inArray ? 2 : 3;
+            memcpy(self + 0xC, &index, 4);
+            MapPopupSpreadPairing(true);
+            LoopHook(map, &p1, 0);
+            MapPopupSpreadCarryArm(arr);
+            MapPopupSpreadPairing(false);
+            const bool waits11 = g_numPend == 1;
+            if (edit) edit(items + 2 * 24);
+            MapPopupSpreadCarryEnd(false);
+            MapPopupSpreadPairing(true);
+            MapPopupSpreadPairing(false);
+            const int gone = MapPopupSpreadCarryEnd(false).gone;
+            return (waits11 ? 100 : 0) + t_loops * 10 + gone;
+        };
+        const bool alive = scene(nullptr) == 110;
+        const bool garbage = scene([](uint8_t* it) { const int f = 1 << 21; memcpy(it + 8, &f, 4); }) == 101 && t_frees == 2;
+        const bool reused = scene([](uint8_t* it) { memset(it, 0, 8); }) == 101;
+        const bool serial = scene([](uint8_t* it) { const int v = 78; memcpy(it + 16, &v, 4); }) == 101;
+        const bool notIn = scene(nullptr, false) == 10;
+        check(alive && garbage && reused && serial && notIn);
+    }
+    // 12: two map widgets with a list each: both wait; a reader on either builds both, in order; the replay's push replaces its own
+    // widget's list only, the other one's is built at that run's end
+    auto two = [&] {
+        reset(21);
+        memcpy(other + kOffZoom, &zoom, 4);
+        MapPopupSpreadPairing(true);
+        LoopHook(map, &p1, 0);
+        LoopHook(other, &p2, 0);
+        MapPopupSpreadCarryArm(nullptr);
+        MapPopupSpreadPairing(false);
+        return g_numPend == 2 && t_loops == 0;
+    };
+    const bool wait12 = two();
+    PreCall(other, 7, nullptr);
+    const bool both12 = t_loops == 2 && t_loopN == 3 && g_numPend == 0 && g_carry.early == 2;
+    replay(false);
+    const bool again12 = two();
+    c = replay(true);
+    check(wait12 && both12 && again12 && c.waiting == 2 && c.early == 0 && t_loops == 2 && t_frees == 2 + 3 + 3 && g_numPend == 0);
+    g_numPend = 0;
+    g_numWs = 0;
+    g_carry = Carry{};
+    g_window = false;
+    g_mode.store(sm);
+    g_numPe = snp;
+    g_mapIdEnd = sIdEnd;
+    g_installed = si;
+    g_testGt = g_testAnyCaller = false;
+    g_origClear = scl;
+    g_origLoop = sl;
+    g_origSize = ss;
+    g_free = sf;
+    g_copyEntry = sc;
+    g_origPe = spe;
+    g_hit = sh;
+    g_st = sst;
+    g_work = sw;
+    g_rs = srs;
+    g_nameDesiredFocus = sn[0];
+    g_nameInputMethod = sn[1];
+    g_nameUbergraph = sn[2];
+    g_nameMapClass = sn[3];
+    g_nameMouseMove = sn[4];
+    g_nameFilterFocus = sn[5];
+    g_nameNotEqualBool = sn[6];
+    g_nameGetSubsystem = sn[7];
+    g_nameNavigate = sn[8];
+    return fail;
+}
+// The distance rule (CarryFinderMisses) against the game's own helper (exe+0x4917D90, its code copied next to the exe with its six
+// calls redirected to fakes) on random maps: where the rule says "no icon", the helper must say so too. Bit 1: no copy; 2: the rule
+// passed a marker the helper finds; 4: the rule refuses far markers; 8: too few of each kind.
+namespace {
+double t_anchor[2] = {};
+const void* FakeStaticClass() { return t_anchor; }
+bool FakeIsA(const void*, const void*) { return true; }
+const double* FakeAnchors(const void*, double* out)
+{
+    out[0] = t_anchor[0], out[1] = t_anchor[1];
+    return out;
+}
+}  // namespace
+int MapSpreadTestFinderRule(const GameModule& game)
+{
+    Sites s;
+    HitFns h;
+    if (!Discover(game, &s) || !FindHitFns(game, s.entries[0], &h)) return 1;
+    const uint8_t* const src = RipTarget(const_cast<uint8_t*>(s.entries[0]) + 0x33, 1, 5);
+    constexpr size_t kLen = 0x214, kThunks = 0x220;
+    uint8_t* const code = AllocNearGame(0x280);
+    if (!code || src[kLen - 1] != 0xC3) return 1;
+    memcpy(code, src, kLen);
+    const struct { size_t at; void* fn; } calls[6] = {
+        {0x32, reinterpret_cast<void*>(&FakeStaticClass)}, {0x3E, reinterpret_cast<void*>(&FakeIsA)}, {0x93, reinterpret_cast<void*>(&FakeAnchors)},
+        {0xC3, reinterpret_cast<void*>(&FakeGeometry)}, {0xED, reinterpret_cast<void*>(&FakeSlotPos)}, {0xFD, reinterpret_cast<void*>(&FakeToMap)}};
+    for (int i = 0; i < 6; ++i) {
+        uint8_t* const th = code + kThunks + i * 12;  // mov rax, fn; jmp rax
+        th[0] = 0x48, th[1] = 0xB8, th[10] = 0xFF, th[11] = 0xE0;
+        memcpy(th + 2, &calls[i].fn, 8);
+        if (code[calls[i].at] != 0xE8) return 1;
+        const int32_t rel = static_cast<int32_t>(th - (code + calls[i].at + 5));
+        memcpy(code + calls[i].at + 1, &rel, 4);
+    }
+    for (const size_t d : {0x11E, 0x16D, 0x186}) {  // 0.5 and the sign mask, by rip
+        int32_t rel;
+        memcpy(&rel, code + d, 4);
+        const int64_t moved = rel + (src - code);
+        if (moved != static_cast<int32_t>(moved)) return 1;
+        rel = static_cast<int32_t>(moved);
+        memcpy(code + d, &rel, 4);
+    }
+    DWORD old;
+    if (!VirtualProtect(code, 0x280, PAGE_EXECUTE_READ, &old)) return 1;
+    FlushInstructionCache(GetCurrentProcess(), code, 0x280);
+    const auto helper = reinterpret_cast<bool (*)(const void*, const void*, float*)>(code);
+    const HitFns sh = g_hit;
+    const int snk = g_numKept, sNum = g_numPend;
+    const Kept sk0 = g_kept[0];
+    const Pending sp0 = g_pend[0];
+    uint8_t* const sArr = g_objArray;
+    alignas(16) static uint8_t map[0x700], icon[0x100], slot[0x40], arr[0x40], item[2 * 24], e[0x50];  // zero: called once
+    static uint8_t* chunk[1];
+    auto put = [](uint8_t* at, const void* v) { memcpy(at, &v, 8); };
+    auto putF = [](uint8_t* at, float v) { memcpy(at, &v, 4); };
+    put(icon + 0x30, slot);
+    put(map + kOffCursorSlot, slot);
+    chunk[0] = item;  // the icon is also the one kept icon, so that its size counts
+    put(arr + 0x10, chunk);
+    const int two = 2, one = 1;
+    memcpy(arr + 0x24, &two, 4);
+    put(item + 24, icon);
+    memcpy(icon + 0xC, &one, 4);
+    g_objArray = arr;
+    g_numKept = 1;
+    g_kept[0].obj = icon;
+    g_hit = HitFns{&FakeGeometry, &FakeSlotPos, &FakeToMap};
+    g_pend[0] = Pending{};
+    g_pend[0].self = map;
+    g_pend[0].list = TArr{e, 1, 1};
+    g_numPend = 1;
+    e[0x30] = 1;
+    uint64_t seed = 0x2545F4914F6CDD1Dull;
+    auto rnd = [&](double lo, double hi) {
+        seed ^= seed << 13, seed ^= seed >> 7, seed ^= seed << 17;
+        return lo + (hi - lo) * (static_cast<double>(seed >> 11) / 9007199254740992.0);
+    };
+    int fail = 0, passes = 0, hits = 0, edge = 0;
+    for (int k = 0; k < 200000; ++k) {
+        const double size[2] = {rnd(500, 9000), rnd(500, 9000)}, at[2] = {rnd(0, size[0]), rnd(0, size[1])};
+        const float zoom = static_cast<float>(rnd(0.2, 4)), radius = static_cast<float>(rnd(0, 40));
+        memcpy(map + kOffMapSize, size, 16);
+        putF(map + kOffZoom, zoom);
+        putF(map + kOffCursorRadius, radius);
+        memcpy(e, at, 16);
+        for (int a = 0; a < 2; ++a) {
+            t_anchor[a] = at[a] / size[a];  // UpdateOrCreateMapIcon's SetAnchors
+            t_iconSize[a] = k & 1 ? static_cast<float>(rnd(0, 80)) : 0.0f;
+            // most cursors close to the limit, some anywhere
+            const double lim = t_iconSize[a] * 0.5 + radius, side = rnd(-1, 1) < 0 ? -1.0 : 1.0;
+            t_cursor[a] = at[a] * zoom + (k % 5 ? side * rnd(0, lim + 3) : rnd(-3000, 3000));
+        }
+        float dist = 0;
+        const bool hit = helper(map, icon, &dist), pass = CarryFinderMisses(map);
+        double over = 0;
+        for (int a = 0; a < 2; ++a) {
+            const double d = t_cursor[a] - at[a] * zoom, o = (d < 0 ? -d : d) - (t_iconSize[a] * 0.5 + radius);
+            if (o > over) over = o;
+        }
+        if (pass && hit) fail |= 2;
+        if (!pass && over > 1.01) fail |= 4;
+        if (pass) ++passes;
+        if (hit) ++hits;
+        if (!pass && !hit) ++edge;
+    }
+    if (passes < 20000 || hits < 20000 || edge < 100) fail |= 8;
+    if (fail) printf("    finder rule: let through %d, helper hits %d, built although no hit %d\n", passes, hits, edge);
+    g_pend[0] = sp0;
+    g_numPend = sNum;
+    g_kept[0] = sk0;
+    g_numKept = snk;
+    g_objArray = sArr;
+    g_hit = sh;
+    return fail;
+}
+bool MapSpreadTestHitFns(const GameModule& game, uint32_t rva[3])  // self-test: the finder's helper on the mapped exe
+{
+    Sites s;
+    HitFns h;
+    if (!Discover(game, &s) || !FindHitFns(game, s.entries[0], &h)) return false;
+    rva[0] = static_cast<uint32_t>(reinterpret_cast<const uint8_t*>(h.cachedGeometry) - game.base);
+    rva[1] = static_cast<uint32_t>(reinterpret_cast<const uint8_t*>(h.slotPosition) - game.base);
+    rva[2] = static_cast<uint32_t>(reinterpret_cast<const uint8_t*>(h.toMap) - game.base);
+    return true;
+}
+
+// Self-test seam for the pacing simulator (selftest_mapopensplit.h): a fake map widget whose lists call back when they are built.
+namespace {
+void (*t_builtCb)(int entries) = nullptr;
+alignas(16) uint8_t t_pcMap[0x700];
+alignas(16) uint8_t t_pcList[4 * 0x50];
+struct PcSaved {
+    LoopFn loop;
+    SizeFn size;
+    ClearFn clear;
+    FreeFn free;
+    CopyFn copy;
+    int mode;
+    bool installed;
+    Stats st;
+    ReuseStats rs;
+    MapIconWork work;
+} t_pcSaved;
+void PcLoop(uint8_t*, TArr* a, uint8_t)
+{
+    if (t_builtCb) t_builtCb(a->num);
+}
+}  // namespace
+void MapSpreadTestBegin(void (*built)(int entries))
+{
+    t_pcSaved = PcSaved{g_origLoop, g_origSize, g_origClear, g_free, g_copyEntry, g_mode.load(), g_installed, g_st, g_rs, g_work};
+    g_origLoop = &PcLoop;
+    g_origSize = [](uint8_t*) {};
+    g_origClear = [](uint8_t*) {};
+    g_free = [](void*) {};
+    g_copyEntry = &FakeCopy;
+    g_testGt = g_testAnyCaller = g_installed = true;
+    memset(t_pcMap, 0, sizeof t_pcMap);
+    t_builtCb = built;
+    g_numWs = 0;
+    g_carry = Carry{};
+    g_mode.store(17);  // drop + once (no reuse: the fake map has no icons to compare)
+}
+void MapSpreadTestList(int entries)
+{
+    TArr a{t_pcList, entries, entries};
+    LoopHook(t_pcMap, &a, 0);
+}
+void MapSpreadTestClear() { ClearHook(t_pcMap); }
+void MapSpreadTestReader(int id) { PreCall(t_pcMap, id, nullptr); }
+int MapSpreadTestPending() { return g_numPend; }
+void MapSpreadTestEnd()
+{
+    g_numPend = 0;
+    g_numWs = 0;
+    g_window = false;
+    g_carry = Carry{};
+    g_testGt = g_testAnyCaller = false;
+    t_builtCb = nullptr;
+    g_origLoop = t_pcSaved.loop;
+    g_origSize = t_pcSaved.size;
+    g_origClear = t_pcSaved.clear;
+    g_free = t_pcSaved.free;
+    g_copyEntry = t_pcSaved.copy;
+    g_mode.store(t_pcSaved.mode);
+    g_installed = t_pcSaved.installed;
+    g_st = t_pcSaved.st;
+    g_rs = t_pcSaved.rs;
+    g_work = t_pcSaved.work;
 }
 
 // ---- MapIconKeep self-test ----
@@ -3302,14 +6037,83 @@ uint8_t* MapIconKeepTestAddFind(const GameModule& game, uint8_t* createSite, int
 }
 
 // keep at close (only from the close's return address, only never-hovered icons of the map's class, only with the name kept),
-// hand-out by name and kind into the new map's tree (delegates emptied, root removed), leftovers dropped after the build,
-// everything dropped after a loading screen; returns a bit per failed check
-int MapIconKeepTestLogic()
+// mapbuild13 (L2): the property-offset cache on fake keys against a plain list of the same entries: the same name on two classes
+// at different offsets, keys that land on the same slot, a full table (no store, the walk's answer every time), null keys never
+// stored; the real table is saved and put back. Returns a bit per failed check.
+int MapIconKeepPropCacheTest()
 {
     int fail = 0, bit = 1;
     auto check = [&](bool c) {
         if (!c) fail |= bit;
         bit <<= 1;
+    };
+    static PropKey saved[kPropSlots];
+    memcpy(saved, g_props, sizeof g_props);
+    const int savedN = g_numProps;
+    memset(g_props, 0, sizeof g_props);
+    g_numProps = 0;
+    static const char kA[] = "WidgetTree", kB[] = "Slots", kC[] = "Content";
+    const char* const names[3] = {kA, kB, kC};
+    static uint8_t classes[700][16];
+    struct Ref {
+        const void* cls;
+        const char* name;
+        int off, size;
+    };
+    static Ref ref[2100];
+    int nref = 0;
+    // 1: same name, two classes, other offsets; 2: found again with its size
+    int slot = -1;
+    check(!PropCacheFind(classes[0], kA, &slot) && slot >= 0 && PropCacheAdd(slot, classes[0], kA, 0x100, 8));
+    check(!PropCacheFind(classes[1], kA, &slot) && slot >= 0 && PropCacheAdd(slot, classes[1], kA, 0x228, 8));
+    const PropKey* k0 = PropCacheFind(classes[0], kA, &slot);
+    const PropKey* k1 = PropCacheFind(classes[1], kA, &slot);
+    check(k0 && k1 && k0->off == 0x100 && k1->off == 0x228 && k0->size == 8);
+    // 3: a "not found" entry (-1) is cached as such
+    check(!PropCacheFind(classes[0], kB, &slot) && PropCacheAdd(slot, classes[0], kB, -1, 0));
+    const PropKey* kn = PropCacheFind(classes[0], kB, &slot);
+    check(kn && kn->off == -1);
+    ref[nref++] = {classes[0], kA, 0x100, 8};
+    ref[nref++] = {classes[1], kA, 0x228, 8};
+    ref[nref++] = {classes[0], kB, -1, 0};
+    // 4: fill up to the cap with keys spread and colliding (adjacent class addresses, three names), all found with their values
+    bool allAdded = true;
+    for (int c = 0; c < 700 && g_numProps < kPropMax; ++c)
+        for (int n = 0; n < 3 && g_numProps < kPropMax; ++n) {
+            if (PropCacheFind(classes[c], names[n], &slot)) continue;
+            const int off = 0x30 + c * 8 + n, size = 4 + n;
+            if (!PropCacheAdd(slot, classes[c], names[n], off, size)) allAdded = false;
+            ref[nref++] = {classes[c], names[n], off, size};
+        }
+    check(allAdded && g_numProps == kPropMax);
+    bool same = true;
+    for (int r = 0; r < nref; ++r) {
+        const PropKey* const k = PropCacheFind(ref[r].cls, ref[r].name, &slot);
+        if (!k || k->off != ref[r].off || k->size != ref[r].size) same = false;
+    }
+    check(same);
+    // 5: full: a new key is not found and gets no slot (PropOff then walks the class every time, as the old full list did)
+    static uint8_t extra[16];
+    check(!PropCacheFind(extra, kA, &slot) && slot == -1 && !PropCacheAdd(slot, extra, kA, 1, 1));
+    // 6: null class or name: never found, never stored
+    check(!PropCacheFind(nullptr, kA, &slot) && slot == -1 && !PropCacheFind(classes[0], nullptr, &slot) && slot == -1);
+    // 7: a slot already taken is not overwritten
+    int taken = -1;
+    for (int i = 0; i < kPropSlots && taken < 0; ++i)
+        if (g_props[i].cls) taken = i;
+    check(taken >= 0 && !PropCacheAdd(taken, extra, kA, 1, 1));
+    memcpy(g_props, saved, sizeof g_props);
+    g_numProps = savedN;
+    return fail;
+}
+// hand-out by name and kind into the new map's tree (delegates emptied, root removed), leftovers dropped after the build,
+// everything dropped after a loading screen; returns a bit per failed check
+int MapIconKeepTestLogic()
+{
+    int fail = 0, checks = 0;  // the number of the first failed check (from 1): more checks than bits
+    auto check = [&](bool c) {
+        ++checks;
+        if (!c && !fail) fail = checks;
     };
     const ClearFn scl = g_origClear;
     const LoopFn srl = g_realLoop;
@@ -3418,6 +6222,155 @@ int MapIconKeepTestLogic()
     check(t_kgot[0] == objs[0] && t_kgot[1] == t_kfresh[0] && t_kcreates == 1 && !rooted(0) && !rooted(2) && g_numKept == 0 &&
           PtrField(objs[0], kObjOuter) == tree && *reinterpret_cast<int32_t*>(objs[0] + 0x60 + 8) == 0 &&
           *reinterpret_cast<int32_t*>(objs[0] + 0x80 + 8) == 0);
+    // 3b: MapIconKeepInOpen: a clear while the map is open (not the close's call): off = the game's clear alone; on = its icons kept and
+    // handed back to the list that follows, not counted as a close; never inside a list being built
+    {
+        icon(0, 11, 2);
+        setupMap(self, 1);
+        put(0, 0);
+        t_knwant = 0;
+        KeepLoop(self, &arr, 1);
+        const bool sopen = g_keepInOpen.load();
+        g_keepInOpen = false;
+        t_clears = 0;
+        RunClear(self);
+        check(t_clears == 1 && g_numKept == 0 && !rooted(0));
+        g_keepInOpen = true;
+        RunClear(self);
+        check(t_clears == 2 && g_numKept == 0);  // without the Slate part (mode 1): the game's clear
+        const int m0 = g_keepMode.load();
+        const bool sSlate = g_slateReady, sAdd = g_addReady;
+        auto* const sWhy = g_testSlateWhy;
+        g_keepMode.store(5);
+        g_slateReady = g_addReady = true;
+        g_testSlateWhy = &FakeWhy;
+        t_knoSlate = objs[0];  // kept without its Slate (case 12 covers that part)
+        const uint64_t c0 = g_ks.closes, o0 = g_ks.inOpen;
+        g_listFlag = 1;
+        check(!KeepInOpen(self) && t_clears == 2);
+        g_listFlag = -1;
+        RunClear(self);
+        check(t_clears == 3 && g_numKept == 1 && rooted(0) && g_ks.closes == c0 && g_ks.inOpen == o0 + 1);
+        setupMap(self, 0);
+        t_kwant[0] = 11;
+        t_knwant = 1;
+        t_kcreates = 0;
+        KeepLoop(self, &arr, 1);
+        check(t_kgot[0] == objs[0] && t_kcreates == 0 && g_numKept == 0 && !rooted(0));
+        // S2-1 A: clear (2 icons kept), the same frame's second clear finds the map empty, then the list: both taken back. Through
+        // ClearHook's own path (ClearHookAt with another return address than the close's)
+        auto listed = [&](uint8_t* m, int kind) {  // a map of this kind with icons 0 and 2 (names 11, 13)
+            icon(0, 11, 2), icon(2, 13, 2);
+            setupMap(m, 2);
+            put(0, 0), put(1, 2);
+            t_knwant = 0;
+            KeepLoop(m, &arr, static_cast<uint8_t>(kind));
+        };
+        auto list2 = [&](uint8_t* m, int kind, uint32_t a, uint32_t b) {
+            t_kwant[0] = a, t_kwant[1] = b;
+            t_knwant = 2;
+            t_kcreates = 0;
+            KeepLoop(m, &arr, static_cast<uint8_t>(kind));
+        };
+        const int smode2 = g_mode.load();
+        const uint8_t* const other = retMark + 1;
+        const int sws = g_numWs;
+        g_mode = 1;  // without its bit 4: no clear is held (that part has its own tests)
+        g_testSlateWhy = [](void*) { return static_cast<int>(kSlateHover); };  // no held Slate here (case 12 covers it)
+        g_ks = KeepStats{};
+        listed(self, 1);
+        t_clears = 0;
+        ClearHookAt(self, other);
+        check(t_clears == 1 && g_numKept == 2 && g_ks.inOpen == 1);
+        setupMap(self, 0);
+        ClearHookAt(self, other);
+        RunClear(self);
+        check(t_clears == 3 && g_numKept == 2 && rooted(0) && rooted(2) && g_ks.inOpen == 1 && g_ks.inOpenEmpty == 2);
+        list2(self, 1, 11, 13);
+        check(t_kgot[0] == objs[0] && t_kgot[1] == objs[2] && t_kcreates == 0 && g_numKept == 0 && g_ks.inOpenHanded == 2 && g_ks.inOpenGone == 0);
+        // a different second list: 13 is not asked for, 14 is new; the key off between the clear and the list changes nothing
+        listed(self, 1);
+        RunClear(self);
+        g_keepInOpen = false;
+        setupMap(self, 0);
+        list2(self, 1, 14, 11);
+        check(t_kgot[0] == t_kfresh[0] && t_kgot[1] == objs[0] && t_kcreates == 1 && g_numKept == 0 && !rooted(2) && g_ks.inOpenLeft == 1 &&
+              g_ks.inOpenGone == 0);
+        g_keepInOpen = true;
+        // the map closes between the clear and its list: the icons stay for the next open, which takes them
+        listed(self, 1);
+        RunClear(self);
+        setupMap(self, 0);
+        check(KeepAtClose(self, retMark) && g_numKept == 2 && rooted(0) && g_ks.inOpenCarried == 2 && FlagOf(self) == -1);
+        setupMap(self2, 0);
+        list2(self2, 1, 11, 13);
+        check(t_kgot[0] == objs[0] && t_kgot[1] == objs[2] && g_numKept == 0 && g_ks.inOpenGone == 0);
+        // S2-1 B: a closed map's address used again by a new map: its first clear (empty or not) has no kind, the last close's set stays
+        listed(self, 0);
+        check(KeepAtClose(self, retMark) && g_numKept == 2 && FlagOf(self) == -1);
+        setupMap(self, 0);
+        RunClear(self);
+        check(g_numKept == 2 && rooted(0) && rooted(2) && !KeepAtClose(self, retMark) && g_numKept == 2);
+        list2(self, 0, 11, 13);
+        check(t_kgot[0] == objs[0] && t_kgot[1] == objs[2] && t_kcreates == 0 && g_numKept == 0);
+        // both kinds kept side by side: the local map's double clear leaves the world map's set alone
+        listed(self, 0);
+        KeepAtClose(self, retMark);
+        icon(1, 12, 2);
+        setupMap(self2, 1);
+        put(0, 1);
+        t_knwant = 0;
+        KeepLoop(self2, &arr, 1);
+        RunClear(self2);
+        setupMap(self2, 0);
+        RunClear(self2);
+        check(g_numKept == 3);
+        t_kwant[0] = 12;
+        t_knwant = 1;
+        KeepLoop(self2, &arr, 1);
+        check(t_kgot[0] == objs[1] && g_numKept == 2 && rooted(0) && rooted(2));
+        while (g_numKept) DropAt(g_numKept - 1);
+        // a list built in parts (MapHiddenListLater) had taken one of the two kept icons when the map closed: the other one stays too, and
+        // the next open takes both
+        listed(self, 0);
+        KeepAtClose(self, retMark);
+        setupMap(self2, 0);
+        t_kwant[0] = 11;
+        t_knwant = 1;
+        t_kcreates = 0;
+        g_listMore = true;
+        KeepLoop(self2, &arr, 0);
+        g_listMore = false;
+        const bool one = t_kgot[0] == objs[0] && t_kcreates == 0 && g_numKept == 1 && rooted(2);
+        setupMap(self2, 1);
+        put(0, 0);
+        g_later = Later{};
+        g_later.on = true;
+        g_later.p.self = self2;
+        g_later.done = 1;
+        const LaterStats sls = g_ls;
+        ClearHookAt(self2, retMark);
+        g_ls = sls;
+        check(one && !g_later.on && !g_clearPartial && g_numKept == 2 && rooted(0) && rooted(2));
+        setupMap(self, 0);
+        list2(self, 0, 11, 13);
+        check(t_kgot[0] == objs[0] && t_kgot[1] == objs[2] && t_kcreates == 0 && g_numKept == 0);
+        // forgetting one widget keeps the others' kinds, with no older entry of the same widget left behind
+        memset(g_selfFlag, 0, sizeof g_selfFlag);
+        NoteFlag(self, 1), NoteFlag(self2, 0), NoteFlag(cls, 1);
+        ForgetFlag(self);
+        NoteFlag(cls, 0);
+        ForgetFlag(self2);
+        check(FlagOf(self) == -1 && FlagOf(self2) == -1 && FlagOf(cls) == 0 && !g_selfFlag[1].self);
+        memset(g_selfFlag, 0, sizeof g_selfFlag);
+        g_mode = smode2;
+        g_numWs = sws;
+        g_keepMode.store(m0);
+        g_slateReady = sSlate, g_addReady = sAdd;
+        g_testSlateWhy = sWhy;
+        t_knoSlate = nullptr;
+        g_keepInOpen = sopen;
+    }
     // 4: another kind's build gets nothing (world map vs local map)
     icon(0, 11, 2);
     put(0, 0);
@@ -3473,11 +6426,13 @@ int MapIconKeepTestLogic()
     icon(0, 11, 2), icon(1, 12, 2);
     setupMap(self, 1);
     put(0, 0);
+    t_knwant = 0;
     KeepLoop(self, &arr, 1);
+    KeepLoop(self2, &arr, 1);
     KeepAtClose(self, retMark);
-    setupMap(self, 1);
+    setupMap(self2, 1);
     put(0, 1);
-    check(KeepAtClose(self, retMark) && g_numKept == 1 && g_kept[0].obj == objs[1] && !rooted(0) && rooted(1));
+    check(KeepAtClose(self2, retMark) && g_numKept == 1 && g_kept[0].obj == objs[1] && !rooted(0) && rooted(1));
     // 10: hand-out with a failing Rename: unrooted, the game creates; a name taken in the new tree: back out, unrooted, created
     t_kwant[0] = NameOf(objs[1]).index;
     t_knwant = 1;
@@ -3706,6 +6661,27 @@ int MapIconKeepTestLogic()
     icon(0, 11, 2);
     check(!KeepAtClose(self, retMark));
     while (g_numKept) DropAt(g_numKept - 1);
+    // 14 (#84, MikalaiKryvusha): on -> off -> (a setting changes) -> on. Switched off at a frame end the class templates go and
+    // icons made while off note none; switched on again, nothing is reused until the first icon the game makes of the class
+    // notes its template anew
+    {
+        g_keepWant.store(-1);
+        g_keepMode.store(21);
+        CreateIconHook(self, cls, 99);
+        const bool notedOn = FreshOf(cls) != nullptr;
+        g_keepWant.store(0);
+        KeepFrameEnd();
+        const bool goneAtOff = FreshOf(cls) == nullptr && g_keepMode.load() == 0;
+        CreateIconHook(self, cls, 99);
+        const bool noneWhileOff = FreshOf(cls) == nullptr;
+        g_keepWant.store(21);
+        KeepFrameEnd();
+        const bool noneAtOn = FreshOf(cls) == nullptr && g_keepMode.load() == 21;
+        CreateIconHook(self, cls, 99);
+        check(notedOn && goneAtOff && noneWhileOff && noneAtOn && FreshOf(cls) != nullptr);
+        g_keepMode.store(0);
+        g_keepWant.store(-1);
+    }
     g_origClear = scl, g_realLoop = srl, g_rename = srn, g_origCreate = scr, g_objArray = sarr, g_destructRet = sret;
     g_keepReady = sready, g_fadeCalls = sfade;
     g_keepMode.store(smode);
@@ -3717,6 +6693,1023 @@ int MapIconKeepTestLogic()
     memset(g_selfFlag, 0, sizeof g_selfFlag);
     g_ks = KeepStats{};
     g_testGt = false;
+    return fail;
+}
+
+// ---- mapcold (S-051): MapPlayerTurnReuse, MapHiddenListLater, MapIconAhead on fakes ----
+namespace {
+uint8_t t_cobj[40][0x100];       // the fakes' objects: 0 local player, 1 icon class, 2.. made ahead
+KItem t_citems[64];
+FakeCtrl t_cctrl[40];
+int t_cmade = 0, t_cstock = 0, t_ctakes = 0, t_cgone = 0;
+bool t_ctaken = false, t_cwrongName = false, t_cmakeFails = false, t_cstockOdd = false;
+uint32_t t_cfade = 0;
+void *t_cpc = nullptr, *t_cworld = nullptr;
+int t_chidden = 1;
+const void* t_cself = nullptr;
+uint8_t t_cstockObj[0x100];
+wchar_t t_ctext[160];
+std::vector<uint32_t> t_cstockNames;
+uint32_t ColdFade(bool* hooked)
+{
+    if (hooked) *hooked = true;
+    return t_cfade;
+}
+void ColdDestroy(uint8_t*) { ++t_cgone; }
+void ColdDelete(uint8_t*, uint32_t) {}
+void* t_cvt[2] = {reinterpret_cast<void*>(&ColdDestroy), reinterpret_cast<void*>(&ColdDelete)};
+void* ColdMake(void* outer, void* cls, uint64_t name, void* world, void* lp)
+{
+    if (t_cmakeFails || name || world != t_cworld || lp != t_cobj[0] || 2 + t_cmade >= 40) return nullptr;
+    const int i = 2 + t_cmade++;
+    uint8_t* const o = t_cobj[i];
+    memset(o, 0, 0x100);
+    memcpy(o + kObjIndexOff, &i, 4);
+    memcpy(o + kObjClass, &cls, 8);
+    memcpy(o + kObjOuter, &outer, 8);
+    const NameId n{0x9000u + static_cast<uint32_t>(i), 0};
+    memcpy(o + kObjName, &n, 8);
+    t_citems[i] = KItem{};
+    t_citems[i].object = o;
+    t_citems[i].serial = 500 + i;
+    return o;
+}
+void* ColdTake(void* w, Pin* out)
+{
+    ++t_ctakes;
+    const int i = static_cast<int>((static_cast<uint8_t*>(w) - t_cobj[0]) / 0x100);
+    t_cctrl[i] = FakeCtrl{t_cvt, 1, 1};  // the returned reference; the widget itself holds only a weak one
+    void *so = &t_cctrl[i], *c = &t_cctrl[i];
+    memcpy(static_cast<uint8_t*>(w) + 0xA0, &so, 8);
+    memcpy(static_cast<uint8_t*>(w) + 0xA8, &c, 8);
+    *out = Pin{static_cast<uint8_t*>(so), static_cast<uint8_t*>(c)};
+    return out;
+}
+bool ColdRename(void* obj, const wchar_t* name, void* outer, uint32_t flags)
+{
+    if (flags & 2) return !t_ctaken;
+    if (outer) memcpy(static_cast<uint8_t*>(obj) + kObjOuter, &outer, 8);
+    if (name) {
+        unsigned a = 0, b = 0;
+        swscanf_s(name, L"%u_%u", &a, &b);
+        const NameId n{a, t_cwrongName ? b + 1 : b};
+        memcpy(static_cast<uint8_t*>(obj) + kObjName, &n, 8);
+    }
+    return true;
+}
+void* ColdStock(void*, void* cls, uint64_t name)
+{
+    ++t_cstock;
+    memset(t_cstockObj, 0, sizeof t_cstockObj);
+    memcpy(t_cstockObj + kObjClass, &cls, 8);
+    memcpy(t_cstockObj + kObjName, &name, 8);
+    if (t_cstockOdd) g_ah.tpl.sizes[kNumSlotFields] = 4;  // as if a new icon's first field read another size than the spares'
+    return t_cstockObj;
+}
+int t_csetProps = 0;
+float t_crot = 0;
+void ColdSetProps(void*, const uint8_t* e)
+{
+    ++t_csetProps;
+    memcpy(&t_crot, e + 0x3C, 4);
+}
+}  // namespace
+int MapColdTestLogic()
+{
+    int fail = 0, checks = 0;  // the number of the first failed check (from 1): more checks than bits
+    auto check = [&](bool c) {
+        ++checks;
+        if (!c && !fail) fail = checks;
+    };
+    // ---- MapIconAhead ----
+    const CreateFn scr = g_origCreate;
+    const LoopFn srl = g_realLoop, sol = g_origLoop;
+    const RenameFn srn = g_rename;
+    const SizeFn sos = g_origSize;
+    const ClearFn soc = g_origClear;
+    const FreeFn sfr = g_free;
+    const CopyFn sco = g_copyEntry;
+    const RehashFn srh = g_rehash;
+    const PeFn spe = g_origPe;
+    const AddFn sad = g_origAdd;
+    uint8_t* const sarr = g_objArray;
+    auto* const sfade = g_fadeCalls;
+    const int skm = g_keepMode.load(), sm = g_mode.load(), sgc = g_gcWidgetOff, sIdEnd = g_mapIdEnd, snp = g_numPe, snf = g_numFresh;
+    const bool sslate = g_slateReady, sadd = g_addReady, si = g_installed, sh = g_testHolderOk;
+    auto* const swhy = g_testSlateWhy;
+    auto* const srep = g_testReplay;
+    const int sto = g_testTreeOff, sco2 = g_canvasOff;
+    const Stats sst = g_st;
+    const ReuseStats srs = g_rs;
+    const KeepStats sks = g_ks;
+    const AheadStats sas = g_as;
+    const LaterStats sls = g_ls;
+    const MapIconWork sw = g_work;
+    const uint64_t sfrm = g_frame, sturns = g_turns;
+    const double slater = g_laterScale;
+    static KItem* chunks[1];
+    alignas(16) static uint8_t array[0x40], self[0xC00], other[0xC00], tree[0x40], canvas[0x200], holder[0x40];
+    memset(array, 0, sizeof array);
+    memset(self, 0, sizeof self);
+    memset(other, 0, sizeof other);
+    memset(canvas, 0, sizeof canvas);
+    memset(holder, 0, sizeof holder);
+    memset(t_citems, 0, sizeof t_citems);
+    chunks[0] = t_citems;
+    KItem** cp = chunks;
+    memcpy(array + 0x10, &cp, 8);
+    const int32_t numItems = 64;
+    memcpy(array + 0x24, &numItems, 4);
+    auto reg = [&](uint8_t* o, int32_t i) {
+        memcpy(o + kObjIndexOff, &i, 4);
+        t_citems[i].object = o;
+        t_citems[i].serial = 900 + i;
+        t_citems[i].flags = 0;
+    };
+    memset(t_cobj, 0, sizeof t_cobj);
+    t_cmade = t_cstock = t_ctakes = t_cgone = 0;
+    reg(t_cobj[0], 0), reg(t_cobj[1], 1), reg(self, 60), reg(other, 61);
+    auto ptr = [](uint8_t* at, const void* p) { memcpy(at, &p, 8); };
+    ptr(self + 0x4E8, t_cobj[1]), ptr(self + kObjOuter, holder), ptr(self + 0x48, tree), ptr(self + 0x4D0, canvas);
+    static FakeCtrl canvasCtrl;
+    canvasCtrl = FakeCtrl{t_cvt, 1, 1};
+    g_gcWidgetOff = 0xA0;
+    g_canvasOff = 0x4D0;
+    ptr(canvas + 0x90, &canvasCtrl), ptr(canvas + 0x98, &canvasCtrl);
+    g_objArray = array;
+    g_testGt = true;
+    g_fadeCalls = &ColdFade;
+    g_createInternal = &ColdMake;
+    g_takeWidget = &ColdTake;
+    g_origCreate = &ColdStock;
+    g_rename = &ColdRename;
+    g_realLoop = [](uint8_t* s, TArr*, uint8_t) {
+        for (int i = 0; i < t_knwant; ++i) {
+            t_kgot[i] = CreateIconHook(s, PtrField(s, 0x4E8), t_kwant[i]);
+            AddIconHook(nullptr, t_kgot[i]);
+        }
+    };
+    g_origAdd = [](void*, void*) -> void* { return nullptr; };
+    g_testSlateWhy = [](void*) { return static_cast<int>(kSlateOk); };
+    g_testReplay = [](void*) {};
+    g_testTreeOff = 0x48;
+    g_testHolderOk = true;
+    g_slateReady = g_addReady = true;
+    g_keepMode.store(21);
+    g_numFresh = 0;
+    g_aheadSliceUs = 1000000;
+    g_aheadKey.store(1);
+    static uint8_t pcA[8], pcB[8], worldA[8], worldB[8];
+    t_cpc = pcA, t_cworld = worldA;
+    g_testPc = [](void* lp) -> void* { return lp ? t_cpc : static_cast<void*>(t_cobj[0]); };
+    g_testWorldOf = [](void*) -> void* { return t_cworld; };
+    g_ah = Ahead{};
+    g_as = AheadStats{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ""};
+    t_cfade = 5;
+    g_testDestUp = 0;
+    auto frames = [&](int load, int n) {
+        g_testLoad = load;
+        for (int i = 0; i < n; ++i) AheadFrameEnd(), KeepFrameEnd(), AheadFrameEndLate();
+    };
+    auto name = [](uint32_t a, uint32_t b) {
+        const NameId n{a, b};
+        uint64_t v;
+        memcpy(&v, &n, 8);
+        return v;
+    };
+    auto list = [&](int num, uint8_t flag, int asks) {
+        TArr a{nullptr, num, num};
+        t_knwant = asks;
+        t_cstock = 0;
+        KeepLoop(self, &a, flag);
+    };
+    auto rooted = [&](int i) { return (t_citems[i].flags & kRootBit) != 0; };
+    // 1: a loading screen before any map open makes nothing; a list notes the counts, the class, the player, the holder
+    frames(1, 40), frames(0, 1);
+    check(g_ah.n == 0 && t_cmade == 0 && g_as.refused == 1);
+    for (int i = 0; i < 4; ++i) t_kwant[i] = name(21 + i, i);
+    list(7, 0, 1), list(2, 1, 1);
+    check(g_ah.last[0] == 7 && g_ah.last[1] == 2 && g_ah.cls.obj == t_cobj[1] && g_ah.lp.obj == t_cobj[0] && g_ah.holder == holder && t_cstock == 1);
+    // 2: behind the screen: nothing in the first 30 frames, nothing while the controller is in the old world, then the world list's 7
+    frames(1, 45);
+    const bool waited = g_ah.n == 0 && t_cmade == 0;
+    t_cworld = worldB, t_cpc = pcB;
+    frames(1, 1);
+    check(waited && g_ah.n == 7 && t_cmade == 7 && t_ctakes == 7 && rooted(2) && rooted(8) && t_cctrl[2].shared == 1 && g_ah.done);
+    // 3: the fade comes: they stay. A list of three: the first is the game's own, the next two are spares under the asked names
+    ++t_cfade;
+    frames(1, 1), frames(0, 2);
+    const bool stay = g_ah.n == 7;
+    // MapIconsReady (asked by MapOpenSplit after a loading screen): yes, then one reason at a time
+    g_installed = true;
+    g_mode.store(21), g_laterKey.store(1);
+    int need = 0, have = 0;
+    bool asked = !MapIconsReady(&need, &have) && need == 7 && have == 7;
+    auto refuses = [&](const char* what) {
+        const char* const r = MapIconsReady(&need, &have);
+        return r && strstr(r, what);
+    };
+    auto with = [&](auto& var, auto val, const char* what) {  // what nullptr: still ready
+        const auto was = var;
+        var = val;
+        const bool ok = what ? refuses(what) : !MapIconsReady(&need, &have);
+        var = was;
+        return ok;
+    };
+    g_mode.store(5), asked = asked && refuses("MapPopupSpread"), g_mode.store(21);
+    g_keepMode.store(0), asked = asked && refuses("MapIconKeep"), g_keepMode.store(21);
+    g_aheadKey.store(0), asked = asked && refuses("MapIconAhead"), g_aheadKey.store(1);
+    g_laterKey.store(0), asked = asked && refuses("MapHiddenListLater") && with(g_ah.last[1], 0, nullptr), g_laterKey.store(1);
+    asked = asked && with(g_ah.last[0], 0, "no map opened") && with(g_ah.last[0], 8, nullptr) && with(g_ah.last[0], 9, "too few") &&
+            with(g_ah.stale, true, "no spare") && with(g_ah.inLoad, true, "no spare") && with(g_ah.sp[0].cls, static_cast<void*>(holder), "marker class") &&
+            with(t_cpc, static_cast<void*>(pcA), "controller") && with(t_cworld, static_cast<void*>(worldA), "another world") &&
+            with(t_cfade, t_cfade + 1, "loading screen") && with(g_ah.epoch, g_ah.epoch + 1, "settings") && !MapIconsReady(&need, &have);
+    // mapsplitfirst: bit 2 (L1) the shown page's list, bit 4 (C2) up to four missing; here world 7, local 2, 7 spares
+    {
+        bool sfLoc = false;
+        int sfN = 0;
+        auto sfReady = [&](int sfShown, int sfKey, int sfWorld, int sfLocal, int sfUsed = 0) {
+            const int sfK = g_aheadKey.load(), sfW = g_ah.last[0], sfL = g_ah.last[1];
+            g_aheadKey.store(sfKey), g_ah.last[0] = sfWorld, g_ah.last[1] = sfLocal;
+            int sfH = 0;
+            const char* const sfR = MapIconsReadyFor(sfShown, sfUsed, &sfN, &sfH, &sfLoc);
+            g_aheadKey.store(sfK), g_ah.last[0] = sfW, g_ah.last[1] = sfL;
+            return sfR != nullptr;  // true = refused
+        };
+        const bool sfL1 = sfReady(1, 1, 12, 2) && sfN == 12 && !sfLoc &&    // bit 2 off: the world list's count, as before (too few)
+                        !sfReady(1, 3, 12, 2) && sfN == 2 && sfLoc &&     // local page: the local list's
+                        sfReady(0, 3, 12, 2) && sfN == 12 && !sfLoc &&    // world page: as before
+                        sfReady(-1, 3, 12, 2) && sfN == 12 && !sfLoc &&   // page not known: as before
+                        sfReady(1, 3, 12, 0) && sfN == 12 && !sfLoc &&    // no local list known yet: the world list's
+                        sfReady(1, 3, 12, 9) && !sfReady(1, 3, 12, 9, 2) && // local page: the spares its list took in the open count (S3-1)
+                        sfReady(0, 3, 12, 2, 5);                          // world page: they do not
+        g_laterKey.store(0);
+        const bool sfL1off = sfReady(1, 3, 7, 2) && sfN == 7 && !sfLoc;     // MapHiddenListLater off: as before (refused)
+        g_laterKey.store(1);
+        // review revL2 S2-1: + 4 changes the local page's test only while L2 can act (MapHiddenListLaterPasses: ids known, + 16)
+        g_laterKey.store(5), g_idSetZoom = 143, g_idRequestPos = 138;
+        const bool l2Ready = !sfReady(1, 3, 12, 0) && sfN == 0 && sfLoc && MapHiddenListLaterPasses() &&
+                             MapOpenSplitTestIconUsLoad(0, 7, true) == 3200;  // no local list known: ready, need 0, 8 cold markers
+        const bool l2Known = sfReady(1, 3, 12, 32) && sfN == 32 && sfLoc;     // a local list known: as before (too few)
+        g_idSetZoom = g_idRequestPos = -1;                                    // another game version: the same answers as value 1
+        const bool l2Off = !MapHiddenListLaterPasses() && sfReady(1, 3, 12, 0) && sfN == 12 && !sfLoc &&
+                           MapOpenSplitTestIconUsLoad(0, 7, true) != 3200 && sfReady(1, 3, 12, 32) && sfN == 32 && sfLoc;
+        g_laterKey.store(1);
+        const bool l2As1 = sfReady(1, 3, 12, 0) && sfN == 12 && !sfLoc && sfReady(1, 3, 12, 32) && sfN == 32 && sfLoc;
+        const bool sfL2 = l2Ready && l2Known && l2Off && l2As1;
+        const bool sfC2 = sfReady(0, 1, 9, 2) && !sfReady(0, 5, 11, 2) && sfReady(0, 5, 12, 2) && !sfReady(0, 5, 9, 2);
+        // the spares asked for: the world list's count, + the local list's with bit 2; none while no world list is known
+        const int sfK0 = g_aheadKey.load(), sfW0 = g_ah.last[0];
+        const int sfA1 = AheadWant();
+        g_aheadKey.store(3);
+        const int sfA3 = AheadWant();
+        g_ah.last[0] = 0;
+        const int sfA0 = AheadWant();
+        g_ah.last[0] = sfW0, g_aheadKey.store(sfK0);
+        asked = asked && sfL1 && sfL1off && sfL2 && sfC2 && sfA1 == 7 && sfA3 == 9 && sfA0 == 0;
+    }
+    g_laterKey.store(0);
+    check(asked);
+    g_ah.sp[5].serial = 0;  // noted before its first weak pointer: still the same object, its root goes at the hand-out
+    list(7, 0, 3);
+    uint8_t* const g1 = static_cast<uint8_t*>(t_kgot[1]);
+    check(stay && t_cstock == 1 && t_kgot[0] == t_cstockObj && g_ah.n == 5 && g1 == t_cobj[8] && t_kgot[2] == t_cobj[7] && NameOf(g1).index == 22 &&
+          NameOf(g1).number == 1 && PtrField(g1, kObjOuter) == tree && !rooted(8) && !rooted(7) && rooted(6) && g_as.handed == 2 && g_numPendBuild == 0);
+    // 4: a name taken in the tree: the game makes it, the spare stays; a rename that gives another name: backed out
+    t_ctaken = true;
+    list(7, 0, 2);
+    const bool takenOk = g_ah.n == 5 && t_cstock == 2 && g_as.nameTaken == 1;
+    t_ctaken = false;
+    t_cwrongName = true;
+    list(7, 0, 2);
+    check(takenOk && g_ah.n == 4 && t_cstock == 2 && g_as.nameDiff == 1 && PtrField(t_cobj[6], kObjOuter) == holder && !rooted(6));
+    t_cwrongName = false;
+    // 5: the game's own new icon is not as the spares were made: all stock, the spares go at the frame ends
+    t_cstockOdd = true;
+    list(7, 0, 3);
+    t_cstockOdd = false;
+    const bool refused = t_cstock == 3 && g_ah.stale && g_ah.n == 4;
+    frames(0, 1);
+    check(refused && g_ah.n == 0 && !rooted(2) && g_as.differs == 1);
+    // 6: another controller than the one they were made for
+    frames(1, 31);
+    t_cworld = worldA, t_cpc = pcA;
+    frames(1, 2);
+    ++t_cfade;
+    frames(0, 1);
+    const int had = g_ah.n;
+    t_cpc = pcB;
+    list(7, 0, 3);
+    check(had == 7 && t_cstock == 3 && g_ah.stale);
+    frames(0, 1);
+    // 7: made, then the next loading screen begins: all go in its first frame; the fade before the controller arrives: made in the fade
+    frames(1, 31);
+    t_cworld = worldB;
+    t_cmade = 0;
+    frames(1, 1);
+    const int had2 = g_ah.n;
+    ++t_cfade;
+    frames(0, 1), frames(1, 1);
+    const bool gone = g_ah.n == 0;
+    frames(1, 31);  // (the world is still B: the old one of this screen)
+    ++t_cfade;
+    t_cworld = worldA;
+    frames(1, 2), frames(0, 1);
+    const bool inFade = had2 == 7 && gone && g_ah.n == 7;
+    // a travel inside one world: nothing until its area is in; the freeze ends before the fade: that fade is its own, the next is not
+    frames(1, 1), frames(1, 40);
+    const bool same0 = g_ah.n == 0;
+    g_testDestUp = 1;
+    frames(1, 1);
+    g_testDestUp = 0;
+    frames(0, 3);
+    const bool same1 = g_ah.n == 7 && !AheadCurrent();
+    ++t_cfade;
+    const bool same2 = !AheadCurrent();
+    frames(0, 2);
+    const bool same3 = g_ah.n == 7 && !AheadCurrent();
+    ++t_cfade;
+    const bool same4 = AheadCurrent() != nullptr;
+    frames(0, 1);
+    check(inFade && same0 && same1 && same2 && same3 && same4 && g_ah.n == 0);
+    // 8: the constructor gives nothing: none kept, no second try at this screen; the key off lets them go
+    t_cmade = 0;
+    t_cmakeFails = true;
+    frames(1, 31);
+    t_cworld = worldB;
+    frames(1, 3);
+    t_cmakeFails = false;
+    frames(1, 2);
+    const bool none = g_ah.n == 0 && g_ah.done;
+    ++t_cfade;
+    frames(0, 1);
+    frames(1, 31);
+    t_cworld = worldA;
+    frames(1, 1);
+    ++t_cfade;
+    frames(0, 1);
+    const int had3 = g_ah.n;
+    g_aheadKey.store(0);
+    frames(0, 1);
+    check(none && had3 == 7 && g_ah.n == 0);
+    frames(0, 4);
+    // ---- before the session's first map opening (mapfirst): the count and the spare page stand in for the last list
+    {
+        g_aheadKey.store(1);
+        static uint8_t page[0x200];
+        static void* pageWorld;
+        static bool pageThere;
+        static int counted, countAsked;
+        auto session = [&] {  // a new session: nothing learnt, the title's world
+            while (g_ah.n) AheadDropOne();
+            g_ah = Ahead{};
+            g_as = AheadStats{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ""};
+            memset(t_cobj[2], 0, sizeof t_cobj - 2 * sizeof t_cobj[0]);
+            t_cmade = 0, countAsked = 0, counted = 6, pageThere = true, g_testStock = true;
+            t_cworld = worldA, t_cpc = pcA, pageWorld = worldB;
+        };
+        ptr(page + 0x100, self);
+        g_testFirstPage = [](void** lp, void** w) -> void* { return *lp = t_cobj[0], *w = pageWorld, pageThere ? page : nullptr; };
+        g_testCount = [] { return ++countAsked, counted; };
+        auto load = [&] {  // one loading screen into world B
+            frames(1, 31);
+            t_cworld = worldB, t_cpc = pcB;
+            frames(1, 12);
+            ++t_cfade;
+            frames(0, 1);
+        };
+        // 9: six markers counted, twice the same: six spares; the first opening's list takes them (its first marker is the game's own)
+        session();
+        frames(1, 31);
+        const bool noWorld = g_ah.n == 0 && countAsked == 0;  // the controller is still in the title's world
+        t_cworld = worldB, t_cpc = pcB;
+        frames(1, 3);
+        const bool once = g_ah.n == 0 && countAsked == 1;
+        frames(1, 3);
+        const bool six = g_ah.n == 6 && g_ah.first && countAsked == 2 && g_ah.holder == holder;
+        ++t_cfade;
+        frames(0, 2);
+        g_laterKey.store(1);
+        const bool ready = !MapIconsReady(&need, &have) && need == 6 && have == 6;
+        g_laterKey.store(0);
+        const bool later = refuses("MapHiddenListLater");
+        list(6, 0, 4);
+        check(noWorld && once && six && ready && later && t_cstock == 1 && g_as.handed == 3 && !g_ah.first && g_ah.last[0] == 6);
+        // 10: the list differs from the count: more markers than spares (the rest are the game's), fewer (the rest stay for the next list)
+        session();
+        counted = 2;
+        load();
+        list(4, 0, 4);
+        const bool more = t_cstock == 2 && g_as.handed == 2 && g_ah.n == 0;
+        session();
+        load();
+        list(3, 0, 3);
+        check(more && t_cstock == 1 && g_as.handed == 2 && g_ah.n == 4 && g_ah.last[0] == 3);
+        // 11: a UI mod's map or marker class; no page; nothing known on the map; a count that never settles: nothing is made
+        session();
+        g_testStock = false;
+        load();
+        const bool mod = t_cmade == 0 && strstr(g_as.why, "UI mod") && !g_ah.first;
+        session();
+        pageThere = false;
+        load();
+        const bool noPage = t_cmade == 0 && strstr(g_as.why, "no map page") && g_as.refused == 1;
+        session();
+        counted = 0;
+        load();
+        const bool noPlace = t_cmade == 0 && strstr(g_as.why, "no place");
+        session();
+        g_testCount = [] { return ++countAsked; };
+        load();
+        const bool restless = t_cmade == 0 && strstr(g_as.why, "not settled");
+        g_testCount = [] { return ++countAsked, counted; };
+        list(4, 0, 2);
+        check(mod && noPage && noPlace && restless && t_cstock == 2);
+        // 12: the load is broken off (back to the title without another world): nothing; the next one makes them
+        session();
+        pageThere = false;  // MapPageAhead made no page: the controller never left the old world
+        frames(1, 40), frames(0, 2);
+        const bool aborted = g_ah.n == 0 && t_cmade == 0;
+        pageThere = true;
+        load();
+        const bool again = g_ah.n == 6;
+        // 13: a second load before the first opening: the old spares go, counted anew for the new game
+        counted = 9, pageWorld = worldA;
+        frames(1, 1);
+        const bool went = g_ah.n == 0 && !g_ah.last[0] && !g_ah.first;
+        frames(1, 31);
+        t_cworld = worldA, t_cpc = pcA;
+        frames(1, 12);
+        ++t_cfade;
+        frames(0, 1);
+        check(aborted && again && went && g_ah.n == 9 && g_ah.first && g_ah.world == worldA);
+        // 14: no map opened for half an hour: let go, and not used
+        g_testAgeUs = kFirstKeepUs + 1000000;
+        frames(0, 1);
+        const bool old = g_ah.n == 0 && strstr(g_as.why, "half an hour");
+        g_testAgeUs = 0;
+        list(9, 0, 2);
+        check(old && t_cstock == 2);
+        // 15: the count is stable but too small at first (the save's places come later): the missing markers are made; a last look when
+        // the fade begins; fewer places: none thrown away
+        session();
+        counted = 3;
+        frames(1, 31);
+        t_cworld = worldB, t_cpc = pcB;
+        frames(1, 12);
+        const bool few = g_ah.n == 3 && g_ah.done;
+        counted = 9;
+        frames(1, 5);
+        const bool notYet = g_ah.n == 3;  // read once: not settled
+        frames(1, 6);
+        const bool more9 = g_ah.n == 9 && g_ah.last[0] == 9 && g_ah.changes == 1 && g_ah.done;
+        counted = 12;
+        ++t_cfade;
+        frames(1, 1);
+        const bool atFade = g_ah.n == 12 && g_ah.last[0] == 12;
+        const int asks = countAsked;
+        counted = 14;
+        frames(1, 8), frames(0, 1);
+        check(few && notYet && more9 && atFade && countAsked == asks && g_ah.n == 12);
+        session();
+        load();
+        counted = 4, pageWorld = worldA;  // the next game knows fewer places, and loses one behind its screen
+        frames(1, 31);
+        t_cworld = worldA, t_cpc = pcA;
+        frames(1, 12);
+        counted = 3;
+        frames(1, 12);
+        check(g_ah.n == 4 && g_ah.last[0] == 3 && g_ah.changes == 1);
+        // 16: a marker that cannot be made ends it for this screen, also when the count grows afterwards
+        session();
+        t_cmakeFails = true;
+        frames(1, 31);
+        t_cworld = worldB, t_cpc = pcB;
+        frames(1, 12);
+        t_cmakeFails = false;
+        counted = 9;
+        frames(1, 12);
+        check(g_ah.n == 0 && t_cmade == 0 && g_ah.done);
+        // 17: the count cannot be read at first: asked again at the usual distance, not every frame; readable again = made
+        session();
+        counted = -1;
+        frames(1, 31);
+        t_cworld = worldB, t_cpc = pcB;
+        frames(1, 12);
+        const bool spaced = g_ah.n == 0 && !g_ah.first && countAsked == 3 && g_ah.reads == 3;  // frames 1, 6, 11
+        counted = 6;
+        frames(1, 12);
+        check(spaced && g_ah.n == 6 && g_ah.first && countAsked >= 5);
+        // 18 (mapsplitfirst C2, bit 4): the screen ends before a spare is made: they are made after it only once kFinishCalm frames in a
+        // row had room (none in a frame without room), at once while the screen is still up (its fade to come), never once a map list has
+        // been built since the screen's end (for good); without bit 4 none. The step's time is not tested (wall time: g_finishUs 1 s here).
+        {
+            const uint64_t sfSlice0 = g_aheadSliceUs;
+            g_finishUs = 1000000;
+            auto sfShort = [&](int sfKey, bool fadeFirst) {
+                session();
+                g_aheadKey.store(sfKey);
+                g_aheadSliceUs = 0;  // no time in the screen's slices
+                frames(1, 31);
+                t_cworld = worldB, t_cpc = pcB;
+                frames(1, 12);
+                if (fadeFirst) ++t_cfade;  // else the freeze ends with the screen's fade still to come
+                g_testFinishBusyMs = 21;   // 21 + 2 > 22: no room
+                frames(0, 1);
+                return g_ah.n;
+            };
+            const bool sfNoneAt = sfShort(5, true) == 0 && g_ah.slices > 0 && !g_ah.done && g_ah.last[0] == 6;
+            frames(0, 2);
+            const bool sfNoRoom = g_ah.n == 0;
+            g_testFinishBusyMs = 5;
+            frames(0, kFinishCalm - 1);
+            const bool sfCalm = g_ah.n == 0;  // one calm frame short
+            frames(0, 1);
+            const bool sfFinished = g_ah.n == 6 && g_ah.done && g_ah.made == 6;
+            frames(0, 2);
+            const bool sfOnce = g_ah.n == 6;
+            sfShort(5, true);
+            g_testFinishBusyMs = 5;
+            ++g_listsBuilt;  // a map list since the screen's end: the game made the rest
+            frames(0, kFinishCalm + 1);
+            const bool sfUsed = g_ah.n == 0 && g_ah.done;
+            const bool sfUp = sfShort(5, false) == 6;  // the screen still up: no room test
+            const bool sfOff = sfShort(1, true) == 0;
+            g_testFinishBusyMs = 5;
+            frames(0, kFinishCalm + 2);
+            const bool sfOffNone = g_ah.n == 0;
+            g_testFinishBusyMs = -1, g_aheadSliceUs = sfSlice0, g_finishUs = kFinishUs;
+            g_aheadKey.store(1);
+            check(sfNoneAt && sfNoRoom && sfCalm && sfFinished && sfOnce && sfUsed && sfUp && sfOff && sfOffNone);
+        }
+        g_testFirstPage = nullptr, g_testCount = nullptr, g_testStock = true;
+        g_aheadKey.store(0);
+        frames(0, 4);
+    }
+    g_testLoad = g_testDestUp = -1;
+    g_createInternal = nullptr;
+    g_takeWidget = nullptr;
+    g_testPc = nullptr;
+    g_testWorldOf = nullptr;
+    g_aheadSliceUs = 8000;
+    g_ah = Ahead{};
+    g_as = sas;
+    g_origCreate = scr, g_realLoop = srl, g_rename = srn, g_origAdd = sad, g_fadeCalls = sfade;
+    g_keepMode.store(skm), g_gcWidgetOff = sgc, g_numFresh = snf, g_canvasOff = sco2;
+    g_slateReady = sslate, g_addReady = sadd, g_testHolderOk = sh, g_testSlateWhy = swhy, g_testReplay = srep, g_testTreeOff = sto;
+    g_ks = sks;
+    memset(g_selfFlag, 0, sizeof g_selfFlag);
+
+    // ---- MapHiddenListLater ----
+    g_origClear = &FakeClear, g_origLoop = &FakeLoop, g_origSize = &FakeSize, g_free = &FakeFree, g_copyEntry = &FakeCopy;
+    g_rehash = &FakeRehash;
+    g_origPe = [](void*, void*, void*) {};
+    g_testAnyCaller = true, g_installed = true;
+    g_mapIdEnd = 165;
+    t_cself = self;
+    g_testHidden = [](const void* w) { return w == t_cself ? t_chidden : 0; };  // the other map's page is on screen
+    alignas(16) static uint8_t e1[3 * 0x50];
+    memset(e1, 0, sizeof e1);
+    for (int i = 0; i < 3; ++i) ptr(e1 + i * 0x50 + 0x40, holder), e1[i * 0x50 + 0x30] = static_cast<uint8_t>(i + 1);
+    TArr p1{e1, 3, 3}, p2{e1, 2, 2};
+    g_later = Later{};
+    auto fresh = [&](int mode, int key) {
+        while (g_numPend) {
+            Pending p = TakePend(0);
+            DestroyList(p.list);
+        }
+        memset(self + 0x590, 0, 0x40), memset(other + 0x590, 0, 0x40);
+        t_citems[60].flags = 0;
+        LaterDrop(&g_ls.dropped);
+        g_numWs = g_numPe = 0;
+        g_carry = Carry{};
+        g_mode.store(mode), g_laterKey.store(key);
+        g_frame = 100;
+        g_laterScale = 1, g_testBusyMs = 5, g_testReady = 3;
+        g_ls = LaterStats{};
+        t_chidden = 1;
+        t_loops = t_clears = t_frees = t_loopN = 0;
+    };
+    // the open's first frame: the hidden map's list, then the other map's native and its own list
+    auto open = [&] {
+        MapPopupSpreadPairing(true);
+        ClearHook(self), LoopHook(self, &p1, 1);
+        PreCall(other, 122, nullptr);
+        ClearHook(other), LoopHook(other, &p2, 0);
+        MapPopupSpreadPairing(false);
+        MapPopupSpreadPostTick();
+    };
+    // 9: without the key the other map's native builds the hidden list (the finding); with it only the shown map's list is built
+    fresh(21, 0);
+    open();
+    const int offLoops = t_loops;
+    fresh(21, 1);
+    open();
+    check(offLoops == 2 && t_loops == 1 && t_loopN == 2 && g_later.on && g_ls.held == 1);
+    // 10: not in the next two frames; the third is calm: built once, with its own list. Busy frames: never forced, however long;
+    // the cost counts per entry (three new icons 1.2 ms, ready ones 0.3); a frame end with a spare page made, and the lab's 2: not
+    MapPopupSpreadFrameEnd(101), MapPopupSpreadFrameEnd(102);
+    const bool two = t_loops == 1;
+    MapPopupSpreadFrameEnd(103);
+    const bool calm = t_loops == 2 && t_loopN == 3 && !g_later.on && g_ls.calm == 1 && t_frees == 5;
+    fresh(21, 1);
+    open();
+    g_testBusyMs = 22;
+    for (int f = 101; f < 400; ++f) MapPopupSpreadFrameEnd(f);
+    const bool busy = t_loops == 1 && g_later.on && g_ls.noRoom == 297;
+    g_testBusyMs = 21, g_testReady = 0;
+    MapPopupSpreadFrameEnd(400);
+    const bool cold = t_loops == 1;
+    g_testPageUs = 9000, g_testReady = 3;
+    MapPopupSpreadFrameEnd(401);
+    const bool page = t_loops == 1 && g_ls.pageBuild == 1;
+    g_testPageUs = -1;
+    const MapIconWork before = g_work;
+    MapPopupSpreadFrameEnd(402);
+    const bool ready = t_loops == 2 && g_ls.calm == 1 && g_work.lists == before.lists && g_work.entries == before.entries;
+    fresh(21, 2);
+    open();
+    for (int f = 101; f < 400; ++f) MapPopupSpreadFrameEnd(f);
+    const bool hold = t_loops == 1 && g_later.on;
+    t_chidden = 0;
+    MapPopupSpreadPostTick();
+    check(two && calm && busy && cold && page && ready && hold && t_loops == 2 && g_ls.shown == 1);
+    // 11: its page comes up: built after the actor tick of that frame, before anything is drawn
+    fresh(21, 1);
+    open();
+    t_chidden = 0;
+    MapPopupSpreadPostTick();
+    check(t_loops == 2 && t_loopN == 3 && g_ls.shown == 1);
+    // 12: a native or an event of its own widget: built first; an event of the other one: not
+    fresh(21, 1);
+    open();
+    static uint8_t fnObj[0x100];
+    PeHook(other, fnObj, nullptr);
+    const bool notOther = t_loops == 1;
+    PreCall(self, 113, nullptr);
+    const bool byNative = t_loops == 2 && g_ls.needed == 1;
+    fresh(21, 1);
+    open();
+    PeHook(self, fnObj, nullptr);
+    check(notOther && byNative && t_loops == 2 && g_ls.needed == 1);
+    // 12b (maplocal2): the size pass right after a list set aside waits with it (the world map's list when the local page opens) and
+    // runs after the list with the zoom of then; a second one builds it
+    fresh(21, 1);
+    auto openSized = [&] {
+        MapPopupSpreadPairing(true);
+        ClearHook(self), LoopHook(self, &p1, 0), SizeHook(self);
+        PreCall(other, 122, nullptr);
+        ClearHook(other), LoopHook(other, &p2, 1);
+        MapPopupSpreadPairing(false);
+        MapPopupSpreadPostTick();
+    };
+    const int sizes0 = t_sizes;
+    openSized();
+    const bool sizeWaits = t_loops == 1 && g_later.on && g_later.p.size && t_sizes == sizes0;
+    MapPopupSpreadFrameEnd(101), MapPopupSpreadFrameEnd(102), MapPopupSpreadFrameEnd(103);
+    const bool sizeRan = t_loops == 2 && t_loopN == 3 && t_sizes == sizes0 + 1 && !g_later.on;
+    fresh(21, 1);
+    openSized();
+    SizeHook(self);
+    check(sizeWaits && sizeRan && t_loops == 2 && g_ls.needed == 1 && t_sizes == sizes0 + 3);
+    // 12c: a long list in parts, one per calm frame, in order, the size pass after the last; touched half-way: the rest at once;
+    // cleared half-way: the rest is never built and the game's clear runs
+    {
+        static uint8_t big[60 * 0x50];
+        memset(big, 0, sizeof big);
+        for (int i = 0; i < 60; ++i) ptr(big + i * 0x50 + 0x40, holder), big[i * 0x50 + 0x30] = static_cast<uint8_t>(i + 1);
+        TArr pb{big, 60, 60};
+        auto openBig = [&] {
+            fresh(21, 1);
+            g_testReady = 0;  // 0.4 ms each: ten in one part
+            MapPopupSpreadPairing(true);
+            ClearHook(self), LoopHook(self, &pb, 0), SizeHook(self);
+            MapPopupSpreadPairing(false);
+        };
+        openBig();
+        const int sz = t_sizes;
+        MapPopupSpreadFrameEnd(101), MapPopupSpreadFrameEnd(102);
+        bool parts = true;
+        for (int k = 0; k < 6; ++k) {
+            MapPopupSpreadFrameEnd(103 + k);
+            parts = parts && t_loops == k + 1 && t_loopN == 10 && t_lastType1 == k * 10 + 2 && g_later.on == (k < 5) && t_sizes == sz + (k == 5);
+        }
+        parts = parts && g_ls.parts == 5 && g_ls.calm == 1 && g_ls.entries == 60 && t_frees == 60;
+        openBig();
+        MapPopupSpreadFrameEnd(101), MapPopupSpreadFrameEnd(102), MapPopupSpreadFrameEnd(103);
+        PreCall(self, 113, nullptr);
+        const bool rest = t_loops == 2 && t_loopN == 50 && !g_later.on && g_ls.needed == 1;
+        openBig();
+        MapPopupSpreadFrameEnd(101), MapPopupSpreadFrameEnd(102), MapPopupSpreadFrameEnd(103);
+        const int clears = t_clears;
+        ClearHook(self);
+        check(parts && rest && t_loops == 1 && t_clears == clears + 1 && !g_later.on && g_ls.dropped == 1 && t_frees == 60);
+    }
+    // 12d: MapLocalListOnce: the shown local map's list waits over the other map's calls and events, not over its own, and not past the
+    // run's end; held by the split (carry) it waits for the replay. Without the key the other map's call builds it
+    {
+        auto openLocal = [&](int key, bool carry) {
+            fresh(21, 1);
+            t_chidden = 0;  // self = the local map, on screen
+            g_localOnce.store(key);
+            MapPopupSpreadPairing(true);
+            ClearHook(self), LoopHook(self, &p1, 1);
+            PreCall(other, 122, nullptr);
+            PeHook(other, fnObj, nullptr);
+            const int at = t_loops;
+            if (carry) MapPopupSpreadCarryArm(nullptr);
+            MapPopupSpreadPairing(false);
+            return at;
+        };
+        const bool off = openLocal(0, false) == 1;
+        const bool on = openLocal(1, false) == 0 && t_loops == 1 && t_loopN == 3;
+        const bool held = openLocal(1, true) == 0 && t_loops == 0 && g_numPend == 1;
+        MapPopupSpreadCarryEnd(false);
+        MapPopupSpreadPairing(true);
+        PeHook(self, fnObj, nullptr);
+        const bool own = t_loops == 1 && g_numPend == 0;
+        MapPopupSpreadPairing(false);
+        // centring on the player keeps the icons for the second, equal list if the capture components stand where they stood
+        static uint64_t place;
+        g_testPlace = [] { return place; };
+        g_idPlayerPos = 113, g_idRequestPos = 138;
+        auto centre = [&](int key, uint64_t p, uint64_t first = 7, bool moves = true) {
+            place = first;
+            openLocal(key, false);
+            if (moves) PreCall(self, 113, nullptr), PreCall(self, 138, nullptr);
+            place = p;
+            const WState* const w = Ws(self, false);
+            if (!w || !w->clean || w->moved != moves) return 0;
+            const uint64_t wasOther = g_lo.movedOther;  // the second list through the hook itself, its clear held
+            MapPopupSpreadPairing(true);
+            Ws(self, true)->clearPending = true;
+            LoopHook(self, &p1, 1);
+            MapPopupSpreadPairing(false);
+            return g_lo.movedOther == wasOther ? 2 : 1;
+        };
+        const bool keep = centre(3, 7) == 2 && centre(3, 8) == 1 && centre(1, 7) == 0 && centre(3, 0) == 1 && centre(3, 0, 0) == 1 && centre(3, 7, 0) == 1 &&
+                          centre(3, 8, 7, false) == 1 && centre(3, 7, 7, false) == 2 && centre(3, 0, 0, false) == 2;
+        centre(3, 7);
+        PreCall(self, 143, nullptr);  // another change (zoom): not clean any more
+        const bool zoom = !Ws(self, false)->clean;
+        g_testPlace = nullptr;
+        g_idPlayerPos = g_idRequestPos = -1;
+        g_localOnce.store(0);
+        check(off && on && held && own && keep && zoom);
+    }
+    // 13: cleared before it was built (the close): never built, its copy freed; the widget gone: the same
+    fresh(21, 1);
+    open();
+    ClearHook(self);
+    const bool cleared = t_loops == 1 && !g_later.on && g_ls.dropped == 1 && t_frees == 5;
+    fresh(21, 1);
+    open();
+    t_citems[60].flags = 1 << 29;
+    MapPopupSpreadPostTick();
+    check(cleared && t_loops == 1 && g_ls.gone == 1 && !g_later.on && t_frees == 5);
+    // 14: not set aside: a page on screen or not readable, a widget that had icons before, no bit 16; the key off builds it at once
+    bool stock = true;
+    for (int h = -1; h <= 0; ++h) {
+        fresh(21, 1);
+        t_chidden = h;
+        open();
+        stock = stock && t_loops == 2 && g_ls.held == 0;
+    }
+    fresh(21, 1);
+    MarkBuilt(self, 1);
+    open();
+    stock = stock && g_ls.held == 0 && t_loops == 2;
+    fresh(5, 1);
+    open();
+    stock = stock && g_ls.held == 0 && t_loops == 2;
+    fresh(21, 1);
+    open();
+    g_mode.store(0);
+    PreCall(other, 122, nullptr);
+    check(stock && t_loops == 2 && !g_later.on);
+    // ---- L2 (MapHiddenListLater + 4; firstopen 2026-12-17): SetMapZoom (143) / the position request (138) pass the set-aside list ----
+    {
+        g_idSetZoom = 143, g_idRequestPos = 138;
+        t_traceOnly = self;  // the hidden map's own lists and size passes (the other map's kept list is built when a native of a map runs)
+        const float z0 = 1.5f, z1 = 2.5f, z2 = 3.5f;
+        auto setZoom = [&](float z) { memcpy(self + kOffZoom, &z, 4); };
+        auto zoomIs = [&](float z) { return memcmp(self + kOffZoom, &z, 4) == 0; };
+        auto traced = [&](const char* want, float a, float b, float c) {
+            const float zs[3] = {a, b, c};
+            const int n = static_cast<int>(strlen(want));
+            if (t_traceN != n) return false;
+            for (int k = 0; k < n; ++k)
+                if (t_trace[k] != want[k] || memcmp(&t_traceZ[k], &zs[k], 4) != 0) return false;
+            return true;
+        };
+        // the world list set aside on the local page (its size pass waits with it), the local map's native and list
+        auto aside = [&](int mode, int key, bool sized) {
+            fresh(mode, key);
+            setZoom(z0);
+            MapPopupSpreadPairing(true);
+            ClearHook(self), LoopHook(self, &p1, 0);
+            if (sized) SizeHook(self);
+            PreCall(other, 122, nullptr);
+            ClearHook(other), LoopHook(other, &p2, 1);
+            t_traceN = 0;
+        };
+        auto close = [&] {
+            MapPopupSpreadPairing(false);
+            MapPopupSpreadPostTick();
+        };
+        // 15: the order found (T1/T3): 143, 138, then clear + list + size three times: nothing built in the open, the last list once in a
+        // calm frame (as every later open), the passed list dropped by the clear; stock (mode 0) builds the same last list at the same zoom
+        auto found = [&](int mode, int key) {
+            aside(mode, key, true);
+            PreCall(self, 143, nullptr), PreCall(self, 138, nullptr);
+            for (int k = 0; k < 3; ++k) ClearHook(self), LoopHook(self, &p1, 0), SizeHook(self);
+            close();
+            int lists = 0;
+            for (int k = 0; k < t_traceN; ++k) lists += t_trace[k] == 'L';
+            return lists;
+        };
+        const int stockLoops = found(0, 0);
+        const int stockN = t_loopN, stockT = t_lastType1;
+        const bool stockZ = t_traceN > 0 && t_trace[t_traceN - 1] == 'S' && t_traceZ[t_traceN - 1] == z0;
+        const bool inOpen = found(21, 5) == 0 && g_ls.passed == 2 && g_ls.passDropped == 1 && g_ls.dropped == 3 && g_later.on;
+        MapPopupSpreadFrameEnd(101), MapPopupSpreadFrameEnd(102), MapPopupSpreadFrameEnd(103);
+        check(stockLoops == 3 && stockZ && inOpen && !g_later.on && g_ls.calm == 1 && g_ls.owedBuilt == 0 && t_loopN == stockN &&
+              t_lastType1 == stockT && traced("LS", z0, z0, 0));
+        // 16: owed: 143 passes, the native sets z1, its hover finder (2) needs the list: built with z0 and its size pass with z0, z1 after
+        aside(21, 5, true);
+        PreCall(self, 143, nullptr);
+        setZoom(z1);
+        PreCall(self, 2, nullptr);
+        close();
+        check(traced("LS", z0, z0, 0) && zoomIs(z1) && g_ls.owedBuilt == 1 && g_ls.needed == 1 && g_ls.passed == 1 && !g_later.on);
+        // 17: its page comes up after a pass: built "shown" with z0
+        aside(21, 5, true);
+        PreCall(self, 138, nullptr);
+        setZoom(z1);
+        t_chidden = 0;
+        close();
+        check(traced("LS", z0, z0, 0) && zoomIs(z1) && g_ls.shown == 1 && g_ls.owedBuilt == 1);
+        // 18: no pass: bit 4 off, another id, the page not hidden, a part built, ids not known (another exe), mode without bit 16, icons
+        // there (review revL2 S3-5); the set-aside list built as with value 1, at the zoom of its set-aside
+        bool noPass = true;
+        auto built = [&](int key, int id, int hidden, int done, int mode, bool icons = false) {
+            aside(21, key, false);
+            close();
+            if (done) g_later.done = done;
+            t_chidden = hidden;
+            if (mode) g_mode.store(mode);
+            if (icons) *reinterpret_cast<int*>(self + kOffMap + 8) = 1;
+            PreCall(self, id, nullptr);
+            if (icons) *reinterpret_cast<int*>(self + kOffMap + 8) = 0;
+            return t_loops == 2 && g_ls.passed == 0 && !g_later.on && (done || traced("L", z0, 0, 0));
+        };
+        noPass = built(1, 143, 1, 0, 0) && built(5, 122, 1, 0, 0) && built(5, 143, -1, 0, 0) && built(5, 138, 1, 1, 0) && built(5, 143, 1, 0, 5) &&
+                 built(5, 143, 1, 0, 0, true) && built(5, 138, 1, 0, 0, true);
+        g_idSetZoom = g_idRequestPos = -1;
+        noPass = noPass && built(5, 143, 1, 0, 0) && built(5, 138, 1, 0, 0);
+        g_idSetZoom = 143, g_idRequestPos = 138;
+        check(noPass);
+        // 19: a nested size pass after a pass, its list's own size pass recorded before: the list (z0) and that pass (z0), then the native's (z1)
+        aside(21, 5, true);
+        PreCall(self, 143, nullptr);
+        setZoom(z1);
+        SizeHook(self);
+        close();
+        check(traced("LSS", z0, z0, z1) && zoomIs(z1) && g_ls.owedBuilt == 1);
+        // 20: two passes: the zoom of the first counts
+        aside(21, 5, false);
+        PreCall(self, 143, nullptr);
+        setZoom(z1);
+        PreCall(self, 138, nullptr);
+        setZoom(z2);
+        PreCall(self, 2, nullptr);
+        close();
+        check(traced("L", z0, 0, 0) && zoomIs(z2) && g_ls.passed == 2 && g_ls.owedBuilt == 1);
+        // 22 (review revL2 S3-5): owed, needed by an event on the widget (OnMapPositionChanged comes before the hover finder in T1's
+        // SetMapZoom): built with z0 and its size pass with z0, z1 after
+        {
+            static uint8_t evFn[0x100] = {};
+            aside(21, 5, true);
+            PreCall(self, 143, nullptr);
+            setZoom(z1);
+            PeHook(self, evFn, nullptr);
+            close();
+            check(traced("LS", z0, z0, 0) && zoomIs(z1) && g_ls.owedBuilt == 1 && g_ls.needed == 1 && g_ls.passed == 1 && !g_later.on);
+        }
+        // 23 (S3-1): the zoom changed by an unhooked write between the set-aside and the pass: the owed build uses the set-aside's zoom
+        aside(21, 5, true);
+        setZoom(z1);
+        PreCall(self, 143, nullptr);
+        setZoom(z2);
+        PreCall(self, 2, nullptr);
+        close();
+        check(traced("LS", z0, z0, 0) && zoomIs(z2) && g_ls.owedBuilt == 1);
+        // 24 (S3-2): a zoom written during the owed build (a handler) stays; without it the zoom of before the build comes back
+        aside(21, 5, false);
+        PreCall(self, 143, nullptr);
+        setZoom(z1);
+        t_loopWrite = true, t_loopWriteZoom = z2;
+        PreCall(self, 2, nullptr);
+        t_loopWrite = false;
+        close();
+        check(traced("L", z0, 0, 0) && zoomIs(z2) && g_ls.owedBuilt == 1);
+        // 21: the widget gone while passed: dropped as gone, nothing built
+        aside(21, 5, false);
+        PreCall(self, 143, nullptr);
+        t_citems[60].flags = 1 << 29;
+        PreCall(self, 143, nullptr);
+        const bool passGone = t_traceN == 0 && g_ls.gone == 1 && g_ls.passed == 1 && g_ls.owedBuilt == 0 && !g_later.on;
+        t_citems[60].flags = 0;
+        close();
+        check(passGone);
+        setZoom(0);
+        g_idSetZoom = g_idRequestPos = -1;
+        t_traceOnly = nullptr;
+    }
+    g_later = Later{};
+    g_laterKey.store(0);
+    g_testHidden = nullptr;
+    g_testBusyMs = -1, g_testReady = -1;
+
+    // ---- MapPlayerTurnReuse ----
+    g_testSetProps = &ColdSetProps;
+    alignas(16) static uint8_t set[2 * 0x60], icons[2][0x900], cls2[0x40], mapCls[0x40];
+    auto turn = [&](int key, int mutate) {  // mutate: 0 rotation, 1 rotation + position, 2 another entry's value, 3 nothing
+        fresh(21, 0);
+        g_turnKey.store(key);
+        t_csetProps = 0, t_crot = 0;
+        memset(set, 0, sizeof set), memset(icons, 0, sizeof icons);
+        memset(self + 0x640, 0, 0xC00 - 0x640);
+        static const wchar_t* const str[2] = {L"a", L"b"};
+        alignas(16) static uint8_t now[2 * 0x50];
+        memset(now, 0, sizeof now);
+        for (int i = 0; i < 2; ++i) {
+            uint8_t* const k = set + i * 0x60;
+            const double at = 10.0 + i;
+            memcpy(k, &at, 8);
+            k[0x30] = i ? 14 : 3;
+            ptr(k + 0x40, str[i]);
+            const int two2 = 2;
+            memcpy(k + 0x48, &two2, 4), memcpy(k + 0x4C, &two2, 4);
+            memcpy(now + i * 0x50, k, 0x50);
+            ptr(k + 0x50, icons[i]);
+            ptr(icons[i] + kObjClass, cls2);
+            memcpy(icons[i] + 0x3A8, k, 0x50);
+        }
+        ptr(self + kObjClass, mapCls);
+        memcpy(self + 0x828, set + 0x60, 0x50);
+        uint8_t* const d = set;
+        memcpy(self + kOffMap, &d, 8);
+        const int n = 2;
+        memcpy(self + kOffMap + 8, &n, 4);
+        self[kOffMap + 0x10] = 3;
+        const float rot = 2.5f;
+        if (mutate < 2) memcpy(now + 0x50 + 0x3C, &rot, 4);
+        if (mutate == 1) now[0x50] ^= 1;
+        if (mutate == 2) now[0x3C] ^= 1;
+        TArr a{now, 2, 2};
+        MarkBuilt(self, 0);
+        MapPopupSpreadPairing(true);
+        ClearHook(self);
+        LoopHook(self, &a, 0);
+        MapPopupSpreadPairing(false);
+    };
+    auto stored = [&] {
+        float r[3];
+        memcpy(&r[0], set + 0x60 + 0x3C, 4), memcpy(&r[1], icons[1] + 0x3A8 + 0x3C, 4), memcpy(&r[2], self + 0x828 + 0x3C, 4);
+        return r[0] == 2.5f && r[1] == 2.5f && r[2] == 2.5f;
+    };
+    OffCache spc[4], spl[4];
+    memcpy(spc, g_propCache, sizeof spc), memcpy(spl, g_playerCache, sizeof spl);
+    memset(g_propCache, 0, sizeof g_propCache), memset(g_playerCache, 0, sizeof g_playerCache);
+    // 15: only the player turned: no clear, no build, the new entry everywhere, the game's SetProperties run once with it
+    turn(1, 0);
+    check(t_clears == 0 && t_loops == 0 && t_csetProps == 1 && t_crot == 2.5f && stored());
+    // 16: the key off, another value of the player's or of another entry: cleared and built; an equal list: kept, no call
+    turn(0, 0);
+    bool anew = t_clears == 1 && t_loops == 1 && t_csetProps == 0;
+    turn(1, 1);
+    anew = anew && t_clears == 1 && t_loops == 1 && t_csetProps == 0;
+    turn(1, 2);
+    anew = anew && t_clears == 1 && t_loops == 1 && t_csetProps == 0;
+    turn(1, 3);
+    check(anew && t_clears == 0 && t_loops == 0 && t_csetProps == 0);
+    // 17: a fault inside SetProperties: the list is built anew and the hooks stay on
+    g_testSetProps = [](void*, const uint8_t*) { RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr); };
+    turn(1, 0);
+    check(g_inFlush == 0 && t_clears == 1 && t_loops == 1);
+    memcpy(g_propCache, spc, sizeof spc), memcpy(g_playerCache, spl, sizeof spl);
+    fresh(21, 0);
+    g_turnKey.store(0);
+    g_testSetProps = nullptr;
+
+    g_origLoop = sol, g_origSize = sos, g_origClear = soc, g_free = sfr, g_copyEntry = sco, g_rehash = srh, g_origPe = spe;
+    g_objArray = sarr;
+    g_mode.store(sm);
+    g_installed = si, g_testGt = g_testAnyCaller = false;
+    g_mapIdEnd = sIdEnd, g_numPe = snp, g_numWs = 0;
+    g_st = sst, g_rs = srs, g_ls = sls, g_work = sw, g_frame = sfrm, g_turns = sturns, g_laterScale = slater;
+    g_carry = Carry{};
     return fail;
 }
 

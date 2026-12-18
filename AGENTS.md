@@ -59,6 +59,7 @@ then open only the doc or source file you need. Plain-language overview: [README
 | `src/OblivionPerfFix/src/<area>/` | one file per fix, grouped: `render`, `streaming`, `physics`, `npcs`, `loading`, `menus`, `saves`, `framegen`, `guards`, `memory`, `diagnostics` (index below). The comment at the top of each file explains the problem, the patch and why the output is identical |
 | `src/OblivionPerfFix/tests/` | offline self-test: maps the game exe, applies every fix to that copy, checks the result |
 | `src/OblivionPerfFix/OblivionPerfFix.ini` | the shipped ini (every switch, explained in plain words) |
+| `src/OblivionPerfFix/collect/` | the optional report tool (`OblivionPerfFix-CollectReport.bat` + `.ps1`, `README.txt`): packed into its own `OblivionPerfFix-<version>-ReportTool.zip`, not into the three main zips (some antivirus programs flag PowerShell scripts) |
 | `tools/` | benchmark scripts, `find_patterns.py`, `GamePaths.ps1`, `Setup-Bench.ps1`, `Bench-Report.ps1`, `Audit-UESource.py`, `stutter_ledger.py` |
 | `bench/`, `mods/ue4ss/OblvBench/` | benchmark profiles and scenes; the in-game mod that drives them |
 | `kit/` | the benchmark kit's double-click launchers (`Benchmark.cmd`, `Benchmark-Hidden.cmd`, `Check-GPU.cmd`), its `README.txt` and `files.txt` (what of `tools/`, `bench/`, `mods/` goes into the kit zip); entry point `tools/Bench-Kit.ps1` |
@@ -117,7 +118,7 @@ Documents paths from `tools\GamePaths.ps1` (override with `$env:OBLIVION_GAME_DI
 display/quality profiles in `bench/profiles.json` (`small` is the quiet default; `native` uses the monitor's
 resolution). `tools\Bench-Report.ps1` = stock vs fix, shareable report.
 
-**Xbox / PC Game Pass:** the DLL accepts `OblivionRemastered-WinGDK-Shipping.exe` (experimental, untested); it is a
+**Xbox / PC Game Pass:** the DLL accepts `OblivionRemastered-WinGDK-Shipping.exe` (players confirm it works; not tested by us); it is a
 separate compile, so expect some patterns to differ. The benchmark is Steam-only.
 
 ## Rules

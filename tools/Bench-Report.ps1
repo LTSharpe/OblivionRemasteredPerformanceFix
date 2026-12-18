@@ -30,6 +30,8 @@
 .PARAMETER Plain
   For the benchmark kit's console: progress in plain words, one line per step with the time ("KIT> " in front, which
   Bench-Kit.ps1 strips), instead of the runner's verdict lines.
+.PARAMETER OutDir
+  Where report.md and the result-*.json copies go (default: a new folder under captures\bench\_report).
 .PARAMETER MenuPsoWait
   After each game start, wait at the main menu until the game's start-up shader (PSO) precompile has finished before
   the scenes start (Run-Benchmark.ps1 -MenuPsoWait). The benchmark kit uses it for the Imperial City flight.
@@ -53,7 +55,8 @@ param(
     [switch]$Watch,
     [ValidateSet('auto', 'fresh', 'reuse')][string]$Session = 'auto',
     [switch]$MenuPsoWait,
-    [switch]$Plain
+    [switch]$Plain,
+    [string]$OutDir
 )
 if ($Watch -and -not $PSBoundParameters.ContainsKey('Profile')) { $Profile = 'own' }
 $ErrorActionPreference = 'Stop'
@@ -360,6 +363,29 @@ elseif ($first.profile.own -and @($testRuns | ForEach-Object { $_.R.sessions } |
     $md.Add("| Frame cap | none in effect (t.MaxFPS 0), stock and fix alike: either no frame-rate limit is saved, or the game did not apply it after the start (a game bug with frame generation on: it does once you open the Graphics settings; FrameRateLimitAtStart=1 applies it with FSR frame generation, not with DLSS frame generation or NVIDIA Reflex) |")
 }
 $md.Add("| Runs | stock $($baseRuns.Count), fix $($testRuns.Count) (medians; alternated) |")
+# The game window's client area each run was measured at (sessions[].settings.window, recorded by the runner). Runs at
+# different sizes measure different work: never comparable, also within one side (issue #84, MikalaiKryvusha: a stock run
+# at 1920x1080 against a fix run at 3840x2160 gave "-16 %" and REPORT-RESULT ok).
+$winRuns = [ordered]@{}
+$winIdx = 0
+foreach ($run in @($baseRuns) + @($testRuns)) {
+    $winIdx++
+    $tag = "$(if ($winIdx -le $baseRuns.Count) { 'stock' } else { 'fix' }) $(if ($run.Name -match '[\\/]') { Split-Path -Leaf $run.Dir } else { $run.Name })"
+    $sizes = @($run.R.sessions | Where-Object { $_.kind -eq 'perf' } | ForEach-Object { if ($_.settings -and $_.settings.window -and "$($_.settings.window)" -notmatch '^0x|x0$') { "$($_.settings.window)" } else { 'not recorded' } } | Select-Object -Unique)
+    if (-not $sizes.Count) { $sizes = @('not recorded') }
+    foreach ($sz in $sizes) {
+        if (-not $winRuns.Contains($sz)) { $winRuns[$sz] = New-Object System.Collections.Generic.List[string] }
+        $winRuns[$sz].Add($tag)
+    }
+}
+$winKnown = @($winRuns.Keys | Where-Object { $_ -ne 'not recorded' })
+$mixedWindow = $winKnown.Count -gt 1
+$winUnit = { param($k) if ($k -eq 'not recorded') { $k } else { "$k (client area)" } }
+if ($winRuns.Count -eq 1) { $md.Add("| Game window size | $(& $winUnit @($winRuns.Keys)[0]), every run |") }
+else { $md.Add("| Game window size | $((@($winRuns.Keys) | ForEach-Object { "$(& $winUnit $_): $($winRuns[$_] -join ', ')" }) -join '; ') |") }
+if ($mixedWindow) {
+    $md.Add("| **Not comparable** | the runs were measured at different window sizes ($($winKnown -join ', ')): a different size is different work for the game, so the changes below say nothing about the fix. Run them again at one size (with -Profile own / user: check the game's resolution and window mode before the runs) |")
+}
 $md.Add("| Stock | the fix loaded with every switch off except FrameRateLimitAtStart (a game bug fix, not a speed-up: it applies the frame-rate limit you saved where it can), so both sides run at the same frame-rate cap |")
 # Short of RAM: Windows pages and the game hitches far more (2-5x the hitches seen at < 3 GB free): such runs are not comparable
 $lowRam = @(@($baseRuns) + @($testRuns) | Where-Object {
@@ -489,7 +515,7 @@ if ($warn.Count) {
 $md.Add('')
 $md.Add("Made with tools\Bench-Report.ps1. Runs: stock $($Base -join ', '); fix $($Test -join ', ').")
 
-$outDir = Join-Path $benchDir ('_report\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+$outDir = if ($OutDir) { $OutDir } else { Join-Path $benchDir ('_report\' + (Get-Date -Format 'yyyyMMdd-HHmmss')) }
 New-Item -ItemType Directory -Force $outDir | Out-Null
 $report = Protect-Text ($md -join "`n")
 [IO.File]::WriteAllText((Join-Path $outDir 'report.md'), $report + "`n", (New-Object Text.UTF8Encoding $false))
@@ -504,5 +530,10 @@ $leaks = Get-ChildItem $outDir -File | Select-String -Pattern @([regex]::Escape(
 if ($leaks) { $leaks | ForEach-Object { Write-Warning "personal data left in $($_.Filename):$($_.LineNumber)" }; 'REPORT-RESULT check-before-sharing'; exit 1 }
 $report
 ''
+if ($mixedWindow) {
+    Write-Warning "NOT COMPARABLE: the runs were measured at different window sizes ($($winKnown -join ', ')); see the table at the top of report.md"
+    "REPORT-RESULT not-comparable $outDir"
+    exit 2
+}
 "REPORT-RESULT ok $outDir"
 'Paste report.md into the "Benchmark result" issue form and attach the result-*.json files.'

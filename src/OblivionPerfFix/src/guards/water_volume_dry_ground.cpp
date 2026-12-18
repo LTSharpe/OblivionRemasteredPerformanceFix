@@ -64,11 +64,38 @@
 // Start-up install: the function by byte pattern (once), the overlap list layout pinned on GetOverlappingComponents' loop
 // (once; its call gives FWeakObjectPtr::Get), the pins, then the slots. The FName pool is found later by the monitor thread;
 // until then the hook answers as the game does.
+//
+// Footsteps (worker s122step, 2026-12-12; Hexaae's report on PR #75 after 2.0.1: splashy steps still on the Skingrad pond
+// road). The footstep notify asks the surface picker (exe+0x497F030) which surface the foot is on: water when the movement
+// component's in-water flag (+0x122C, set from the physics volume, so the rules above clear it), or its virtual +0xC80
+// (exe+0x47F4C90), or the walking-on-water flag (+0x123D, Water Walking only) says so; else a trace for the ground's
+// physical material. +0xC80 is: not swimming, and in water (+0x122C), or, when bAddAboveWaterAcrobaticJumpDistanceAcceptance
+// (+0x113C, set for the player) is on, the water line (+0x1230) between 0 and AcrobaticWaterJumpMaxDistanceAboveWaterPlane
+// (+0x1140). The water line comes from FindWaterLine (exe+0x4819A90, each movement update): a trace down from 0.1 uu above
+// the capsule's lowest point to the first water volume; 0 when that point is already inside one. So on the dry road dips of
+// a dry box, with the capsule's feet in the box and its centre out of it (or the centre in and the rules above saying dry),
+// the line is 0 and the step is a water step; on ground above the box's top the ground blocks the trace and the step is not.
+// 2.0.1 left that reader alone (pr75fix2 found the line's other readers, the acrobat's jump off water and Water Walking,
+// and none that makes a sound). The fix: the .rdata slots that hold +0xC80 (the movement component's vtables; each with
+// +0xC70, exe+0x47F4DF0, two slots before it, else nothing is patched) get a hook that calls the game's function and, only
+// for the surface picker's call (its return address, found by pattern), changes a "yes" to "no" when the in-water flag is
+// clear (the "yes" came from the water line), the component is a character's movement component (its updated component is
+// the character's capsule), and every water volume in the capsule's overlap list (an actor whose class chain has
+// PhysicsVolume, the list naming its root, water flag) is dry ground for the capsule by rule 1 or 2 above, and there is at
+// least one, each acting on contact (bPhysicsOnContact, flag bit 1: for such a volume the game's own inside test already
+// judges the feet, so a feet-only overlap is one 2.0.1's rules were asked about; the Skingrad road's box and the sea act on
+// contact; a volume that does not keeps the game's answer). Then the picker takes the ground's material as off the water,
+// which picks both the footstep's sound and its foot effect (FootStepVFXBlueprintClass at +0x40 of the surface's entry). The overlap list is read when the picker runs
+// (the animation's notifies, on the game thread, after the move; FindWaterLine itself runs inside the move's scoped update,
+// before the overlaps are updated, which is why the line is not changed where it is made). Every other caller of +0xC80
+// (the jump test, Blueprint) gets the game's answer; in real water (a water body around, the inside test true, deeper than
+// the sea's band) the game's answer stands.
 #include "common.h"
 
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <intrin.h>
 
 namespace opf {
 namespace {
@@ -148,6 +175,30 @@ constexpr int kMaxSlots = 32;
 constexpr char kWorldName[] = "L_Tamriel";
 constexpr char kWaterBodyClass[] = "WaterBody";
 constexpr char kCharacterClass[] = "Character";
+constexpr char kPhysicsVolumeClass[] = "PhysicsVolume";
+
+// Footsteps (s122step). The movement component's +0xC80 (exe+0x47F4C90), whole function: not swimming (+0x628) and (in
+// water +0x122C, or with +0x113C the water line +0x1230 in [0, +0x1140]):
+constexpr char kNearWater[] =
+    "40 53 48 83 EC 20 48 8B 01 48 8B D9 FF 90 28 06 00 00 84 C0 75 35 80 BB 3C 11 00 00 00 0F B6 83 2C 12 00 00 74 27 84 C0 "
+    "75 19 F3 0F 10 8B 30 12 00 00 0F 57 C0 0F 2F C8 72 11 0F 2F 8B 40 11 00 00 77 08 B0 01 48 83 C4 20 5B C3 32 C0 48 83 C4 "
+    "20 5B C3";
+// +0xC70 (exe+0x47F4DF0), two slots before +0xC80 in every movement component vtable that holds it (structure check):
+// swimming (+0x628) and the immersion depth +0x1238 above +0x1134.
+constexpr char kDeepWater[] =
+    "40 53 48 83 EC 20 48 8B 01 48 8B D9 FF 90 28 06 00 00 84 C0 74 19 F3 0F 10 83 34 11 00 00 0F 2F 83 38 12 00 00 76 08 B0 "
+    "01 48 83 C4 20 5B C3 32 C0";
+constexpr size_t kDeepSlotBack = 2;
+// The surface picker exe+0x497F030 from its movement component read (exe+0x497F058) to its water test: the component of the
+// pawn (+0x328), its class check, then `cmp byte [rbx+122Ch],0 / jne water / call [rax+0C80h] / test al,al / jne water /
+// cmp [rbx+123Dh],al / je trace`. The call returns to kSurfaceRet bytes after the pattern's start.
+constexpr char kSurface[] =
+    "48 8B 9A 28 03 00 00 49 8B F0 48 8B FA 48 85 DB 0F 84 ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B 53 10 4C 8D 40 30 48 63 40 38 3B 42 "
+    "38 7F ?? 48 8B C8 48 8B 42 30 4C 39 04 C8 75 ?? 80 BB 2C 12 00 00 00 75 18 48 8B 03 48 8B CB FF 90 80 0C 00 00 84 C0 75 "
+    "08 38 83 3D 12 00 00 74";
+constexpr size_t kSurfaceRet = 0x4E;
+constexpr size_t kInWater = 0x122C;                             // the movement component's in-water flag (the volume's water bit)
+constexpr int kMaxFootSlots = 8;
 
 // The reflection pins: a property of that name with that offset (FGenericPropertyParams: NameUTF8 at +0, ArrayDim (1) at
 // +0x30, Offset at +0x32; UE 5.3 UObject/UObjectGlobals.h) somewhere in .rdata.
@@ -172,7 +223,21 @@ struct State {
     void* gravity = nullptr;           // the common GetGravityZ (structure check)
     void** slots[kMaxSlots] = {};
     int numSlots = 0;
+    // footsteps (s122step)
+    uint8_t* nearFn = nullptr;         // +0xC80, the game's
+    uint8_t* deepFn = nullptr;         // +0xC70 (structure check)
+    uint8_t* surfaceRet = nullptr;     // the surface picker's return address from its +0xC80 call
+    void** footSlots[kMaxFootSlots] = {};
+    int numFootSlots = 0;
 } g;
+using NearWaterFn = bool (*)(const void* mover);
+std::atomic<NearWaterFn> g_nearOrig{nullptr};
+std::atomic<const uint8_t*> g_surfaceRet{nullptr};
+std::atomic<bool> g_foot{true};      // lab key WaterVolumeDryGroundFoot (public: always with the key)
+std::atomic<uint64_t> g_dryFoot{0};  // footstep surface answers changed
+uint64_t g_dryFootLogged = 0;
+std::atomic<bool> g_firstFootLogged{false};
+std::atomic<uintptr_t> g_volumeClasses[16];
 std::atomic<IsOverlapFn> g_orig{nullptr};
 std::atomic<bool> g_enabled{false};
 std::atomic<const uint8_t*> g_pool{nullptr};
@@ -350,6 +415,133 @@ bool Hook(const void* volume, const void* component)
     return false;
 }
 
+// Footsteps: the capsule's overlap list names at least one water volume (its root), and every one of them acts on contact
+// (as the Skingrad pond road's box and the sea's do) and is dry ground for the capsule by rule 1 or 2. Lab: *seen / *dryN
+// get the counts.
+bool FootOnDryVolume(const uint8_t* pool, const uint8_t* comp, int* seen = nullptr, int* dryN = nullptr)
+{
+    const uint8_t* const list = *reinterpret_cast<const uint8_t* const*>(comp + kOverlaps);
+    const int32_t num = *reinterpret_cast<const int32_t*>(comp + kOverlapsNum);
+    if (!list || num <= 0 || num > kMaxOverlaps) return false;
+    int water = 0, dry = 0;
+    for (int32_t i = 0; i < num; ++i) {
+        const uint8_t* const other = static_cast<const uint8_t*>(g.weakGet(list + i * kOverlapSize + kOverlapComponent));
+        if (!other) continue;
+        const uint8_t* const owner = *reinterpret_cast<const uint8_t* const*>(other + kComponentOwner);
+        if (!owner || *reinterpret_cast<const uint8_t* const*>(owner + kVolRoot) != other) continue;
+        if (!ClassChainHas(pool, owner, kPhysicsVolumeClass, g_volumeClasses) || !(owner[kVolFlags] & 1)) continue;
+        ++water;
+        // A volume that does not act on contact (bPhysicsOnContact, bit 1) puts a character in it only with the capsule's
+        // centre inside, so for a feet-only overlap 2.0.1's rules were never asked: the game's answer (s122stepfix).
+        if (!(owner[kVolFlags] & 2)) break;
+        double top = 0.0, depth = 0.0;
+        if (Judge(pool, owner, comp, &top, &depth) == kGame) break;  // a water volume that is water for it: the game's answer
+        ++dry;
+    }
+    if (seen) *seen = water;
+    if (dryN) *dryN = dry;
+    return water > 0 && dry == water;
+}
+
+// The rule for one +0xC80 answer (the hook below; the self-test calls it with its own return address).
+bool NearWaterAnswer(const void* moverV, bool in, const void* ret)
+{
+    if (ret != g_surfaceRet.load(std::memory_order_relaxed) || !moverV) return in;  // only the surface picker's call
+    const uint8_t* const mover = static_cast<const uint8_t*>(moverV);
+    if (!in) return in;
+    if (!g_enabled.load(std::memory_order_relaxed)) return in;
+    if (mover[kInWater]) return in;  // in a water volume for the game: its answer
+    const uint8_t* const pool = g_pool.load(std::memory_order_acquire);
+    if (!pool) return in;
+    const uint8_t* const comp = *reinterpret_cast<const uint8_t* const*>(mover + kUpdated);
+    if (!comp || CharacterMover(pool, comp) != mover) return in;
+    int seen = 0, dryN = 0;
+    const bool dry = FootOnDryVolume(pool, comp, &seen, &dryN);
+    if (!dry) return in;
+    g_dryFoot.fetch_add(1, std::memory_order_relaxed);
+    if (!g_firstFootLogged.load(std::memory_order_relaxed) && !g_firstFootLogged.exchange(true)) {
+        const double* const at = reinterpret_cast<const double*>(comp + 0x280);
+        Log("[drywater] first footstep of a character with its feet in a water volume that is dry ground for it (at %.0f, %.0f, "
+            "%.0f): the ground's surface, not water", at[0], at[1], at[2]);
+    }
+    return false;
+}
+
+bool NearWaterHook(const void* mover)
+{
+    const bool in = g_nearOrig.load(std::memory_order_relaxed)(mover);
+    return NearWaterAnswer(mover, in, _ReturnAddress());
+}
+
+// Footsteps part: +0xC80 by pattern, +0xC70 two slots before every .rdata slot that holds it, the surface picker's call.
+bool DiscoverFoot(const GameModule& game, State* d, const char** why)
+{
+    const auto nears = FindAll(game.text, ParsePattern(kNearWater));
+    const auto deeps = FindAll(game.text, ParsePattern(kDeepWater));
+    const auto sites = FindAll(game.text, ParsePattern(kSurface));
+    if (nears.size() != 1 || deeps.size() != 1) {
+        *why = "the movement component's water tests (+0xC80 / +0xC70) were not found once";
+        return false;
+    }
+    if (sites.size() != 1) {
+        *why = "the footstep surface picker's water test was not found once";
+        return false;
+    }
+    d->nearFn = nears[0];
+    d->deepFn = deeps[0];
+    d->surfaceRet = sites[0] + kSurfaceRet;
+    d->numFootSlots = 0;
+    int found = 0;
+    for (auto** p = reinterpret_cast<void**>(game.rdata.begin); reinterpret_cast<uint8_t*>(p + 1) <= game.rdata.end; ++p) {
+        if (*p != d->nearFn && *p != reinterpret_cast<void*>(&NearWaterHook)) continue;
+        if (reinterpret_cast<uint8_t*>(p) - kDeepSlotBack * 8 < game.rdata.begin ||
+            p[-static_cast<ptrdiff_t>(kDeepSlotBack)] != d->deepFn) {
+            *why = "a vtable slot that holds +0xC80 does not have +0xC70 two slots before it";
+            return false;
+        }
+        if (found < kMaxFootSlots) d->footSlots[found] = p;
+        ++found;
+    }
+    if (found == 0 || found > kMaxFootSlots) {
+        *why = found ? "more vtable slots hold +0xC80 than expected" : "no vtable slot holds +0xC80";
+        return false;
+    }
+    d->numFootSlots = found;
+    return true;
+}
+
+// Installs the footsteps part (after the volume part). Not found: one log line, the volume part stays.
+void InstallFoot(const GameModule& game)
+{
+    if (g.numFootSlots) return;
+    State d{};
+    const char* why = "";
+    if (!DiscoverFoot(game, &d, &why)) {
+        Log("[drywater] %s: the footstep part of WaterVolumeDryGroundFix not installed", why);
+        return;
+    }
+    g_nearOrig.store(reinterpret_cast<NearWaterFn>(d.nearFn));
+    g_surfaceRet.store(d.surfaceRet);
+    g.nearFn = d.nearFn;
+    g.deepFn = d.deepFn;
+    g.surfaceRet = d.surfaceRet;
+    for (int i = 0; i < d.numFootSlots; ++i) g.footSlots[i] = d.footSlots[i];
+    for (int i = 0; i < d.numFootSlots; ++i) {
+        if (*d.footSlots[i] == reinterpret_cast<void*>(&NearWaterHook)) continue;
+        if (!WritePointer(d.footSlots[i], reinterpret_cast<void*>(&NearWaterHook))) {
+            for (int k = 0; k < i; ++k) WritePointer(d.footSlots[k], d.nearFn);
+            Log("[drywater] could not write a vtable slot: the footstep part of WaterVolumeDryGroundFix not installed");
+            return;
+        }
+    }
+    g.numFootSlots = d.numFootSlots;
+    Log("[drywater] footsteps: movement component +0xC80 exe+0x%llX in %d vtable slot(s) (+0xC70 exe+0x%llX two before each), "
+        "the surface picker's call returns to exe+0x%llX: a footstep in a water volume that is dry ground for the character "
+        "takes the ground's surface; installed",
+        static_cast<unsigned long long>(d.nearFn - game.base), d.numFootSlots,
+        static_cast<unsigned long long>(d.deepFn - game.base), static_cast<unsigned long long>(d.surfaceRet - game.base));
+}
+
 // Every name of kPins with its offset in the reflection tables of .rdata.
 bool PinsHold(const GameModule& game, const char** missing)
 {
@@ -473,13 +665,26 @@ bool WaterVolumeDryGroundDiscover(const GameModule& game, WaterVolumeDryGroundIn
     out->numSlots = d.numSlots;
     out->firstSlot = d.slots[0];
     out->hook = reinterpret_cast<void*>(&Hook);
+    State f{};
+    const char* footWhy = "";
+    if (DiscoverFoot(game, &f, &footWhy)) {
+        out->nearFn = f.nearFn;
+        out->deepFn = f.deepFn;
+        out->surfaceRet = f.surfaceRet;
+        out->numFootSlots = f.numFootSlots;
+        out->firstFootSlot = f.footSlots[0];
+        out->footHook = reinterpret_cast<void*>(&NearWaterHook);
+    }
     return true;
 }
 
 bool InstallWaterVolumeDryGroundFix()
 {
-    if (g.numSlots) return true;
     const GameModule& game = Game();
+    if (g.numSlots) {
+        InstallFoot(game);
+        return true;
+    }
     State d{};
     const char* why = "";
     if (!Discover(game, &d, &why)) {
@@ -513,6 +718,7 @@ bool InstallWaterVolumeDryGroundFix()
         static_cast<unsigned long long>(static_cast<uint8_t*>(d.gravity) - game.base), kOverlaps, kOverlapSize,
         static_cast<unsigned long long>(d.loop - game.base), static_cast<unsigned long long>(d.bounds - game.base), kFloor,
         static_cast<unsigned long long>(d.walkable - game.base), kWorldName, g_shallow.load());
+    InstallFoot(game);  // the footsteps part (s122step): its own discovery, fails closed on its own
     return true;
 }
 
@@ -523,6 +729,12 @@ void SetWaterVolumeDryGroundShallow(int tenths)
 {
     const double v = tenths > 0 && tenths < 1000 ? tenths / 10.0 : kBand;
     if (g_shallow.exchange(v) != v && g.numSlots) Log("[drywater] sea-level band %.1f uu of the capsule", v);
+}
+
+// Lab: the footsteps part on (default) or off (2.0.1's answer), live.
+void SetWaterVolumeDryGroundFoot(bool on)
+{
+    if (g_foot.exchange(on) != on && g.numFootSlots) Log("[drywater] footsteps part %s", on ? "on" : "off (lab key)");
 }
 
 void SetWaterVolumeDryGroundBandBody(bool needNoBody)
@@ -550,6 +762,12 @@ void WaterVolumeDryGroundTick()
         Log("[drywater] inside tests answered \"not in water\" in the sea-level band: %llu so far", static_cast<unsigned long long>(m));
         g_dryLowLogged = m;
     }
+    const uint64_t f = g_dryFoot.load(std::memory_order_relaxed);
+    if (f != g_dryFootLogged && (kEveryChange || !(g_dryFootLogged && f < g_dryFootLogged + g_dryFootLogged / 10 + 600))) {
+        Log("[drywater] footsteps on dry ground inside a water volume given the ground's surface: %llu so far",
+            static_cast<unsigned long long>(f));
+        g_dryFootLogged = f;
+    }
 }
 
 bool WaterVolumeDryGroundState(WaterVolumeDryGroundInfo* out, uint64_t* dry, uint64_t* dryLow)
@@ -564,6 +782,13 @@ bool WaterVolumeDryGroundState(WaterVolumeDryGroundInfo* out, uint64_t* dry, uin
     out->numSlots = g.numSlots;
     out->firstSlot = g.slots[0];
     out->hook = reinterpret_cast<void*>(&Hook);
+    out->nearFn = g.nearFn;
+    out->deepFn = g.deepFn;
+    out->surfaceRet = g.surfaceRet;
+    out->numFootSlots = g.numFootSlots;
+    out->firstFootSlot = g.footSlots[0];
+    out->footHook = reinterpret_cast<void*>(&NearWaterHook);
+    out->dryFoot = g_dryFoot.load();
     if (dry) *dry = g_dry.load();
     if (dryLow) *dryLow = g_dryLow.load();
     return true;
@@ -579,6 +804,23 @@ bool WaterVolumeDryGroundTestCall(void* fakeOrig, void* fakeWeakGet, const uint8
     for (auto& c : g_waterBodyClasses) c.store(0);
     for (auto& c : g_characterClasses) c.store(0);
     return Hook(volume, component);
+}
+
+// Self-test only: the footsteps rule for one +0xC80 answer of the game (`in`) as if called from `ret` (nullptr = the surface
+// picker's call), with the fakes of WaterVolumeDryGroundTestCall; and the hook itself (called from here, not the picker).
+bool WaterVolumeDryGroundFootTestCall(const void* mover, bool in, const void* ret)
+{
+    for (auto& c : g_volumeClasses) c.store(0);
+    for (auto& c : g_waterBodyClasses) c.store(0);
+    for (auto& c : g_characterClasses) c.store(0);
+    return NearWaterAnswer(mover, in, ret ? ret : g_surfaceRet.load());
+}
+bool WaterVolumeDryGroundFootHookCall(void* fakeOrig, const void* mover)
+{
+    const NearWaterFn keep = g_nearOrig.exchange(reinterpret_cast<NearWaterFn>(fakeOrig));
+    const bool r = NearWaterHook(mover);
+    g_nearOrig.store(keep);
+    return r;
 }
 
 }  // namespace opf

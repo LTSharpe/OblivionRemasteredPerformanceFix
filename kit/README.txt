@@ -45,6 +45,8 @@ The report
 - To share it: open a "Benchmark result" issue at
   https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/new/choose
   paste report.md into it and attach the result-*.json files from the same folder.
+  If the console says NOT COMPARABLE, don't share that report: check the game's resolution and window mode and run it
+  again.
 - Differences under about 5% are noise. More rounds give steadier numbers: run "Benchmark.cmd -Rounds 3" from a
   command prompt in this folder; "Benchmark.cmd -Rounds 1" is a quick look (one game start each, about 8 minutes).
 

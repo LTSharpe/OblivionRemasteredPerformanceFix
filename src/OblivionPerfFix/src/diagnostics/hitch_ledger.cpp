@@ -37,6 +37,7 @@
 // Garbage collection has no cheap anchor in this build (no log strings; the interval getter is virtual): gc_us = -1.
 #include "common.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -618,6 +619,13 @@ void LedgerSleepBegin()
     if (g_on.load(std::memory_order_relaxed) && OnGt()) {
         f.sleepTs = Us();
     }
+}
+
+// game thread, between LedgerSleepBegin and the cap's wait: this long was work of ours, not the wait (the sleep starts that much later;
+// it shows in the part after the actor tick). The frame's length is the same.
+void LedgerSleepWork(uint64_t us)
+{
+    if (g_on.load(std::memory_order_relaxed) && f.sleepTs && OnGt()) f.sleepTs = std::min(f.sleepTs + us, Us());
 }
 
 void LedgerFadeToGame(uint64_t us)

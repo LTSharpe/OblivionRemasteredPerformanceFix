@@ -21,7 +21,9 @@
 //     textures with ImageResize skipped (GpuMenuShotSkipResize). The real picture comes from SaveThumbnailAsync's
 //     asynchronous read-back of the same back buffer: the save cache from its helper, the service's cache on the game thread
 //     (GpuMenuShotGameThreadFrame, MenuOpenFlashFix's per-frame hook), with the game's cached re-broadcast to handlers that
-//     asked in between.
+//     asked in between. The service's array is made on the helper with the game's own array copy (as the save cache's is); the
+//     game thread only takes the pointer over (maptouch3: the copy into new memory and the release of ours, ~6 ms at 4K, fell
+//     into whichever frame was open 40-70 ms after the menu key: with the map's split often its second, full one).
 //  2. game thread: a second ReadSurfaceCommand is enqueued for a marker array (no flush; the render thread runs our code
 //     in its place): after the texture's render-thread initialisation (enqueued by the handler), before the frame's present.
 //  3. render thread: the back buffer and each new texture's RHI texture are checked (format, size, mips), the job is queued
@@ -57,6 +59,8 @@
 // NumCommands, +0x20 the ID3D12Resource) are pinned in RHICopyTexture's own code (G-S3).
 // The texture's CPU-side copy (bulk data) holds the placeholder, not the picture: nothing reads it unless the texture's
 // resource were re-created (UpdateResource), which the handler does not do.
+// GpuMenuShotSpare (menushotspare, S-051 stage 1d; key default 0): the takeover's placeholder texture (zeros, 7 ms of copies on the game
+// thread at 4K) is made ahead in a calm menu frame and handed out at the next takeover; see the block above CreateTexHook.
 // Memory: two buffers of the screen's size in video memory (2 x 31.6 MB at 4K) from the first use, 53 KB of tables (upload
 // heap), a 1x1 trigger staging texture; modes 2/3 also a 31.6 MB read-back buffer (system memory). SaveThumbnailAsync's
 // read-back for the caches is a full-size staging texture per screenshot, released after its delivery (as for saves).
@@ -65,6 +69,7 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <tlhelp32.h>
+#include <psapi.h>
 
 #include <atomic>
 #include <cstring>
@@ -72,6 +77,7 @@
 #include <mutex>
 
 #include "shaders/gpu_menu_shot_cs.h"
+#include "idle_estimate.h"
 
 namespace opf {
 IDXGIAdapter3* GameAdapter();  // memory_monitor.cpp: the game's GPU once it renders (not AddRef'd, set once)
@@ -312,7 +318,7 @@ thread_local Job* t_job = nullptr;
 // and the pixel buffer has exactly one owner (exchange).
 struct ServicePending {
     std::atomic<uint64_t> word{0};
-    std::atomic<uint32_t*> pixels{nullptr};  // VirtualAlloc'd
+    std::atomic<ScriptArray*> picture{nullptr};  // the game's array (its allocator), made by the helper; the holder is ours
     uint64_t weak = 0;           // FWeakObjectPtr of the delegate (object index + serial)
     int32_t adj = 0;
     void* weakGet = nullptr;
@@ -438,7 +444,15 @@ bool SetupCheck(const char** verdict, char* detail, size_t detailSize)
 {
     detail[0] = 0;
     *verdict = nullptr;
-    if (!g_layerScanned) g_layerScanned = ScanLayers();
+    if (!g_layerScanned) {  // review S3-2: the first scan's cost logged once
+        const uint64_t t0 = Ticks();
+        g_layerScanned = ScanLayers();
+        static bool logged = false;
+        if (g_layerScanned && !logged) {
+            logged = true;
+            Log("[gpushot] loaded modules checked for swap-chain layers (gh54): %.2f ms on the game thread", Ms(Ticks() - t0));
+        }
+    }
     IDXGIAdapter3* const ad = GameAdapter();
     if (!ad && !g_layer) return false;  // the vendor is not known yet: decided at a later screenshot
     uint32_t vendor = 0;
@@ -484,6 +498,8 @@ const char* GpuMenuShotSetupRule(uint32_t vendorId, const char* layer)
     return nullptr;
 }
 
+void BufAheadGiveBack(const char* why);  // GpuMenuShotBuffersAhead (below): the arrival rule's watch gives its pair back
+extern std::atomic<int> g_bufAheadKey;
 namespace {
 
 // ---- RHI thread ----
@@ -827,6 +843,12 @@ ID3D12Resource* MakeBuffer(D3D12_HEAP_TYPE heap, uint64_t bytes, D3D12_RESOURCE_
     return r;
 }
 
+bool g_bufAheadNow = false;  // GT: EnsureResources is running for GpuMenuShotBuffersAhead (its log line says so)
+bool g_bufAheadMade = false; // GT: the pair was made ahead and no menu screenshot has used it yet
+// firstbuild2 (review3 S2-5 / S2): GpuMenuShotBuffersAhead makes its pair only when spareup2's arrival rule (SpareUpScreenFrame) allows
+// it, in ONE check together with the spare's upload pool on the same screen; the watch after it gives both back.
+uint64_t g_upBufWant = 0;     // GT: the pair's bytes GpuMenuShotBuffersAhead wants made behind this loading screen (0 = none)
+bool g_bufGo = false;         // GT: the arrival rule allowed the pair on this screen (made at BuffersAheadStep's next call)
 const char* EnsureResources(int32_t w, int32_t h, int mode)
 {
     std::lock_guard<std::mutex> lock(g_resLock);
@@ -862,6 +884,7 @@ const char* EnsureResources(int32_t w, int32_t h, int mode)
             g_inBuf = g_outBuf = nullptr;
             if (g_readback) { g_readback->Release(); g_readback = nullptr; g_readbackMap = nullptr; }
         }
+        const uint64_t makeT0 = Ticks();
         g_pitchIn = Align256(static_cast<uint32_t>(w) * 4);
         g_pitchOut = Align256(static_cast<uint32_t>(w) * 4);
         g_inBuf = MakeBuffer(D3D12_HEAP_TYPE_DEFAULT, static_cast<uint64_t>(g_pitchIn) * h, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON,
@@ -876,7 +899,8 @@ const char* EnsureResources(int32_t w, int32_t h, int mode)
         }
         g_resW = w;
         g_resH = h;
-        Log("[gpushot] buffers for %dx%d made (2 x %.1f MB of video memory)", w, h, static_cast<double>(g_pitchIn) * h / 1048576.0);
+        Log("[gpushot] buffers for %dx%d made (2 x %.1f MB of video memory; %.2f ms on %s)", w, h, static_cast<double>(g_pitchIn) * h / 1048576.0,
+            Ms(Ticks() - makeT0), g_bufAheadNow ? "GpuMenuShotBuffersAhead's step behind a loading screen" : "a menu screenshot's takeover");
     }
     if (mode >= 2 && !g_readback) {
         g_readback = MakeBuffer(D3D12_HEAP_TYPE_READBACK, static_cast<uint64_t>(g_pitchOut) * h, D3D12_RESOURCE_FLAG_NONE,
@@ -888,8 +912,1002 @@ const char* EnsureResources(int32_t w, int32_t h, int mode)
     return nullptr;
 }
 
+// gh54: decides once whether this setup gets the takeover (-1 not yet, 0 yes, 1 no; one log line when not). Called by
+// GpuMenuShotPrepare (each menu screenshot until decided) and by the probe ahead (each frame until decided).
+int SetupDecide()
+{
+    if (g_setupState < 0) {
+        char detail[MAX_PATH + 8];
+        const char* setup = nullptr;
+        if (SetupCheck(&setup, detail, sizeof detail)) {
+            g_setupState = setup ? 1 : 0;
+            if (setup) {
+                snprintf(g_setupWhy, sizeof g_setupWhy, "%s%s", setup, detail);
+                Log("[gpushot] not taken over on this setup: %s: menu screenshots stay the game's (as GpuMenuShot=0; a GPU "
+                    "crash at menu opens was reported there, GitHub issue #54)", g_setupWhy);
+            }
+        }
+    }
+    return g_setupState;
+}
+
+// ---- GpuMenuShotProbeAhead (mapbuild13, S-051 design L1; findings "mapdesign" F5, "mapbuild13") ----
+// The takeover needs the back buffer's format and size, which our render-thread step records when it sees the back buffer.
+// Without this key it first sees it at the first declined menu screenshot of the session: that screenshot is "left to the
+// game" ("the back buffer not seen yet (probe queued)"), so the game reads it back on the game thread (55-68 ms in the menu's
+// open frame), and the probe riding on that decline records the format for open 2. With this key the same probe (the same
+// GetViewportScreenShot call with our probe marker and no flush; on the render thread our ReadSurfaceCommand only reads the
+// back buffer's description, no copy, no read-back, nothing drawn) is made from the per-frame ProcessScreenShots hook during
+// play (from the end of the session's first loading screen), before any menu: while the format is unknown or a menu
+// screenshot asked for a probe (at most every 250 ms), and
+// every 2 s after that (a resolution or HDR switch is then seen before the next menu instead of costing one more decline).
+// Only when GpuMenuShot takes screenshots over, the setup was decided and allowed (gh54: never on an Intel GPU or with a
+// third-party swap-chain layer), and nothing of ours is in flight. The pictures are the takeover's own (byte-identical, its
+// compare mode 3); the render thread still checks format and size at the real job and declines safely on a change.
+constexpr double kProbeAheadSoonMs = 250.0, kProbeAheadEveryMs = 2000.0;
+std::atomic<int> g_probeAheadKey{0};   // GpuMenuShotProbeAhead, written by the monitor thread
+uint64_t g_probeAheadLast = 0;         // game thread: Ticks of the last probe ahead
+// mapbuild13fix (review S2-1): the gh54 gate reads the loaded modules once; at the main menu a frame-generation or swap-chain
+// layer that loads with the world (or an injector that attaches later) is not loaded yet. So the probe ahead (and with it the
+// gate's decision from this path) starts only once the session's first loading screen has ended; the first in-game menu always
+// comes after that, so it is still taken over. S3-1: the undecided gate is tried at most every 250 ms from this path.
+bool g_probeLoadSeen = false, g_probePlaySeen = false;
+uint64_t g_probeSetupTry = 0;
+std::atomic<uint64_t> s_probeAhead{0};
+
+// ---- GpuMenuShotSpare (menushotspare, S-051 stage 1d; worker menushotspare 2026-12-11; findings "stage1m", "menushotspare") ----
+// The takeover's placeholder texture made ahead. At every takeover the backdrop handler (inside the service call with an empty
+// picture) calls FImageUtils::CreateTexture2DFromImage with a view of a w x h block that is zeros at 4K (the ImageResize wrapper's
+// destination; the resize itself is skipped, and HdrMenuBackground's table is skipped for a placeholder too). The call
+// is UTexture2D::CreateTransient (a 31.6 MB bulk block at 4K), FImageCore::CopyImage of the zeros into it, UpdateResource: on the
+// game thread, 6.95-7.77 ms at 4K, of which two 31.6 MB copies are 6 ms (stage1m; UE 5.3 ImageUtils.cpp, Texture2D.cpp). Its
+// result is a texture of zeros that the GPU pass overwrites a frame later (the fallback shows it, zeros, when the pass is not
+// drawn). The same call, with the same arguments, is made AHEAD instead, on a block of fresh zero pages of the screen's size,
+// (a) behind a loading screen (not play: from its 30th frame, with the texture's size plus 256 MB free in the GPU's budget), or
+// (b) in a calm frame of an open menu with room for it (video memory as in (a), mapbuild13fix; this frame's own time so far plus the
+// estimate within the budget too; the menu's freeze has been up for 30 frames, a backdrop was made in this
+// very menu, 30 frames after the last backdrop handler call, nothing of ours in flight, the last 10 frame intervals all 20 ms or
+// shorter, and the largest busy time of those 10 frames (interval minus the frame-rate cap's wait) plus the make's estimate
+// (the largest effective cost of the last 4 menu makes; 12 ms at 4K before the first) is at most 25 ms) (mapbuild13: the make
+// had landed in a 29-31 ms menu frame 2 times in 33, findings shotsparem). The zero block's pages are touched over the frames
+// before the make, 2 MB a frame, so the make's own frame does not pay their first-touch faults. Before the session's first
+// backdrop the size is the back buffer's (GpuMenuShotProbeAhead), behind a loading screen only. The texture is rooted (RootSet through GUObjectArray, as MenuLoadKeep does) and handed out by the next
+// takeover's call (inside a takeover only, one per job) instead of a new one. Same function, same arguments, same bytes where the
+// block is zeros (sampled at the hand-out; see the zero note below): only the moment of the call differs; its name number differs, nobody reads it. The hand-out clears
+// the root; from there the texture lives as the game's own (the brush holds it, the next release lets the garbage collector
+// have it). Not handed out (the game's call runs): no spare yet (the first open of a session or of a key switch, a menu that was
+// shut before it was 30 frames old, containers / dialogues / books opened before a player menu), another size /
+// format / gamma space than the spare (it is let go and made again), the object no longer ours (pointer, serial, class, root
+// bit, not garbage), a placeholder that is not zeros (sampled), a call outside a takeover (a real picture), the key off. Key
+// off (live) or GpuMenuShot off: the spare is let go on the next frame. Cost: one more screen-sized texture (31.6 MB of video
+// memory and of system memory at 4K, 8 MB at 1080p) held from the first menu of the session. The ImageResize wrapper's own
+// 33 MB destination stays as the game has it (measured at under 0.3 ms: not worth a second hook).
+// The zero note (review shotsparerev S2-1): the game's placeholder is the wrapper's destination block. ScreenshotParallel replaces
+// the wrapper's zero fill with a stub (the view resize is meant to write every pixel) and the takeover skips the resize, so the
+// block is never written: it is zeros only where the allocator returns fresh OS pages, which is every block above 16 MB (CachedOS
+// PageAllocator, UE 5.3), i.e. 4K (31.6 MB). At 1080p / 1440p (8.3 / 14.7 MB) a cached freed block with old bytes is possible: the
+// 66-spot sample then refuses the spare (the game's call runs, as before), or, where the spots happen to be zero, hands out true zeros.
+constexpr size_t kOaChunks = 0x10, kOaNum = 0x24;  // FUObjectArray (as menu_load_keep.cpp reads it)
+struct OaItem {
+    void* object;
+    int32_t flags;
+    int32_t clusterRootIndex;
+    int32_t serialNumber;
+    int32_t pad;
+};
+static_assert(sizeof(OaItem) == 24);
+constexpr int32_t kOaGarbage = 1 << 21, kOaAsync = 1 << 26, kOaAsyncLoading = 1 << 27, kOaUnreachable = 1 << 28,
+                  kOaPendingKill = 1 << 29, kOaRootSet = 1 << 30;
+constexpr int32_t kOaBad = kOaGarbage | kOaUnreachable | kOaPendingKill | kOaAsync | kOaAsyncLoading;
+constexpr size_t kObjIndex = 0xC, kObjClass = 0x10;  // UObjectBase: InternalIndex, ClassPrivate
+// FImageView (UE 5.3 ImageCore.h): FImageInfo {SizeX, SizeY, NumSlices, Format (u8), GammaSpace (u8)} then RawData at +0x10; the
+// handler builds it at [rsp+50h] (kViewBuild below pins this)
+struct ImageViewPod {
+    int32_t sizeX, sizeY, numSlices;
+    uint8_t format, gamma, pad[2];
+    void* rawData;
+};
+static_assert(sizeof(ImageViewPod) == 0x18 && offsetof(ImageViewPod, rawData) == 0x10 && offsetof(ImageViewPod, format) == 0xC);
+constexpr uint8_t kRawBgra8 = 1, kGammaSrgb = 2;  // ERawImageFormat::BGRA8, EGammaSpace::sRGB (the handler's 66 C7 44 24 5C 01 02)
+// The handler's view construction up to the CreateTexture2DFromImage call (handler + 0x7E .. + 0xA4): mov rax,[rsp+40h] (the
+// ImageResize destination's data); lea rcx,[rsp+50h];
+// mov [rsp+60h],rax (RawData); mov [rsp+50h],esi (w); mov [rsp+54h],edi (h); mov dword [rsp+58h],1; mov word [rsp+5Ch],201h
+constexpr char kViewBuild[] =
+    "48 8B 44 24 40 48 8D 4C 24 50 48 89 44 24 60 89 74 24 50 89 7C 24 54 C7 44 24 58 01 00 00 00 66 C7 44 24 5C 01 02 E8";
+constexpr size_t kViewBuildAt = 0x7E;
+constexpr uint64_t kSpareMinFrames = 30;   // frames after the last backdrop handler call before a spare is made
+// Frames the menu's freeze has been up before a spare is made. 90 at first (review S1-1 / S2-3: the make had landed in the first frames of any
+// pause); since then the 10 calm frames, the 25 ms budget with the measured estimate and the backdrop made in this very menu decide that, and 90
+// left a map looked at for under 1.5 s without a spare: the next open then made its texture itself, 7-12 ms of the open's first frame
+// (mapplay: 4 of 42 opens; worker mapmargin 2026-12-15). 30 = 0.5 s at 60 fps: past the menu's fades, with the zero block ready (from frame 12, 16 frames at 4K).
+// At higher rates 30 frames are still inside the fades: 0.45 s as well (review mapmarginrev S3-4).
+constexpr uint64_t kSpareMinRunFrames = 30;
+constexpr double kSpareMinRunMs = 450.0;
+constexpr int kSpareCalmFrames = 10;       // consecutive frame intervals of kSpareCalmMs or less before a spare is made
+constexpr double kSpareCalmMs = 20.0;
+constexpr uint64_t kSpareRetryFrames = 600;
+constexpr int kSpareMaxFails = 3;
+constexpr int32_t kSpareMaxSide = 16384;
+// mapbuild13 (findings shotsparem: 2 of 33 makes in a 29-31 ms menu frame): where the make may land and what it costs there
+constexpr double kSpareBudgetMs = 25.0;       // a menu frame with the make in it: its busy time + the make estimate stays under this
+constexpr double kSpareOverMs = 28.0;         // a make frame this long or longer is counted (the yardstick's red line)
+constexpr double kSpareInitEstMs = 12.0;      // the make's estimate at 3840x2160 before one was measured (scaled by pixels)
+constexpr int kSpareEstN = IdleEstimate::kN;  // the estimate = the largest of the last 4 menu makes' effective costs (idleest: ageing rule)
+constexpr int kSpareBusyN = 10;               // the busy time = the largest of the last 10 frames' (interval - cap wait)
+constexpr uint64_t kSparePrepMenuFrames = 12; // a menu's zero block is prepared from this many frames into its freeze
+constexpr uint64_t kSpareLoadMinFrames = 30;  // behind a loading screen: made from this many frames into it
+constexpr size_t kSparePrefaultBytes = 2u << 20;  // the zero block's pages touched per frame (~512 first-touch faults)
+constexpr uint64_t kSpareVramRoomBytes = 256ull << 20;  // behind a loading screen: free video memory needed besides the texture
+// spareup (S-051, 2026-12-17): a menu make waits at most this many frames for its upload pool being made ahead (GpuPoolSpareUploadAhead)
+constexpr uint64_t kSpareUploadWaitFrames = 60;
+// spareup2 (S-051, 2026-12-17): the upload pool of the next menu make is requested behind the door's loading screen after its
+// streaming started (StreamBehindDestinationUp: the fade gate armed, no travel or async loading left, the fade-in not begun), within
+// kUpScreenWindowMs of that moment, and only once the new place's arrival is over by the samples (SpareUpScreenRule, review S1-1).
+// spareup-S1 (VramWatch, 33 screens): the fade-in came 576-1692 ms after that moment; at exits the use
+// then ROSE 2.1-3.4 GB (the new place's arrival, through to ~1 s after the fade-in; already +0.97 GB at +0.15 s), at interior entries
+// it FELL 1.8-2.7 GB under the screen's highest (the old place going; one sample at +0.12 s already -2.16 GB). Before that moment exits
+// sat 0.2-1.41 GB under their highest, interior entries 0-0.36 GB. So: a request needs the use not rising over the last 3 samples and
+// the use + the pool at least 1.5 GB under the screen's highest (between the exits' 1.41 and the entries' 1.75); exits are refused and
+// left to the in-menu path. After the request the use is sampled every frame until 1 s after the fade-in: back within the pool +
+// 512 MB of the highest before the request -> the pool goes back (an arrival after all). Window 350 ms + our thread's 150 ms bound
+// (gpu_pool_spare.cpp kUpScreenMakeMs) + the ~40 ms make end before the earliest fade-in seen (576 ms); a later or pending one is
+// dropped at the fade-in, never made in play (review S2-1)
+constexpr uint64_t kUpScreenWindowMs = 350;
+constexpr uint64_t kUpScreenSampleFrames = 8;  // the screen's video memory sampled every 8 game-thread frames from its start, every
+                                               // frame from the area's arrival to 1 s after the fade-in (17-60 ms frames there)
+constexpr int kUpScreenFallN = 3;              // the last this many samples since the area was in not rising
+constexpr uint64_t kUpScreenRiseTolBytes = 8ull << 20;      // ... by more than this (driver noise)
+constexpr uint64_t kUpScreenFallBytes = 1536ull << 20;     // use + pool at least this far under the screen's highest
+constexpr uint64_t kUpScreenGuardBytes = 512ull << 20;     // after the request: given back within the pool + this of that highest
+constexpr uint64_t kUpScreenWatchAfterFadeMs = 1000;       // ... watched until this long after the fade-in
+constexpr uint64_t kUpScreenWatchCapMs = 5000;             // ... and never longer than this after the request (spareup2 review3 S3-3:
+                                                           // a transition never released keeps the area flag up; the per-frame
+                                                           // sampling and the watch end here)
+bool g_upSpareLive = false;  // game thread: GpuMenuShotSpare ran its frame this frame (its pool part of the rule is wanted)
+
+std::atomic<int> g_spareKey{0};        // GpuMenuShotSpare, written by the monitor thread
+std::atomic<uint8_t*> g_oaArray{nullptr};  // GUObjectArray (the fake one in the self-test); published (release) before the key is
+// (mapbuild13fix, review S3-4: written by the monitor thread, read on the game thread with acquire)
+std::atomic<bool> g_viewPinned{false}; // the handler's view layout checked (SetGpuMenuShotSpare; written before the key)
+DWORD g_spareGt = 0;                   // the game thread (first frame hook)
+struct SpareTex {
+    void* obj = nullptr;
+    int32_t index = 0, serial = 0;
+    const void* cls = nullptr;
+    int32_t w = 0, h = 0;
+    uint8_t fmt = 0, gamma = 0;
+    bool guessed = false;              // made for the back buffer's size before any backdrop call was seen (loading screens only)
+};
+SpareTex g_spare;                      // game thread
+struct SpareWant {                     // the last backdrop handler call's view (taken over or not)
+    int32_t w = 0, h = 0;
+    uint8_t fmt = 0, gamma = 0;
+    uint64_t frame = 0;
+    bool known = false;
+};
+SpareWant g_want;                      // game thread
+struct SpareRun {                      // the running menu freeze (named != 0, mode 0): since which frame, calm frames in a row
+    bool active = false;
+    uint64_t start = 0;
+    int calm = 0;
+    double ms = 0;                     // how long (a long frame counts as 50 ms)
+};
+SpareRun g_run;                        // game thread
+uint64_t g_spareNextTry = 0;           // frame
+int g_spareFails = 0;
+bool g_spareDead = false;
+bool g_lastGiven = false;              // the last takeover got the spare (read by GpuMenuShotTaken)
+SpareRun g_loadRun;                    // game thread: the running loading screen (named 0, mode 1)
+SpareRun g_upScreenRun;                // game thread (firstbuild2): the loading run the arrival rule follows, also with GpuMenuShotSpare off
+uint64_t g_upScreenRunTicks = 0;       // game thread (review4 S3-7): Ticks() at that run's first frame
+struct SparePrep {                     // game thread: the zero block of the coming make, its pages touched over several frames
+    uint8_t* zero = nullptr;
+    size_t bytes = 0, touched = 0;
+};
+SparePrep g_prep;
+// spareup: the upload pool requested for this menu run's make (game thread)
+uint64_t g_upRun = ~0ull;    // the menu run (its start frame) that requested
+uint64_t g_upReqFrame = 0;
+int g_upReq = -1;            // GpuPoolSpareUploadAhead's answer (-1 = not asked in this run)
+volatile uint8_t g_prepSink = 0;
+IdleEstimate g_spareEst;                // game thread: the last menu makes' effective costs (ms; 0 = none yet), idle_estimate.h
+uint64_t g_spareBlockRun = ~0ull;      // game thread: the menu run (its start frame) already counted as refused by the estimate alone
+double g_spareBusy[kSpareBusyN] = {};  // game thread: the last frames' busy times (ms)
+int g_spareBusyAt = 0;
+bool g_noGuess = false;                // a guessed size did not match the backdrop: no more guesses this session
+struct SpareLastMake {                 // the make of the frame before (its frame's length is known one frame later)
+    bool pending = false, loading = false;
+    uint64_t frame = 0;
+    double ms = 0, busy = 0, est = 0;
+    bool probe = false;                // made after a set-aside (idle_estimate.h)
+    IdleCause c0, c1;                  // around the make (the slow-make log)
+};
+SpareLastMake g_lastMake;
+uint64_t g_vramFrame = 0;              // the last free video memory check (behind loading screens), every 30 frames
+bool g_vramOk = false;
+std::atomic<uint64_t> s_spareOver{0}, s_spareLoadMade{0}, s_spareMenuMade{0};
+std::atomic<uint64_t> s_spareMade{0}, s_spareGiven{0}, s_spareLetGo{0}, s_spareMakeTicks{0}, s_spareNotZero{0}, s_spareNone{0};
+
+OaItem* OaItemAt(int32_t index)
+{
+    const uint8_t* const oa = g_oaArray.load(std::memory_order_acquire);
+    if (!oa || index < 0) return nullptr;
+    int32_t num;
+    memcpy(&num, oa + kOaNum, 4);
+    if (index >= num) return nullptr;
+    OaItem** chunks;
+    memcpy(&chunks, oa + kOaChunks, 8);
+    if (!chunks || !chunks[index >> 16]) return nullptr;
+    return chunks[index >> 16] + (index & 0xFFFF);
+}
+const void* ObjClass(const void* obj) { return *reinterpret_cast<const void* const*>(static_cast<const uint8_t*>(obj) + kObjClass); }
+
+// Is the item still our object (pointer, serial number [0 = none was assigned yet: any], class), rooted by us, and not garbage?
+bool SpareLive(const SpareTex& s)
+{
+    const OaItem* const it = OaItemAt(s.index);
+    return s.obj && it && it->object == s.obj && (s.serial == 0 || it->serialNumber == s.serial) && ObjClass(s.obj) == s.cls &&
+           (it->flags & kOaRootSet) && !(it->flags & kOaBad);
+}
+// Takes our root off, only where the item still holds the same object.
+void SpareUnroot(const SpareTex& s)
+{
+    OaItem* const it = OaItemAt(s.index);
+    if (s.obj && it && it->object == s.obj && (s.serial == 0 || it->serialNumber == s.serial) && ObjClass(s.obj) == s.cls)
+        _InterlockedAnd(reinterpret_cast<volatile long*>(&it->flags), ~kOaRootSet);
+}
+// Roots a fresh object (UObjectBase::AddToRoot: the RootSet bit of its FUObjectItem, set with an interlocked OR). Not an object
+// that is garbage / loading, rooted by someone already, or in a cluster (a new transient texture is none of these).
+bool SpareRoot(SpareTex& s, void* obj)
+{
+    if (!obj) return false;
+    int32_t index;
+    memcpy(&index, static_cast<uint8_t*>(obj) + kObjIndex, 4);
+    OaItem* const it = OaItemAt(index);
+    if (!it || it->object != obj) return false;
+    if ((it->flags & (kOaBad | kOaRootSet)) || it->clusterRootIndex != 0) return false;
+    _InterlockedOr(reinterpret_cast<volatile long*>(&it->flags), kOaRootSet);
+    s.obj = obj;
+    s.index = index;
+    s.serial = it->serialNumber;
+    s.cls = ObjClass(obj);
+    return true;
+}
+
+// Pure rules (self-tested). nullptr = go.
+struct SpareMakeView {
+    bool keyOn = false, installed = false, viewPinned = false;
+    int mode = 0;
+    bool dead = false, haveSpare = false, wantKnown = false, svcIdle = false, jobsIdle = false, inMenu = false;
+    uint64_t frame = 0, wantFrame = 0, nextTry = 0, runStart = 0;
+    int calm = 0;
+    int32_t w = 0, h = 0;
+    // mapbuild13: behind a loading screen; the size only guessed from the back buffer; the zero block ready; the predicted
+    // menu frame (busy + make estimate); free video memory behind the loading screen
+    bool inLoading = false, guessed = false, prepReady = true, vramOk = true;
+    uint64_t loadStart = 0;
+    double runMs = 0;        // how long the menu's freeze has been up
+    double predictedMs = 0;
+    // mapbuild13fix (review S2-2): this frame's own game-thread time so far plus the estimate (-1 = not known)
+    double nowPredictedMs = -1;
+    // idleest (review S2-1): busy time + the make set aside (IdleEstimate::lastAside) reaches the 28 ms red line
+    bool redRisk = false;
+    // spareup: the make's upload pool is being made ahead on OPF-PoolAhead (bounded wait: kSpareUploadWaitFrames)
+    bool uploadWait = false;
+};
+// The menu freeze's run: starts at the first frame the freeze is up, ends with it; counts the frames in a row that were calm.
+void SpareRunStep(SpareRun& r, bool inMenu, uint64_t frame, double intervalMs)
+{
+    if (!inMenu) {
+        r = SpareRun{};
+        return;
+    }
+    if (!r.active) {
+        r.active = true;
+        r.start = frame;
+        r.calm = 0;
+        r.ms = 0;
+    } else {
+        r.ms += std::min(intervalMs, 50.0);
+    }
+    r.calm = intervalMs <= kSpareCalmMs ? r.calm + 1 : 0;
+}
+// spareup2: may the menu spare's upload pool (poolBytes) be made behind this loading screen now? nullptr = yes. used / budget = the
+// game's video memory now (DXGI local); screenMax = the highest sample since this screen began; settled = the last kUpScreenFallN
+// samples since the area was in did not rise (review S1-1). (a) the new place's arrival is over: settled, and use + the pool at least
+// kUpScreenFallBytes under the screen's highest (an interior entry: the old place has gone; an exit's arrival is still to come, see
+// above). (b) the pool + 256 MB stay free under the budget (the spare's own behind-the-screen room rule, kSpareVramRoomBytes).
+// LoadPeakKeepsBack / LoadPeakDrain's "near" (2560 MB) does not refuse it: that is the very screen that took the game's own pool;
+// (a) keeps the pool off the arrival peak, and the watch after the request gives it back if the use climbs again (findings loadpeak:
+// the harm is crossing the budget at the arrival peak).
+const char* SpareUpScreenRule(uint64_t used, uint64_t budget, uint64_t screenMax, uint64_t poolBytes, bool settled)
+{
+    if (!used || !budget) return "the video memory figures are not known";
+    if (!settled) return "the use is still rising or not sampled 3 times yet (the new place's arrival may not be over)";
+    if (used + poolBytes + kUpScreenFallBytes > screenMax)
+        return "use + the pool not 1.5 GB under this screen's highest (the new place's arrival may still come: an exit)";
+    if (budget < used + poolBytes + kSpareVramRoomBytes) return "too close to the video memory budget (less than the pool + 256 MB free)";
+    return nullptr;
+}
+struct UpScreenState {
+    uint64_t loadStart = ~0ull;  // the loading run this screen began with
+    uint64_t maxUsed = 0;        // the highest sample of this screen before our request
+    uint64_t lastSample = 0;     // frame
+    uint64_t lastUsed = 0, lastBudget = 0;  // the newest sample
+    double upAtMs = -1;          // the first frame the area was in (ms clock; -1 = not yet)
+    double fadeAtMs = -1;        // the first frame after it that the area was no longer in (the fade-in began)
+    uint64_t prev[kUpScreenFallN] = {};  // the newest samples since the area was in (prev[0] newest)
+    int nPrev = 0;
+    uint64_t minSinceUp = ~0ull;
+    uint64_t pool = 0;           // the requested pool's bytes
+    uint64_t maxAfter = 0;       // the highest sample since the request (the watch)
+    int phase = 0;               // 0 waiting / trying, 1 requested (watching), 2 done
+    const char* lastWhy = nullptr;
+    double reqAtMs = -1;         // when the request was made (spareup2 review3 S3-3: the watch ends 5 s after it at the latest)
+    bool spareAsked = false;     // firstbuild2: the spare's upload pool was requested at this screen's request
+    bool bufGranted = false;     // ... GpuMenuShotBuffersAhead's pair was allowed in the same check
+};
+UpScreenState g_ups;           // game thread
+// One frame of a running loading screen's upload-pool decision (pure: the self-test drives it). Inputs: the loading run (~0 none)
+// and whether this frame is a loading frame, the area in (up), a sample this frame (used / budget; 0 = none), the pool's bytes (0 = no
+// size known), the loading state tracked. Actions: what the caller does.
+enum UpScreenAct { kUsNone, kUsNewScreen, kUsRequest, kUsRefused, kUsBack, kUsFade, kUsEnd };
+struct UpScreenIn {
+    double nowMs = 0;
+    uint64_t loadStart = ~0ull;
+    bool inLoading = false, up = false, tracked = true;
+    uint64_t used = 0, budget = 0, pool = 0;
+};
+bool UpScreenWantsSample(const UpScreenState& s, uint64_t frame, bool up)
+{
+    if (s.loadStart == ~0ull || s.phase == 2) return false;
+    return up || s.phase == 1 || s.lastSample == 0 || frame >= s.lastSample + kUpScreenSampleFrames;
+}
+UpScreenAct UpScreenStep(UpScreenState& s, const UpScreenIn& in, const char** why)
+{
+    *why = nullptr;
+    if (in.inLoading && in.loadStart != s.loadStart) {  // a new loading screen
+        s = UpScreenState{};
+        s.loadStart = in.loadStart;
+        if (in.used && in.used > s.maxUsed) s.maxUsed = in.used;
+        return kUsNewScreen;
+    }
+    if (s.loadStart == ~0ull || s.phase == 2) return kUsNone;
+    if (in.used) {
+        s.lastUsed = in.used;
+        s.lastBudget = in.budget;
+        if (s.phase == 0 && in.used > s.maxUsed) s.maxUsed = in.used;
+    }
+    if (s.upAtMs < 0) {
+        if (!in.up) return kUsNone;  // still loading (or a screen without StreamBehindLoadingScreen: nothing)
+        s.upAtMs = in.nowMs;
+    }
+    if (!in.up && s.fadeAtMs < 0) {  // the fade-in began
+        s.fadeAtMs = in.nowMs;
+        if (s.phase == 0) {
+            s.phase = 2;
+            *why = s.lastWhy ? s.lastWhy : "the fade-in began";
+            return kUsRefused;
+        }
+        return kUsFade;
+    }
+    if (s.phase == 1) {  // review S1-1: watched until 1 s after the fade-in
+        if (s.reqAtMs >= 0 && in.nowMs > s.reqAtMs + static_cast<double>(kUpScreenWatchCapMs)) {  // review3 S3-3: never longer
+            s.phase = 2;
+            return kUsEnd;
+        }
+        if (in.used > s.maxAfter) s.maxAfter = in.used;
+        if (in.used && in.used + s.pool + kUpScreenGuardBytes >= s.maxUsed) {
+            s.phase = 2;
+            return kUsBack;
+        }
+        if (s.fadeAtMs >= 0 && in.nowMs > s.fadeAtMs + static_cast<double>(kUpScreenWatchAfterFadeMs)) {
+            s.phase = 2;
+            return kUsEnd;
+        }
+        return kUsNone;
+    }
+    if (in.used) {
+        for (int k = kUpScreenFallN - 1; k > 0; --k) s.prev[k] = s.prev[k - 1];
+        s.prev[0] = in.used;
+        if (s.nPrev < kUpScreenFallN) ++s.nPrev;
+        if (in.used < s.minSinceUp) s.minSinceUp = in.used;
+    }
+    bool settled = s.nPrev >= kUpScreenFallN && s.prev[0] <= s.minSinceUp + kUpScreenRiseTolBytes;
+    for (int k = 0; settled && k + 1 < kUpScreenFallN; ++k)
+        if (s.prev[k] > s.prev[k + 1] + kUpScreenRiseTolBytes) settled = false;
+    const char* w = nullptr;
+    if (!in.pool) w = "no menu picture size known yet";
+    else if (!in.tracked) w = "the loading state is not tracked (its next-screen bound needs it)";
+    else w = SpareUpScreenRule(s.lastUsed, s.lastBudget, s.maxUsed, in.pool, settled);
+    const bool over = in.nowMs - s.upAtMs > static_cast<double>(kUpScreenWindowMs);
+    if (over || w) {
+        if (w) s.lastWhy = w;
+        if (!over) return kUsNone;  // try again next frame (review S2-1: never after the window)
+        s.phase = 2;
+        *why = w ? w : "the window after the area was in passed";
+        return kUsRefused;
+    }
+    return kUsRequest;
+}
+constexpr const char* kSpareNoRoom = "no room in this frame (busy time + the make's estimate over the budget)";
+constexpr const char* kSpareRedRisk = "a repeat of the slow make set aside would make a red frame (busy time + it 28 ms or more)";
+const char* SpareMakeRule(const SpareMakeView& v)
+{
+    if (!v.keyOn) return "key off";
+    if (!v.installed || !v.viewPinned) return "not available";
+    if (v.mode != 1 && v.mode != 3) return "GpuMenuShot is not taking menu screenshots over";
+    if (v.dead) return "given up for the session";
+    if (v.haveSpare) return "a spare is held";
+    if (!v.wantKnown || v.w < 16 || v.h < 16 || v.w > kSpareMaxSide || v.h > kSpareMaxSide) return "no usable size seen";
+    if (!v.svcIdle || !v.jobsIdle) return "a screenshot of ours is in flight";
+    if (v.frame < v.nextTry) return "waiting after a failure";
+    if (v.inLoading) {  // mapbuild13: behind a loading screen (not play): no frame budget, but room in video memory
+        if (v.frame < v.loadStart + kSpareLoadMinFrames) return "the loading screen is too young";
+        if (!v.vramOk) return "not enough free video memory behind this loading screen";
+        if (!v.prepReady) return "the zero block is still being prepared";
+        return nullptr;
+    }
+    if (v.guessed) return "the size is only a guess (made behind a loading screen only)";
+    if (v.frame < v.wantFrame + kSpareMinFrames) return "too soon after the last backdrop handler call";
+    if (!v.inMenu) return "not in a menu or behind a loading screen";
+    if (v.frame < v.runStart + kSpareMinRunFrames || v.runMs < kSpareMinRunMs) return "the menu's freeze is too young";
+    if (v.wantFrame < v.runStart) return "no backdrop was made in this menu (a container, a dialogue, a book)";
+    if (v.calm < kSpareCalmFrames) return "the last frames were not calm";
+    if (v.predictedMs > kSpareBudgetMs) return kSpareNoRoom;
+    if (v.nowPredictedMs > kSpareBudgetMs) return "no room left in this frame (its time so far + the make's estimate over the budget)";
+    if (v.redRisk) return kSpareRedRisk;
+    if (!v.vramOk) return "not enough free video memory";  // mapbuild13fix (review S2-1): the spare stays resident through play
+    if (!v.prepReady) return "the zero block is still being prepared";
+    if (v.uploadWait) return "its upload pool is being made ahead";
+    return nullptr;
+}
+struct SpareGiveView {
+    bool keyOn = false, active = false, room = false, haveSpare = false, live = false, shape = false, zero = false;
+};
+const char* SpareGiveRule(const SpareGiveView& v)
+{
+    if (!v.keyOn) return "key off";
+    if (!v.active) return "not inside a takeover";
+    if (!v.room) return "the job already holds 4 textures";
+    if (!v.haveSpare) return "no spare ready";
+    if (!v.live) return "the spare is no longer ours";
+    if (!v.shape) return "another size or format than the spare";
+    if (!v.zero) return "the placeholder is not zeros";
+    return nullptr;
+}
+// 66 spots of 64 bytes (the first, the last, 64 spread over the block): all zero? The placeholder is the ImageResize wrapper's
+// destination block, never written (see the zero note above): zeros from fresh OS pages at 4K, possibly old bytes below 16 MB. The
+// sample decides at each hand-out (a block that fails it is refused; a block that passes by luck gets true zeros).
+bool SampleZero(const void* data, size_t bytes)
+{
+    if (!data || bytes < 128) return false;
+    const uint8_t* const p = static_cast<const uint8_t*>(data);
+    auto zero64 = [&](size_t off) {
+        const uint64_t* q = reinterpret_cast<const uint64_t*>(p + off);
+        uint64_t acc = 0;
+        for (int i = 0; i < 8; ++i) acc |= q[i];
+        return acc == 0;
+    };
+    if (!zero64(0) || !zero64((bytes - 64) & ~size_t{63})) return false;
+    const size_t step = (bytes / 64) & ~size_t{63};
+    for (size_t i = 1; i < 64 && step; ++i)
+        if (!zero64(i * step)) return false;
+    return true;
+}
+
+// Game thread: let the spare go (the root off; the garbage collector has it from here as it has the game's own).
+void SpareRelease(const char* why)
+{
+    if (!g_spare.obj) return;
+    SpareUnroot(g_spare);
+    g_spare = {};
+    s_spareLetGo.fetch_add(1, std::memory_order_relaxed);
+    Log("[gpushot] spare placeholder texture let go: %s", why);
+}
+
+// Game thread: every backdrop handler call (taken over or not) tells the size to keep a spare for.
+void SpareNoteWant(const ImageViewPod* v)
+{
+    if (!v || g_spareGt == 0 || GetCurrentThreadId() != g_spareGt) return;
+    g_want.w = v->sizeX;
+    g_want.h = v->sizeY;
+    g_want.fmt = v->format;
+    g_want.gamma = v->gamma;
+    g_want.frame = s_gtFrames.load(std::memory_order_relaxed);
+    g_want.known = v->numSlices == 1 && v->format == kRawBgra8 && v->gamma == kGammaSrgb;
+}
+
+// Game thread, inside a takeover's placeholder call: the spare, or nullptr (the game's call runs).
+void* SpareTake(const ImageViewPod* v, int textureCount)
+{
+    SpareGiveView gv;
+    gv.keyOn = g_spareKey.load(std::memory_order_relaxed) != 0 && g_oaArray.load(std::memory_order_acquire) != nullptr;
+    gv.active = true;
+    gv.room = textureCount < 4;
+    gv.haveSpare = g_spare.obj != nullptr;
+    if (gv.haveSpare) {
+        gv.live = SpareLive(g_spare);
+        gv.shape = v && v->rawData && v->numSlices == 1 && v->sizeX == g_spare.w && v->sizeY == g_spare.h && v->format == g_spare.fmt &&
+                   v->gamma == g_spare.gamma;
+        gv.zero = gv.shape && SampleZero(v->rawData, static_cast<size_t>(g_spare.w) * static_cast<size_t>(g_spare.h) * 4);
+    }
+    if (const char* why = SpareGiveRule(gv)) {
+        if (!gv.haveSpare) s_spareNone.fetch_add(1, std::memory_order_relaxed);
+        else if (gv.keyOn && gv.room && (!gv.live || !gv.shape)) {  // stale: made again in a calm frame
+            if (!gv.shape && g_spare.guessed && !g_noGuess) {
+                g_noGuess = true;  // the backdrop is not the back buffer's size: no more guesses this session
+                Log("[gpushot] spare placeholder texture: the back buffer's size (%dx%d) was not the backdrop's; made for the backdrop's "
+                    "size from now on", g_spare.w, g_spare.h);
+            }
+            SpareRelease(why);
+        }
+        else if (gv.keyOn && gv.room && !gv.zero) s_spareNotZero.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    void* const tex = g_spare.obj;
+    SpareUnroot(g_spare);  // from here the texture lives as the game's own
+    g_spare = {};
+    s_spareGiven.fetch_add(1, std::memory_order_relaxed);
+    g_lastGiven = true;
+    return tex;
+}
+
+// mapbuild13: the zero block of the coming make. Its pages are touched over several frames (a read of each page: fresh pages
+// read as zeros, the bytes do not change), so the make's own frame no longer pays their first-touch faults (a third of the make's
+// faults; findings shotsparem: the make's copies were 4-5 + 3-4 ms, up to 9.6 / 13.9 ms). Freed at the make, or when the menu or
+// loading screen ends without one (never held in play). Returns 1 ready, 0 not yet, -1 no memory.
+void PrepFree()
+{
+    if (g_prep.zero) VirtualFree(g_prep.zero, 0, MEM_RELEASE);
+    g_prep = {};
+}
+int PrepStep(size_t bytes, bool mayTouch)
+{
+    if (g_prep.zero && g_prep.bytes != bytes) PrepFree();
+    if (!g_prep.zero) {
+        g_prep.zero = static_cast<uint8_t*>(VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!g_prep.zero) return -1;
+        g_prep.bytes = bytes;
+        g_prep.touched = 0;
+    }
+    if (g_prep.touched >= bytes) return 1;
+    if (mayTouch) {
+        const size_t end = bytes - g_prep.touched > kSparePrefaultBytes ? g_prep.touched + kSparePrefaultBytes : bytes;
+        uint8_t acc = 0;
+        for (size_t o = g_prep.touched; o < end; o += 4096) acc |= reinterpret_cast<volatile const uint8_t*>(g_prep.zero)[o];
+        g_prepSink = g_prepSink | acc;
+        g_prep.touched = end;
+    }
+    return 0;  // the frame that touched pages makes nothing (one piece of work per frame)
+}
+// The make's estimate (ms) for a w x h spare: the largest of the last menu makes' effective costs, or the start value scaled by pixels.
+double SpareStartEstMs(int32_t w, int32_t h)
+{
+    const double scaled = kSpareInitEstMs * (static_cast<double>(w) * static_cast<double>(h)) / (3840.0 * 2160.0);
+    return scaled > 2.0 ? scaled : 2.0;
+}
+double SpareEstMs(int32_t w, int32_t h)
+{
+    const double e = g_spareEst.Max();
+    return e > 0 ? e : SpareStartEstMs(w, h);
+}
+double SpareBusyMs()
+{
+    double b = 0;
+    for (double x : g_spareBusy) b = x > b ? x : b;
+    return b;
+}
+
+void SpareFail(uint64_t frame, const char* why)
+{
+    g_spareNextTry = frame + kSpareRetryFrames;
+    if (++g_spareFails >= kSpareMaxFails) {
+        g_spareDead = true;
+        Log("[gpushot] spare placeholder texture: %d failures in a row (%s): not made again this session", g_spareFails, why);
+    } else {
+        Log("[gpushot] spare placeholder texture not made (%s): next try after %llu frames", why, static_cast<unsigned long long>(kSpareRetryFrames));
+    }
+}
+
+// Game thread, a calm frame of an open menu with room for it, or behind a loading screen: the same call the handler makes, on
+// the prepared block of zero pages (VirtualAlloc: zeros; only read since).
+void SpareMake(uint64_t frame, const SpareMakeView& mv, int32_t w, int32_t h, uint8_t fmt, uint8_t gamma, bool guessed, double busy, double est)
+{
+    void* tex = nullptr;
+    double ms = 0;
+    IdleCause c0, c1;
+    {
+        ImageViewPod v{};
+        v.sizeX = w;
+        v.sizeY = h;
+        v.numSlices = 1;
+        v.format = fmt;
+        v.gamma = gamma;
+        v.rawData = g_prep.zero;
+        c0 = IdleCauseNow();
+        const uint64_t t0 = Ticks();
+        tex = reinterpret_cast<CreateTexFn>(g_sites.createTex)(&v);  // the target itself: not through CreateTexHook
+        const uint64_t dt = Ticks() - t0;
+        c1 = IdleCauseNow();
+        ms = Ms(dt);
+        s_spareMakeTicks.fetch_add(dt, std::memory_order_relaxed);
+    }
+    PrepFree();
+    SpareTex s;
+    if (tex && SpareRoot(s, tex)) {
+        s.w = w;
+        s.h = h;
+        s.fmt = fmt;
+        s.gamma = gamma;
+        s.guessed = guessed;
+        g_spare = s;
+        g_spareFails = 0;
+        g_lastMake = SpareLastMake{true, mv.inLoading, frame, ms, busy, est, g_spareEst.asideSinceBuild > 0, c0, c1};
+        (mv.inLoading ? s_spareLoadMade : s_spareMenuMade).fetch_add(1, std::memory_order_relaxed);
+        const uint64_t n = s_spareMade.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 4 || n % 50 == 0) {
+            if (mv.inLoading)
+                Log("[gpushot] spare placeholder texture %dx%d made ahead behind a loading screen (%.2f ms; #%llu)%s: frame %llu = %llu "
+                    "after the loading screen began; rooted, handed out at the next takeover", w, h, ms, static_cast<unsigned long long>(n),
+                    guessed ? " for the back buffer's size" : "", static_cast<unsigned long long>(frame),
+                    static_cast<unsigned long long>(frame - mv.loadStart));
+            else
+                Log("[gpushot] spare placeholder texture %dx%d made ahead in a menu frame (%.2f ms; #%llu): frame %llu = %llu after the "
+                    "menu's freeze began, %llu after the last backdrop call, %d calm frames in a row, busy %.1f + estimate %.1f ms; rooted, "
+                    "handed out at the next takeover", w, h, ms, static_cast<unsigned long long>(n), static_cast<unsigned long long>(frame),
+                    static_cast<unsigned long long>(frame - mv.runStart), static_cast<unsigned long long>(frame - mv.wantFrame), mv.calm, busy, est);
+        }
+        return;
+    }
+    // Not kept (no texture, the object not rootable): whatever was made is garbage for the collector.
+    SpareFail(frame, !tex ? "no texture" : "the texture could not be rooted");
+}
+
+// Game thread, the frame after a make: that frame's length (the interval that ended now holds the make). A menu make's effective
+// cost (the frame minus the busy time it was predicted from, at least the make itself) feeds the estimate; a menu frame of 28 ms or
+// more is counted and logged.
+void SpareAfterMake(uint64_t frame, double intervalMs)
+{
+    if (!g_lastMake.pending) return;
+    if (frame != g_lastMake.frame + 1) {  // a frame was missed: no reading
+        g_lastMake.pending = false;
+        return;
+    }
+    const SpareLastMake m = g_lastMake;
+    g_lastMake.pending = false;
+    if (m.loading) {
+        if (s_spareLoadMade.load(std::memory_order_relaxed) <= 4)
+            Log("[gpushot] spare make frame behind the loading screen: %.1f ms (make %.2f ms)", intervalMs, m.ms);
+        return;
+    }
+    // the make frame's busy time (its interval minus the cap wait that ended it; mapbuild13fix, review S3-1) above the busy
+    // time it was predicted with = the make's effective cost
+    const double sleepMs = static_cast<double>(NpcPacingLastSleepUs()) / 1000.0;
+    double eff = (intervalMs > sleepMs ? intervalMs - sleepMs : 0.0) - m.busy;
+    if (eff < m.ms) eff = m.ms;
+    const bool slow = m.busy + eff > kSpareBudgetMs;  // this cost alone would refuse the next try (admission)
+    const bool over = intervalMs >= kSpareOverMs;     // the make's frame was red (back-off and guard)
+    const bool grew = g_spareEst.Add(eff, slow, over);
+    if (over) s_spareOver.fetch_add(1, std::memory_order_relaxed);
+    if (over || s_spareMenuMade.load(std::memory_order_relaxed) <= 4)
+        Log("[gpushot] spare make frame in the menu: %.1f ms%s (make %.2f ms, predicted %.1f = busy %.1f + estimate %.1f; next estimate %.1f)",
+            intervalMs, over ? " (28 ms or more)" : "", m.ms, m.busy + m.est, m.busy, m.est, SpareEstMs(1, 1));
+    if (slow && IdleEstimate::LogDue(g_spareEst.slowBuilds)) {  // idleest: what the slow make's frame was doing (capped)
+        char why[200];
+        IdleCauseText(m.c0, m.c1, m.ms, why, sizeof why);
+        Log("[gpushot] slow spare make in the menu: effective %.1f ms (make itself %.2f; frame %.1f, busy before %.1f)%s, menu make #%llu: "
+            "during the make %s; next estimate %.1f ms, set aside after %d refused menus%s", eff, m.ms, intervalMs, m.busy,
+            m.probe ? " [probe after a set-aside]" : "", static_cast<unsigned long long>(s_spareMenuMade.load(std::memory_order_relaxed)),
+            why, SpareEstMs(1, 1), g_spareEst.gap, grew ? " (gap doubled)" : "");
+    }
+}
+
+// spareup2, game thread, every frame of a running GpuMenuShotSpare: behind a loading screen, sample its video memory; once the new
+// place's area is in (StreamBehindDestinationUp), request the next menu make's upload pool if UpScreenStep allows (one line per screen)
+// The upload's bytes of a w x h BGRA8 picture: rows padded to 256 bytes (D3D12_TEXTURE_DATA_PITCH_ALIGNMENT; review S3-5: 3440x1440
+// is 92 KB more than w * h * 4)
+uint64_t UpScreenUploadBytes(uint64_t w, uint64_t h) { return ((w * 4 + 255) & ~255ull) * h; }
+uint64_t UpScreenPoolBytes(uint64_t bytes)
+{
+    uint64_t p = 8ull << 20;  // the upload big-block allocator's default pool; above it the next power of two (UE 5.3 CreateNewPool)
+    while (p < bytes && p < (64ull << 20)) p <<= 1;
+    return p;
+}
+bool UpScreenVram(uint64_t* used, uint64_t* budget)
+{
+    *used = *budget = 0;
+    IDXGIAdapter3* const ad = GameAdapter();
+    DXGI_QUERY_VIDEO_MEMORY_INFO mi{};
+    if (!ad || FAILED(ad->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mi))) return false;
+    *used = mi.CurrentUsage;
+    *budget = mi.Budget;
+    return true;
+}
+// Game thread, every frame while GpuMenuShotSpare runs or GpuMenuShotBuffersAhead is on (UpScreenTick): the arrival rule for both
+// behind-the-screen makes, one check for the spare's upload pool and the takeover's pair together (firstbuild2, review3 S2).
+void SpareUpScreenFrame(uint64_t frame, bool inLoading)
+{
+    const bool up = StreamBehindDestinationUp();
+    UpScreenIn in;
+    in.nowMs = Ms(Ticks());
+    in.loadStart = g_upScreenRun.active ? g_upScreenRun.start : ~0ull;
+    in.inLoading = inLoading;
+    in.up = up;
+    in.tracked = LoadingScreenNow() >= 0;
+    const bool newScreen = inLoading && in.loadStart != g_ups.loadStart;
+    if (newScreen || UpScreenWantsSample(g_ups, frame, up)) {
+        g_ups.lastSample = frame;
+        if (!UpScreenVram(&in.used, &in.budget)) in.used = in.budget = 0;
+    }
+    uint64_t bytes = 0;
+    if (!g_upSpareLive) bytes = 0;  // GpuMenuShotSpare not running: its pool is no part of the rule
+    else if (g_want.known) bytes = UpScreenUploadBytes(static_cast<uint64_t>(g_want.w), static_cast<uint64_t>(g_want.h));
+    else if (!g_noGuess && g_bbFormat.load(std::memory_order_relaxed) >= 0)
+        bytes = UpScreenUploadBytes(static_cast<uint64_t>(g_bbW.load(std::memory_order_relaxed)), static_cast<uint64_t>(g_bbH.load(std::memory_order_relaxed)));
+    const uint64_t spPool = bytes ? UpScreenPoolBytes(bytes) : 0;
+    const uint64_t bufBytes = !g_bufGo && !g_bufAheadMade ? g_upBufWant : 0;  // GpuMenuShotBuffersAhead's pair, when it waits for the rule
+    in.pool = spPool + bufBytes;  // ONE check for both makes on this screen (review3 S2)
+    const char* why = nullptr;
+    const double sinceUp = g_ups.upAtMs >= 0 ? in.nowMs - g_ups.upAtMs : 0.0;
+    const UpScreenAct act = UpScreenStep(g_ups, in, &why);
+    if (newScreen) g_ups.lastSample = frame;
+    if (act == kUsNewScreen || act == kUsRefused) g_bufGo = false, g_upBufWant = 0;
+    const auto mb = [](uint64_t b) { return static_cast<unsigned long long>(b >> 20); };
+    switch (act) {
+    case kUsNewScreen:
+        GpuPoolSpareUploadScreenBegan();  // review S2-2: a screen pool of an earlier screen is looked at now
+        break;
+    case kUsRefused:
+        Log("[gpushot] %s behind this loading screen: not requested, %s (%.0f ms after the area was in; video memory "
+            "%llu MB, this screen's highest %llu MB, budget %llu MB, pool %llu MB, takeover pair %llu MB)",
+            spPool && bufBytes ? "spare's upload pool and the takeover's pair" : bufBytes ? "the takeover's pair (GpuMenuShotBuffersAhead)" : "spare's upload pool",
+            why, sinceUp, mb(g_ups.lastUsed), mb(g_ups.maxUsed), mb(g_ups.lastBudget), mb(spPool), mb(bufBytes));
+        break;
+    case kUsRequest: {
+        static const char* const kAns[] = {"requested (made on OPF-PoolAhead now, held for the next menu make)", "one of ours already held",
+                                           "no game call of that pool size seen yet", "off (switch, GpuPoolSpareAhead, MemoryRelief)",
+                                           "not needed: the game holds a pool of that size (none given back since it made one)",
+                                           "UploadMemoryKeep does not keep pools for the session"};
+        const int r = spPool ? GpuPoolSpareUploadBehindScreen(bytes) : -2;
+        if ((r == 1 || r == 4) && !bufBytes) {  // review S3-3: ours of an earlier screen not yet gone, or the hand-back still to come: try again
+            g_ups.lastWhy = kAns[r];
+            break;
+        }
+        g_ups.spareAsked = r == 0;
+        if (bufBytes) g_ups.bufGranted = true, g_bufGo = true;  // the pair: made at BuffersAheadStep's next call, still behind the screen
+        if (g_ups.spareAsked || g_ups.bufGranted) {
+            g_ups.phase = 1;
+            g_ups.pool = (g_ups.spareAsked ? spPool : 0) + (g_ups.bufGranted ? bufBytes : 0);
+            g_ups.reqAtMs = in.nowMs;
+        } else g_ups.phase = 2;
+        Log("[gpushot] behind this loading screen, %.0f ms after the area was in: spare's upload pool %s; takeover pair %s (video memory "
+            "%llu MB, this screen's highest %llu MB, lowest since the area was in %llu MB, budget %llu MB, pool %llu MB, pair %llu MB: one check)",
+            sinceUp, r >= 0 && r < 6 ? kAns[r] : "not wanted", bufBytes ? "allowed (GpuMenuShotBuffersAhead)" : "not wanted", mb(g_ups.lastUsed),
+            mb(g_ups.maxUsed), mb(g_ups.minSinceUp), mb(g_ups.lastBudget), mb(spPool), mb(bufBytes));
+        break;
+    }
+    case kUsFade: {  // review S2-1: a pending request is dropped now; the make's time against the fade-in
+        bool spareDone = true;
+        if (g_ups.spareAsked) {
+            double before = -1;
+            const int s = GpuPoolSpareUploadScreenFade(&before);
+            static const char* const kFade[] = {"none of ours held (given back or taken)", "still pending: dropped, never made",
+                                                "still being made: it ends after the fade-in", "made"};
+            Log("[gpushot] spare's upload pool behind this loading screen at the fade-in (%.0f ms after the area was in): %s; made %.0f ms "
+                "before the fade-in began", sinceUp, kFade[s & 3], before);
+            spareDone = s == 0 || s == 1;
+        }
+        if (g_bufGo && !g_bufAheadMade) {  // the pair allowed but not made yet: dropped, never made in play
+            g_bufGo = false, g_upBufWant = 0;
+            Log("[gpushot] GpuMenuShotBuffersAhead: the pair allowed behind this loading screen was not made before the fade-in: dropped");
+        }
+        if (spareDone && !(g_ups.bufGranted && g_bufAheadMade)) g_ups.phase = 2;
+        break;
+    }
+    case kUsBack:
+        if (g_ups.spareAsked) GpuPoolSpareUploadScreenBack();
+        if (g_ups.bufGranted) {
+            g_bufGo = false, g_upBufWant = 0;
+            if (g_bufAheadMade) BufAheadGiveBack("the video memory use climbed back toward this loading screen's highest");
+        }
+        Log("[gpushot] behind this loading screen: %s given back, the video memory use climbed back toward this screen's "
+            "highest (%llu MB now, highest before the request %llu MB, pool %llu MB; %s the fade-in)",
+            g_ups.spareAsked && g_ups.bufGranted ? "spare's upload pool and the takeover's pair" : g_ups.bufGranted ? "the takeover's pair" : "spare's upload pool",
+            mb(g_ups.lastUsed), mb(g_ups.maxUsed), mb(g_ups.pool), g_ups.fadeAtMs >= 0 ? "after" : "before");
+        break;
+    case kUsEnd:
+        Log("[gpushot] spare's upload pool behind this loading screen: the watch ended 1 s after the fade-in, kept (highest since the "
+            "request %llu MB, highest before it %llu MB, pool %llu MB)", mb(g_ups.maxAfter), mb(g_ups.maxUsed), mb(g_ups.pool));
+        break;
+    default:
+        break;
+    }
+}
+
+// Game thread, every frame after SpareFrame (firstbuild2): the arrival rule's screen, followed while GpuMenuShotSpare runs or
+// GpuMenuShotBuffersAhead is on or its pair is watched; its own loading run, so that it works with either key alone.
+void UpScreenTick()
+{
+    if (!g_upSpareLive && !g_bufAheadKey.load(std::memory_order_relaxed) && !g_bufAheadMade && !g_bufGo) {
+        g_upScreenRun = SpareRun{};
+        return;
+    }
+    const uint64_t frame = s_gtFrames.load(std::memory_order_relaxed);
+    int32_t named = 0, fmode = 0;
+    const bool inLoading = ReadMenuFreeze(&named, &fmode) && named == 0 && fmode == 1;
+    const bool was = g_upScreenRun.active;
+    SpareRunStep(g_upScreenRun, inLoading, frame, 0.0);
+    if (g_upScreenRun.active && !was) g_upScreenRunTicks = Ticks();
+    SpareUpScreenFrame(frame, inLoading);
+}
+// Game thread, every frame (GpuMenuShotGameThreadFrame): the spare is let go when it is switched off, made when a calm frame comes.
+void SpareFrame(uint64_t intervalTicks)
+{
+    g_upSpareLive = false;
+    if (!g_spareGt) g_spareGt = GetCurrentThreadId();
+    const uint64_t frame = s_gtFrames.load(std::memory_order_relaxed);
+    const double intervalMs = Ms(intervalTicks);
+    SpareAfterMake(frame, intervalMs);
+    SpareMakeView v;
+    v.keyOn = g_spareKey.load(std::memory_order_relaxed) != 0 && g_oaArray.load(std::memory_order_acquire) != nullptr;
+    v.installed = g_installed;
+    v.viewPinned = g_viewPinned;
+    v.mode = GpuMenuShotMode();
+    if (g_spare.obj && (!v.keyOn || (v.mode != 1 && v.mode != 3))) {
+        SpareRelease(!v.keyOn ? "GpuMenuShotSpare switched off" : "GpuMenuShot no longer takes the screenshots over");
+        PrepFree();
+        return;
+    }
+    if (g_spare.obj && (frame & 127) == 0 && !SpareLive(g_spare)) SpareRelease("the object is no longer ours");  // the garbage collector or someone else
+    v.dead = g_spareDead;
+    v.haveSpare = g_spare.obj != nullptr;
+    if (!v.keyOn || !v.installed || v.dead || (v.mode != 1 && v.mode != 3)) {
+        g_run = SpareRun{};
+        g_loadRun = SpareRun{};
+        PrepFree();
+        return;
+    }
+    // The menu freeze's run (also while a spare is held: the open's own backdrop call must fall inside the run it is judged by),
+    // the loading screen's run, and this frame's busy time (the interval minus the frame-rate cap's wait; NpcCreationPacing
+    // measures the wait; without it the whole interval counts as busy, so a capped menu frame never has room).
+    int32_t named = 0, fmode = 0;
+    const bool known = ReadMenuFreeze(&named, &fmode);
+    v.inMenu = known && named != 0 && fmode == 0;     // a menu or a dialogue
+    v.inLoading = known && named == 0 && fmode == 1;  // a loading screen
+    SpareRunStep(g_run, v.inMenu, frame, intervalMs);
+    SpareRunStep(g_loadRun, v.inLoading, frame, intervalMs);
+    {
+        const double sleepMs = static_cast<double>(NpcPacingLastSleepUs()) / 1000.0;
+        const double busy = intervalMs > sleepMs ? intervalMs - sleepMs : 0.0;
+        g_spareBusy[g_spareBusyAt] = busy;
+        g_spareBusyAt = (g_spareBusyAt + 1) % kSpareBusyN;
+    }
+    g_upSpareLive = true;  // spareup2: its pool asked behind the door's loading screen (UpScreenTick; also while a spare is held)
+    if (g_upReq == 0 && !v.inMenu) {  // spareup (review S3-4): the menu run that asked ended without a make: ours goes back soon
+        GpuPoolSpareUploadDone();
+        g_upReq = -1;
+    }
+    if (v.haveSpare || (!v.inMenu && !v.inLoading)) {  // the cheap exits first (every frame)
+        PrepFree();
+        return;
+    }
+    // The size: the last backdrop handler call's; before the session's first one, behind a loading screen only, the back
+    // buffer's (GpuMenuShotProbeAhead knows it; checked at the hand-out like any spare).
+    int32_t w = 0, h = 0;
+    uint8_t fmt = 0, gamma = 0;
+    if (g_want.known) {
+        w = g_want.w;
+        h = g_want.h;
+        fmt = g_want.fmt;
+        gamma = g_want.gamma;
+    } else if (v.inLoading && !g_noGuess && g_bbFormat.load(std::memory_order_relaxed) >= 0) {
+        w = g_bbW.load(std::memory_order_relaxed);
+        h = g_bbH.load(std::memory_order_relaxed);
+        fmt = kRawBgra8;  // the handler's view is always BGRA8 / sRGB (kViewBuild pins it)
+        gamma = kGammaSrgb;
+        v.guessed = true;
+    } else {
+        PrepFree();
+        return;
+    }
+    v.wantKnown = true;
+    v.w = w;
+    v.h = h;
+    v.wantFrame = g_want.frame;
+    v.frame = frame;
+    v.nextTry = g_spareNextTry;
+    v.runStart = g_run.start;
+    v.loadStart = g_loadRun.start;
+    v.calm = g_run.calm;
+    v.runMs = g_run.ms;
+    v.svcIdle = SvcState() == 0;
+    v.jobsIdle = true;
+    for (int i = 0; i < kJobs; ++i) {
+        const int st = g_jobs[i].state.load(std::memory_order_acquire);
+        if (st == 1 || st == 2) v.jobsIdle = false;
+    }
+    if (w < 16 || h < 16 || w > kSpareMaxSide || h > kSpareMaxSide || frame < g_spareNextTry) return;
+    // The zero block: prepared behind a loading screen from its 10th frame, in a menu that made a backdrop from its 12th frame
+    // (calm frames only: one 2 MB slice of first touches, ~0.3-0.6 ms, per frame).
+    const bool prepWanted = v.inLoading ? frame >= g_loadRun.start + 10
+                                        : (g_want.frame >= g_run.start && frame >= g_run.start + kSparePrepMenuFrames);
+    if (!prepWanted) {
+        PrepFree();
+        return;
+    }
+    const int prep = PrepStep(static_cast<size_t>(w) * static_cast<size_t>(h) * 4, v.inLoading || intervalMs <= kSpareCalmMs);
+    if (prep < 0) {
+        SpareFail(frame, "no memory for the zero block");
+        return;
+    }
+    v.prepReady = prep > 0;
+    // spareup (S-051): in a menu, the make's 32 MB upload pool is requested once per menu run when the zero block starts being
+    // prepared (~18 frames before the earliest make), made on OPF-PoolAhead; the make waits for it at most kSpareUploadWaitFrames
+    if (!v.inLoading && g_upRun != g_run.start) {
+        g_upRun = g_run.start;
+        g_upReqFrame = frame;
+        g_upReq = GpuPoolSpareUploadAhead(static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4);
+    }
+    v.uploadWait = !v.inLoading && g_upRun == g_run.start && g_upReq == 0 && frame < g_upReqFrame + kSpareUploadWaitFrames &&
+                   GpuPoolSpareUploadState() == 1;
+    const double busy = SpareBusyMs(), est = SpareEstMs(w, h);
+    v.predictedMs = busy + est;
+    v.redRisk = g_spareEst.RedRisk(busy, kSpareOverMs);
+    {
+        const int64_t nowUs = NpcPacingSinceCapEndUs();
+        if (nowUs >= 0) v.nowPredictedMs = static_cast<double>(nowUs) / 1000.0 + est;
+    }
+    // free video memory (cached: every 30 frames, and anew at each loading screen; behind loading screens and in menus alike,
+    // mapbuild13fix review S2-1: a menu-made spare stays resident through play until the next menu)
+    if (v.prepReady && (g_vramFrame == 0 || (v.inLoading && g_vramFrame < g_loadRun.start) || frame >= g_vramFrame + 30)) {
+        g_vramFrame = frame;
+        g_vramOk = false;
+        if (IDXGIAdapter3* const ad = GameAdapter()) {
+            DXGI_QUERY_VIDEO_MEMORY_INFO mi{};
+            if (SUCCEEDED(ad->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mi)))
+                g_vramOk = mi.Budget > mi.CurrentUsage && mi.Budget - mi.CurrentUsage >= static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4 + kSpareVramRoomBytes;
+        }
+    }
+    v.vramOk = g_vramOk;
+    if (const char* why = SpareMakeRule(v)) {
+        // idleest: a menu refused by the estimate alone (its calm frames would fit a make at the start estimate), once per menu run
+        if (why == kSpareNoRoom && g_spareBlockRun != g_run.start && busy + SpareStartEstMs(w, h) <= kSpareBudgetMs) {
+            g_spareBlockRun = g_run.start;
+            const double was = g_spareEst.NoteBlocked();
+            if (was > 0 && IdleEstimate::LogDue(g_spareEst.asides))
+                Log("[gpushot] spare make estimate: the %.1f ms make set aside after %d menus refused by it alone (busy %.1f ms); "
+                    "estimate now %.1f ms (set-asides %llu)", was, g_spareEst.gap, busy, SpareEstMs(w, h),
+                    static_cast<unsigned long long>(g_spareEst.asides));
+        }
+        return;
+    }
+    const int upState = v.inLoading ? -1 : GpuPoolSpareUploadState();
+    SpareMake(frame, v, w, h, fmt, gamma, v.guessed, busy, est);
+    if (!v.inLoading) {  // spareup: which path its upload pool takes (one line per menu make; the pool's own lines say the rest)
+        static const char* const kReq[] = {"requested ahead", "one already held", "not requested: no upload of this size seen yet",
+                                           "not requested: GpuMenuShotSpareUploadAhead or GpuPoolSpareAhead off, or our keeps given back now",
+                                           "not requested: the game holds a pool of that size (none given back since it made one)"};
+        Log("[gpushot] spare make in a menu, its upload pool: %s; %s at the make (%llu frames after the request)",
+            g_upReq >= 0 && g_upReq < 5 ? kReq[g_upReq] : "-",
+            upState == 2 ? "ours ready for the make's upload" : upState == 1 ? "ours still being made (the wait ran out)" :
+                                                                "none ours (the render thread makes it if no kept pool fits)",
+            static_cast<unsigned long long>(frame - g_upReqFrame));
+        // review S3-4: held until 2 s after the make (the render thread takes it before); spareup2: also one made behind the screen
+        if (g_upReq == 0 || upState == 2) GpuPoolSpareUploadDone();
+        g_upReq = -1;
+    }
+}
+
 void* CreateTexHook(const void* imageView)
 {
+    const ImageViewPod* const view = static_cast<const ImageViewPod*>(imageView);
+    SpareNoteWant(view);
+    if (t_active && t_job && g_spareGt != 0 && GetCurrentThreadId() == g_spareGt)
+        if (void* const spare = SpareTake(view, t_job->textureCount)) {
+            t_job->textures[t_job->textureCount++] = spare;
+            return spare;
+        }
     void* const t = reinterpret_cast<CreateTexFn>(g_sites.createTex)(imageView);
     if (t_active && t_job && t) {
         if (t_job->textureCount < 4) t_job->textures[t_job->textureCount++] = t;
@@ -1197,6 +2215,292 @@ void SetGpuMenuShot(int mode, bool hdrMenuBackground)
                           "own picture (slow), then as 1");
 }
 
+// The handler's view construction up to its CreateTexture2DFromImage call is the pinned one (also self-tested on the mapped exe).
+bool GpuMenuShotViewBuildFound(const uint8_t* handler)
+{
+    return handler && MatchesAt(handler + kViewBuildAt, ParsePattern(kViewBuild));
+}
+
+// menushotspare (S-051 stage 1d): live 0/1 (monitor thread, each second). Not available (key stays 0, logged once): GpuMenuShot is
+// not installed, GUObjectArray is not found, or the handler's view construction is not the pinned one.
+void SetGpuMenuShotSpare(int on)
+{
+    on = on != 0 ? 1 : 0;
+    static bool unavailableLogged = false;
+    if (on) {
+        const char* why = nullptr;
+        if (!g_installed) {
+            // The monitor thread may call before the start-up install is through: quiet for the first ~30 calls (about 30 s).
+            static int notInstalledCalls = 0;
+            if (++notInstalledCalls < 30) return;
+            why = "GpuMenuShot is not installed (it installs at start-up when its key is not 0)";
+        } else {
+            if (!g_oaArray.load(std::memory_order_acquire)) {
+                static bool tried = false;
+                if (!tried) { tried = true; g_oaArray.store(FindObjectArrayFromDtor(), std::memory_order_release); }
+            }
+            if (!g_oaArray.load(std::memory_order_acquire)) why = "GUObjectArray not found";
+            else {
+                g_viewPinned = GpuMenuShotViewBuildFound(g_sites.handler);
+                if (!g_viewPinned) why = "the handler's image view is not built as expected";
+            }
+        }
+        if (why) {
+            if (!unavailableLogged) Log("[gpushot] GpuMenuShotSpare unavailable: %s", why);
+            unavailableLogged = true;
+            on = 0;
+        }
+    }
+    if (g_spareKey.exchange(on) != on)
+        Log("[gpushot] GpuMenuShotSpare %d: %s", on, on ? "a placeholder texture is made ahead in a calm menu frame and handed out at the "
+                                                         "next takeover (about 32 MB of video and system memory at 4K)"
+                                                       : "the takeover's placeholder texture is made by the game's call as before (a spare held is let go)");
+}
+
+// mapbuild13 (L1): the probe-ahead rule (self-tested). nullptr = probe now.
+const char* GpuMenuShotProbeAheadRule(const GpuMenuShotProbeAheadView& v)
+{
+    if (!v.keyOn) return "key off";
+    if (!v.installed || v.mode == 0) return "GpuMenuShot is not taking menu screenshots over";
+    if (!v.playSeen) return "before the end of the session's first loading screen";
+    if (v.setup < 0) return "the setup is not decided yet";
+    if (v.setup > 0) return "not on this setup";
+    if (v.inTakeover || !v.svcIdle || !v.jobsIdle) return "a screenshot of ours is in flight";
+    if (v.sinceLastMs < kProbeAheadSoonMs) return "probed a moment ago";
+    if (v.formatKnown && !v.wanted && v.sinceLastMs < kProbeAheadEveryMs) return "known and probed recently";
+    return nullptr;
+}
+
+
+// ---- GpuMenuShotBuffersAhead (firstbuild 2026-12-17, S-051; findings "2026-12-17 firstrest": savestall 3.7-4.7 ms in the session's
+// first map opening's frame-1 tail against 0.2-0.3 later, 2 x 31.6 MB made in it) ----
+// The takeover's two conversion buffers (and its root signature, pipeline state and tables) are made the first time a menu screenshot is
+// taken over, inside the session's first menu opening. With this key they are made behind a loading screen before it: the same
+// EnsureResources call with the back buffer's size (learned there by the same probe GpuMenuShotProbeAhead makes in play: a 1x1
+// GetViewportScreenShot with our marker and no flush; on the render thread only the back buffer's description is read). Identical
+// result: the buffers are written by every job before they are read. Only behind a loading screen (no named freeze), only while no
+// screenshot of ours is in flight, never on a setup the takeover is not made on (gh54), never under MemoryRelief / LoadPeakKeepsBack's
+// give-back, and (firstbuild2, review3 S2-5) only when spareup2's arrival rule allows it (SpareUpScreenFrame: after the area is in, the
+// use not rising and use + the pair (+ the spare's upload pool when that is asked on the same screen: one check) at least 1.5 GB under
+// the screen's highest, the pool + 256 MB free under the budget: an interior entry after the old place has gone; exits are refused, the
+// first menu makes the pair as before), watched to 1 s after the fade-in (5 s after the request at most) and given back if the use climbs
+// back toward the highest. A pair made ahead and not used yet is given back when relief comes, when the setup turns out not to be taken
+// over, when the key or GpuMenuShot is switched off. A
+// screenshot at another size makes its own pair as before (after 2 s). User 2026-12-17: ~63 MB more video memory from the loading screen
+// to the first menu is accepted for this (above the 32 MB of things built behind loading screens); its public default is decided at
+// release prep from the test.
+std::atomic<int> g_bufAheadKey{0};
+std::atomic<bool> g_bufAheadRelief{false};   // MemoryRelief's own (RAM short) or VramDemote: never made, a made pair goes back
+std::atomic<bool> g_bufAheadLoadPeak{false}; // T5 (firstbuild2): LoadPeakKeepsBack's episode: does not block the make on the screen the arrival
+                                             // rule allowed (the fall rule and the watch guard the peak); a pair made on an EARLIER screen goes back
+uint64_t g_bufMadeLoad = 0;                  // GT: g_upScreenRun.start of the loading screen that made the pair ahead
+std::atomic<uint32_t> g_bufAheadMarginMB{2560};
+uint64_t g_bufAheadTry = 0;     // GT: Ticks of the last probe or memory check
+const char* g_bufAheadWhy = nullptr;  // GT: the last reason nothing was made (logged once per change)
+std::atomic<uint64_t> s_bufAheadMade{0}, s_bufAheadBack{0};
+
+void BufAheadNote(const char* why)
+{
+    if (why == g_bufAheadWhy) return;
+    g_bufAheadWhy = why;
+    if (why) Log("[gpushot] GpuMenuShotBuffersAhead: not made behind this loading screen: %s", why);
+}
+
+void BufAheadGiveBack(const char* why)
+{
+    std::lock_guard<std::mutex> lock(g_resLock);
+    if (!g_inBuf) g_bufAheadMade = false;  // review3 S3-1: the pair went elsewhere (a failed make for another size): no flag left behind
+    if (!g_bufAheadMade || !g_inBuf) return;
+    g_inBuf->Release();
+    g_outBuf->Release();
+    g_inBuf = g_outBuf = nullptr;
+    if (g_readback) { g_readback->Release(); g_readback = nullptr; g_readbackMap = nullptr; }
+    g_resW = g_resH = 0;
+    g_bufAheadMade = false;
+    const uint64_t back = s_bufAheadBack.fetch_add(1, std::memory_order_relaxed) + 1;
+    // review5 S3-7: screens without a menu make and give back the pair (behind the screens, by design: out before each arrival peak, in
+    // after it); counted so that the churn is visible in a play log
+    Log("[gpushot] GpuMenuShotBuffersAhead: the pair made ahead given back unused (%s); the first menu screenshot makes it as before "
+        "(this session: made ahead %llu times, given back unused %llu)", why,
+        static_cast<unsigned long long>(s_bufAheadMade.load(std::memory_order_relaxed)), static_cast<unsigned long long>(back));
+}
+
+// The rule (self-tested): *act 0 nothing, 1 give the pair made ahead back, 2 probe the back buffer, 3 read video memory then ask again,
+// 4 make; the return value says why nothing is made (nullptr with act 1-4)
+const char* GpuMenuShotBuffersAheadRule(const GpuMenuShotBuffersAheadView& v, int* act)
+{
+    *act = 0;
+    if (v.made) {
+        *act = 1;
+        if (!v.keyOn) return "the key was switched off";
+        if (v.mode == 0) return "GpuMenuShot was switched off";  // review3 S3-2
+        if (v.relief) return "MemoryRelief gives our keeps back";
+        if (v.loadPeak && v.laterScreen) return "LoadPeakKeepsBack gives our keeps back behind a later loading screen";
+        // review4 S3-7: unused through a whole visit, it goes back 200 ms into the next loading screen, before that screen's arrival peak
+        // (as spareup2's pool, kUpNextScreenMs); that screen's own arrival rule may make it again
+        if (v.laterScreen && v.laterScreenMs >= 200) return "a later loading screen began (given back before its arrival peak)";
+        if (v.setup == 1) return "menu screenshots are not taken over on this setup";
+        *act = 0;
+        return "made already";
+    }
+    if (!v.keyOn || !v.installed || v.mode == 0) return "off";
+    if (v.haveBuffers) return "made already";
+    if (v.setup == 1) return "menu screenshots are not taken over on this setup";
+    if (!v.loading) return "not behind a loading screen";
+    if (v.sinceTryMs < kProbeAheadSoonMs) return "tried a moment ago";
+    if (v.relief) return "MemoryRelief gives our keeps back now";  // LoadPeakKeepsBack's episode: no refusal here (the arrival rule decides)
+    if (v.inFlight) return "a screenshot of ours is in flight";
+    if (v.format < 0) return *act = 2, nullptr;
+    if (v.format != kPfA2B10G10R10) return "the back buffer is not R10G10B10A2 (no takeover at this format)";
+    if (v.w < 16 || v.h < 16 || v.w > kSpareMaxSide || v.h > kSpareMaxSide) return "the back buffer's size is out of range";
+    if (v.vram < 0) return *act = 3, nullptr;
+    if (v.vram == 0) return "waiting for the arrival rule (after the area is in: the use not rising, 1.5 GB under this screen's highest with "
+                            "the spare's pool, if asked; exits and late screens: refused)";
+    return *act = 4, nullptr;
+}
+
+// Game thread, every frame (from GpuMenuShotProbeAhead's call in the ProcessScreenShots hook)
+void BuffersAheadStep(void* viewport)
+{
+    GpuMenuShotBuffersAheadView v;
+    if (g_bufAheadMade && !g_inBuf) g_bufAheadMade = false;  // review3 S3-1: a stuck "made ahead" flag with no pair (a failed Prepare)
+    v.keyOn = g_bufAheadKey.load(std::memory_order_relaxed) != 0;
+    v.made = g_bufAheadMade;
+    if (!v.keyOn && !v.made) return;  // the cheap exit first
+    v.installed = g_installed && viewport;
+    v.mode = GpuMenuShotMode();
+    v.setup = g_setupState;
+    v.relief = g_bufAheadRelief.load(std::memory_order_relaxed);
+    v.loadPeak = g_bufAheadLoadPeak.load(std::memory_order_relaxed);
+    v.laterScreen = v.made && g_upScreenRun.active && g_upScreenRun.start != g_bufMadeLoad;
+    v.laterScreenMs = v.laterScreen && g_upScreenRunTicks ? Ms(Ticks() - g_upScreenRunTicks) : 0;
+    v.haveBuffers = g_inBuf != nullptr;
+    int act = 0;
+    const char* why = GpuMenuShotBuffersAheadRule(v, &act);  // the give-backs and the cheap refusals before any read
+    if (act == 1) return BufAheadGiveBack(why);
+    if (v.made || !v.keyOn || !v.installed || v.mode == 0 || v.haveBuffers || v.setup == 1) return void((g_upBufWant = 0, g_bufGo = false));
+    int32_t named = 0, fmode = 0;
+    v.loading = ReadMenuFreeze(&named, &fmode) && named == 0 && fmode == 1;
+    if (!v.loading) return void((g_upBufWant = 0, g_bufGo = false));  // never made in play (a pending allowance is dropped)
+    const uint64_t now = Ticks();
+    v.sinceTryMs = g_bufGo ? 1e9 : g_bufAheadTry ? Ms(now - g_bufAheadTry) : 1e9;  // allowed: at once (the window before the fade-in)
+    v.inFlight = t_active || SvcState() != 0;
+    for (int i = 0; i < kJobs; ++i) {
+        const int st = g_jobs[i].state.load(std::memory_order_acquire);
+        if (st == 1 || st == 2) v.inFlight = true;
+    }
+    v.format = g_bbFormat.load(std::memory_order_relaxed);
+    v.w = g_bbW.load(std::memory_order_relaxed);
+    v.h = g_bbH.load(std::memory_order_relaxed);
+    why = GpuMenuShotBuffersAheadRule(v, &act);
+    if (v.sinceTryMs < kProbeAheadSoonMs) return;
+    g_bufAheadTry = now;
+    if (act == 0) return BufAheadNote(why);
+    if (act == 2) {  // the back buffer not seen yet: the probe (as GpuMenuShotProbeAhead's), the make at a later frame of the screen
+        g_probeWanted.store(true, std::memory_order_relaxed);
+        if (void* const probe = GpuMenuShotProbeMarker())
+            if (SaveThumbProbe(viewport, probe)) s_probeAhead.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const uint64_t pair = 2ull * Align256(static_cast<uint32_t>(v.w) * 4) * static_cast<uint64_t>(v.h);
+    // firstbuild2 (review3 S2-5 / S2): the arrival rule decides (SpareUpScreenFrame, one check together with the spare's upload pool)
+    g_upBufWant = pair;
+    v.vram = g_bufGo ? 1 : 0;
+    why = GpuMenuShotBuffersAheadRule(v, &act);
+    if (act != 4) return BufAheadNote(why);
+    if (!StreamBehindDestinationUp()) {  // review4 S3-8: the fade-in began (this call can come before the arrival rule's frame): never made
+        g_bufGo = false, g_upBufWant = 0;  // in a fade frame; a hard cut at the fade's begin, as the spare's pool
+        return BufAheadNote("the fade-in began before the make: the allowance dropped");
+    }
+    uint64_t freeMB = 0;
+    if (IDXGIAdapter3* const ad = GameAdapter()) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO mi{};
+        if (SUCCEEDED(ad->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mi)) && mi.Budget > mi.CurrentUsage) freeMB = (mi.Budget - mi.CurrentUsage) >> 20;
+    }
+    g_bufGo = false, g_upBufWant = 0;
+    g_bufAheadNow = true;
+    const uint64_t t0 = Ticks();
+    const char* const e = EnsureResources(v.w, v.h, v.mode);
+    const double ms = Ms(Ticks() - t0);
+    g_bufAheadNow = false;
+    if (e) return BufAheadNote(e);
+    g_bufAheadMade = true;
+    g_bufMadeLoad = g_upScreenRun.start;
+    g_bufAheadWhy = nullptr;
+    const uint64_t made = s_bufAheadMade.fetch_add(1, std::memory_order_relaxed) + 1;
+    Log("[gpushot] GpuMenuShotBuffersAhead: the takeover's buffers for %dx%d made behind a loading screen (%.2f ms with the first-time set-up; "
+        "%llu MB of the video memory budget were free; made ahead %llu times this session, given back unused %llu)", v.w, v.h, ms,
+        static_cast<unsigned long long>(freeMB), static_cast<unsigned long long>(made),
+        static_cast<unsigned long long>(s_bufAheadBack.load(std::memory_order_relaxed)));
+}
+
+// GpuMenuShotBuffersAhead (firstbuild): live (monitor thread, each second); relief = MemoryRelief / VramDemote give our keeps back;
+// loadPeak = LoadPeakKeepsBack's episode (T5: it blocked every make; now as the spare's pool: only a pair of an earlier screen goes back)
+void SetGpuMenuShotBuffersAhead(int on, bool relief, bool loadPeak, int marginMB)
+{
+    on = on != 0 ? 1 : 0;
+    g_bufAheadRelief.store(relief, std::memory_order_relaxed);
+    g_bufAheadLoadPeak.store(loadPeak, std::memory_order_relaxed);
+    g_bufAheadMarginMB.store(static_cast<uint32_t>(marginMB < 512 ? 512 : marginMB > 8192 ? 8192 : marginMB), std::memory_order_relaxed);
+    if (g_bufAheadKey.exchange(on) != on)
+        Log("[gpushot] GpuMenuShotBuffersAhead %d: %s%s", on,
+            on ? "the menu screenshot takeover's two buffers are made behind a loading screen, before the first menu"
+               : "the menu screenshot takeover's buffers are made at the first menu screenshot",
+            on && GpuMenuShotMode() == 0 ? " (inactive: GpuMenuShot not installed or off)" : "");
+}
+
+// mapbuild13 (L1): live 0/1 (monitor thread, each second).
+void SetGpuMenuShotProbeAhead(int on)
+{
+    on = on != 0 ? 1 : 0;
+    if (g_probeAheadKey.exchange(on) != on)
+        Log("[gpushot] GpuMenuShotProbeAhead %d: %s%s", on,
+            on ? "the back buffer's format is learned during play, before the first menu screenshot (no first-open decline)"
+               : "the back buffer's format is learned at the first menu screenshot, which is left to the game",
+            on && GpuMenuShotMode() == 0 ? " (inactive: GpuMenuShot not installed or off)" : "");
+}
+
+// mapbuild13 (L1): game thread, every frame (menu_open_flash.cpp's ProcessScreenShots hook, before the game's function).
+void GpuMenuShotProbeAhead(void* viewport)
+{
+    BuffersAheadStep(viewport);  // GpuMenuShotBuffersAhead (firstbuild): behind a loading screen, its own key
+    if (!viewport || !g_probeAheadKey.load(std::memory_order_relaxed)) return;  // the cheap exit first
+    GpuMenuShotProbeAheadView v;
+    v.keyOn = true;
+    v.installed = g_installed;
+    v.mode = GpuMenuShotMode();
+    const uint64_t now = Ticks();
+    v.sinceLastMs = g_probeAheadLast ? Ms(now - g_probeAheadLast) : 1e9;
+    if (!v.installed || v.mode == 0 || v.sinceLastMs < kProbeAheadSoonMs) return;
+    if (!g_probePlaySeen) {  // review S2-1: not before the session's first loading screen has ended
+        int32_t named = 0, fmode = 0;
+        if (!ReadMenuFreeze(&named, &fmode)) return;  // not known: no probe ahead (the first menu is declined as without the key)
+        if (named == 0 && fmode == 1) g_probeLoadSeen = true;
+        else if (g_probeLoadSeen) g_probePlaySeen = true;
+        if (!g_probePlaySeen) return;
+    }
+    v.playSeen = true;
+    if (g_setupState < 0) {  // review S3-1: the undecided gate at most every 250 ms from here
+        if (g_probeSetupTry && Ms(now - g_probeSetupTry) < kProbeAheadSoonMs) return;
+        g_probeSetupTry = now;
+    }
+    v.setup = SetupDecide();
+    v.inTakeover = t_active;
+    v.svcIdle = SvcState() == 0;
+    v.jobsIdle = true;
+    for (int i = 0; i < kJobs; ++i) {
+        const int st = g_jobs[i].state.load(std::memory_order_acquire);
+        if (st == 1 || st == 2) v.jobsIdle = false;
+    }
+    v.formatKnown = g_bbFormat.load(std::memory_order_relaxed) >= 0;
+    v.wanted = g_probeWanted.load(std::memory_order_relaxed);
+    if (GpuMenuShotProbeAheadRule(v)) return;
+    g_probeAheadLast = now;
+    g_probeWanted.store(true, std::memory_order_relaxed);
+    if (void* const probe = GpuMenuShotProbeMarker())
+        if (SaveThumbProbe(viewport, probe)) s_probeAhead.fetch_add(1, std::memory_order_relaxed);
+}
+
 int GpuMenuShotMode()
 {
     if (!g_installed) return 0;
@@ -1221,18 +2525,7 @@ int GpuMenuShotPrepare(int32_t x0, int32_t y0, int32_t w, int32_t h, bool hdr, c
     *why = nullptr;
     if (!mode) { *why = "off"; return 0; }
     // gh54: not on an Intel GPU or with a third-party swap-chain / frame-generation layer (decided once, logged once).
-    if (g_setupState < 0) {
-        char detail[MAX_PATH + 8];
-        const char* setup = nullptr;
-        if (SetupCheck(&setup, detail, sizeof detail)) {
-            g_setupState = setup ? 1 : 0;
-            if (setup) {
-                snprintf(g_setupWhy, sizeof g_setupWhy, "%s%s", setup, detail);
-                Log("[gpushot] not taken over on this setup: %s: menu screenshots stay the game's (as GpuMenuShot=0; a GPU "
-                    "crash at menu opens was reported there, GitHub issue #54)", g_setupWhy);
-            }
-        }
-    }
+    SetupDecide();
     if (g_setupState == 1) { *why = kSetupWhy; return 0; }
     if (g_bbFormat.load(std::memory_order_relaxed) != kPfA2B10G10R10 || g_bbW.load() < x0 + w || g_bbH.load() < y0 + h) {
         g_probeWanted.store(true, std::memory_order_relaxed);
@@ -1265,6 +2558,7 @@ int GpuMenuShotPrepare(int32_t x0, int32_t y0, int32_t w, int32_t h, bool hdr, c
     }
     if (hdr && !g_hdrLut && g_device) { *why = "no HDR tables"; return 0; }
     if (const char* e = EnsureResources(w, h, mode)) { *why = e; return 0; }
+    g_bufAheadMade = false;  // GpuMenuShotBuffersAhead's pair (if any) is in use from here: the takeover's own
     if (hdr && !g_hdrLut) { *why = "no HDR tables"; return 0; }
     const uint32_t k = g_nextJob.fetch_add(1, std::memory_order_relaxed) % kJobs;
     Job& j = g_jobs[k];
@@ -1304,6 +2598,7 @@ void GpuMenuShotSetHandlers(int job, const uint64_t* weak, const int32_t* adj, i
     for (int i = 0; i < j.handlerCount; ++i) { j.handlerWeak[i] = weak[i]; j.handlerAdj[i] = adj[i]; }
 }
 
+int GpuMenuShotLayerSeen() { return !g_layerScanned ? -1 : g_layer ? 1 : 0; }
 uint8_t* GpuMenuShotServiceFn() { return g_installed ? g_sites.service : nullptr; }
 const uint8_t* GpuMenuShotServiceDelegate() { return g_installed ? g_sites.serviceDelegate : nullptr; }
 bool GpuMenuShotIsAdjustingExec(const uint8_t* exec) { return g_installed && exec == g_sites.execAdj; }
@@ -1315,6 +2610,7 @@ void GpuMenuShotBeginCapture(int job)
 {
     t_job = &g_jobs[job - 1];
     t_job->textureCount = 0;
+    g_lastGiven = false;
     t_active = true;
 }
 int GpuMenuShotEndCapture()
@@ -1335,11 +2631,23 @@ int GpuMenuShotEndCapture()
     return n;
 }
 
+namespace {
+using ArrayCopyFn = void (*)(void* dst, const void* src);
+// Any thread: an array that was not taken over, its memory back to the game's allocator (FMemory::Free). The game's copy of an
+// empty array would not do: it keeps the memory (exe+0xDE6340 only grows).
+void FreePicture(ScriptArray* p)
+{
+    if (!p) return;
+    if (p->data) reinterpret_cast<void (*)(void*)>(g_st.engineFree)(p->data);
+    delete p;
+}
+}  // namespace
+
 // Game thread: the service now waits for its picture (delivered by GpuMenuShotGameThreadFrame once read back). Returns the
 // generation the helper hands the picture over with.
 uint32_t GpuMenuShotServiceArm(int job, uint64_t weak, int32_t adj, void* weakGet, int32_t w, int32_t h)
 {
-    if (uint32_t* const stale = g_svc.pixels.exchange(nullptr)) FreeOwnCode(stale);
+    FreePicture(g_svc.picture.exchange(nullptr));
     g_svc.weak = weak;
     g_svc.adj = adj;
     g_svc.weakGet = weakGet;
@@ -1358,32 +2666,32 @@ uint32_t GpuMenuShotServiceArm(int job, uint64_t weak, int32_t adj, void* weakGe
     return gen;
 }
 
-// SaveThumbnailAsync's helper: the read-back picture (unfiltered, alpha 255, what the game's broadcast would have passed);
-// ownership of pixels (VirtualAlloc) passes here. Only for the armed generation; anything else is freed here.
-void GpuMenuShotServicePixels(uint32_t gen, uint32_t* pixels, int32_t w, int32_t h)
+// SaveThumbnailAsync's helper: the read-back picture (unfiltered, alpha 255, what the game's broadcast would have passed),
+// copied here into an array of the game's, by the game's own copy into an empty array (what the game thread did before, so the
+// same bytes, count and capacity); pixels stay the caller's. Only for the armed generation.
+void GpuMenuShotServicePixels(uint32_t gen, const uint32_t* pixels, int32_t w, int32_t h)
 {
     if (!pixels) return;
     uint64_t expect = static_cast<uint64_t>(gen) << 8 | 1;
-    if (g_svc.word.load(std::memory_order_acquire) != expect || w != g_svc.w || h != g_svc.h) {
-        FreeOwnCode(pixels);
-        return;
-    }
-    g_svc.pixels.store(pixels, std::memory_order_release);
+    if (g_svc.word.load(std::memory_order_acquire) != expect || w != g_svc.w || h != g_svc.h) return;
+    ScriptArray* const own = new ScriptArray{nullptr, 0, 0};
+    const ScriptArray arr{const_cast<uint32_t*>(pixels), w * h, w * h};
+    reinterpret_cast<ArrayCopyFn>(g_sites.arrayCopy)(own, &arr);
+    g_svc.picture.store(own, std::memory_order_release);
     if (!g_svc.word.compare_exchange_strong(expect, static_cast<uint64_t>(gen) << 8 | 2, std::memory_order_acq_rel)) {
         // Dropped meanwhile: whoever gets the pointer back frees it (exactly one owner).
-        if (uint32_t* const back = g_svc.pixels.exchange(nullptr)) FreeOwnCode(back);
+        FreePicture(g_svc.picture.exchange(nullptr));
     }
 }
 
 namespace {
 using WeakGetFn2 = uint8_t* (*)(const void* weak);
-using ArrayCopyFn = void (*)(void* dst, const void* src);
 using BroadcastFn = void (*)(void* delegate, int32_t w, int32_t h, const void* pixels);
 void ReleaseService()
 {
     uint64_t cur = g_svc.word.load(std::memory_order_acquire);
     while (!g_svc.word.compare_exchange_weak(cur, cur & ~uint64_t{0xFF}, std::memory_order_acq_rel)) {}
-    if (uint32_t* const px = g_svc.pixels.exchange(nullptr)) FreeOwnCode(px);
+    FreePicture(g_svc.picture.exchange(nullptr));
 }
 void DropService(const char* why)
 {
@@ -1391,6 +2699,7 @@ void DropService(const char* why)
     s_svcDropped.fetch_add(1, std::memory_order_relaxed);
     Log("[gpushot] the service's picture not delivered: %s", why);
 }
+void DeliverService();
 }  // namespace
 
 // Game thread, every frame (MenuOpenFlashFix's ProcessScreenShots hook, before the game's): the service's picture, and the
@@ -1398,8 +2707,17 @@ void DropService(const char* why)
 // handler is called: a stock texture, some frames later).
 void GpuMenuShotGameThreadFrame()
 {
-    g_lastGtFrameTicks.store(Ticks(), std::memory_order_relaxed);
+    const uint64_t now = Ticks();
+    const uint64_t prev = g_lastGtFrameTicks.exchange(now, std::memory_order_relaxed);
     s_gtFrames.fetch_add(1, std::memory_order_relaxed);
+    SpareFrame(prev ? now - prev : 0);  // GpuMenuShotSpare: let go when off, made in a calm frame
+    UpScreenTick();                     // the arrival rule behind a loading screen (spare's pool, GpuMenuShotBuffersAhead's pair)
+    DeliverService();
+}
+
+namespace {
+void DeliverService()
+{
     const int st = SvcState();
     if (st == 0) return;
     const double age = Ms(Ticks() - g_svc.tArm);
@@ -1424,9 +2742,15 @@ void GpuMenuShotGameThreadFrame()
         return;
     }
     const uint64_t t0 = Ticks();
-    const int32_t n = g_svc.w * g_svc.h;
-    const ScriptArray arr{g_svc.pixels.load(std::memory_order_acquire), n, n};
-    reinterpret_cast<ArrayCopyFn>(g_sites.arrayCopy)(svc + kSvcPicture, &arr);
+    ScriptArray* const own = g_svc.picture.load(std::memory_order_acquire);
+    auto* const dst = reinterpret_cast<ScriptArray*>(svc + kSvcPicture);
+    const bool taken = !dst->data && !dst->max;  // expected: the game empties the array when the menu closes
+    if (taken) {
+        *dst = *own;
+        *own = {nullptr, 0, 0};
+    } else {
+        reinterpret_cast<ArrayCopyFn>(g_sites.arrayCopy)(dst, own);  // memory kept in it: the game's copy, as before
+    }
     // Handlers that asked meanwhile (bound, not called: the game's cached path found no picture) get it now, as the
     // game's cached path gives it.
     int bound = 0;
@@ -1476,14 +2800,207 @@ void GpuMenuShotGameThreadFrame()
     }
     ReleaseService();
     s_svcDelivered.fetch_add(1, std::memory_order_relaxed);
-    Log("[gpushot] the service's %dx%d picture delivered on the game thread %.1f ms after the screenshot (%.2f ms)%s%s", g_svc.w,
-        g_svc.h, Ms(t0 - g_svc.tArm), Ms(Ticks() - t0), bound > leftovers ? ", late requesters served from it" : "",
+    Log("[gpushot] the service's %dx%d picture delivered on the game thread %.1f ms after the screenshot (%.2f ms, %s)%s%s", g_svc.w,
+        g_svc.h, Ms(t0 - g_svc.tArm), Ms(Ticks() - t0), taken ? "taken over" : "copied: the service kept memory", bound > leftovers ? ", late requesters served from it" : "",
         reServe ? ", FALLBACK: the job was not drawn by the GPU" : "");
     if (bound > leftovers) Log("[gpushot]   %d handler(s) had asked meanwhile (the game would have served them at once)", bound - leftovers);
     if (leftovers > changed.n)
         Log("[gpushot]   %d leftover save binding(s) given the picture (the game calls them with the screenshot)", leftovers - changed.n);
     if (changed.n) Log("[gpushot]   %d leftover save binding(s) not given it: %s since the screenshot", changed.n, changedWhy ? changedWhy : "?");
     if (reServe) Log("[gpushot]   fallback: %d of %d handler(s) called again with the real picture (job state %d)", reServed, job.handlerCount, js);
+}
+}  // namespace
+
+// Self-test: the delivery with a made-up service, array copy and weak look-up (no game code runs). Returns a bit per failed case.
+namespace {
+uint8_t t_svcObj[0x3B0];
+std::atomic<int> t_copies{0}, t_frees{0};
+int t_casts = 0, t_handlerCalls = 0;
+int t_inCopy = 0;  // what the game thread does while the copy runs (1 = drops the picture, 2 = a new capture is armed)
+bool t_gone = false, t_heldOut = false, t_handlerRight = false;
+uint32_t t_castFirst = 0;
+uint8_t t_inst[0x28];  // a held-out save binding's delegate instance
+void TestCopy(void* d, const void* s)
+{
+    auto* const a = static_cast<ScriptArray*>(d);  // as the game's: grows only
+    const auto* const b = static_cast<const ScriptArray*>(s);
+    a->num = b->num;
+    if (b->num > a->max) { a->max = b->num + 3; a->data = realloc(a->data, static_cast<size_t>(a->max) * 4); }
+    if (b->num) { memcpy(a->data, b->data, static_cast<size_t>(b->num) * 4); ++t_copies; }
+    const int during = t_inCopy;
+    t_inCopy = 0;
+    if (during == 1) ReleaseService();
+    if (during == 2) GpuMenuShotServiceArm(1, 0, 0, g_svc.weakGet, g_svc.w, g_svc.h);
+}
+void TestFree(void* p) { free(p); ++t_frees; }
+uint8_t* TestWeak(const void*) { return t_gone ? nullptr : t_svcObj; }
+void TestCast(void*, int32_t, int32_t, const void* picture)
+{
+    ++t_casts;
+    t_castFirst = *static_cast<const uint32_t*>(static_cast<const ScriptArray*>(picture)->data);
+    t_heldOut = *reinterpret_cast<void**>(t_inst + kInstanceFn) == reinterpret_cast<void*>(&LeftoverHeldOut);
+}
+void TestHandler(void* obj, int32_t w, int32_t h, const void* picture)
+{
+    ++t_handlerCalls;
+    const auto* const a = static_cast<const ScriptArray*>(picture);
+    t_handlerRight = obj == t_svcObj + 8 && a->data && a->num == w * h;
+}
+// Two threads: the helper hands a picture over while the game thread drops it.
+struct TestRace { const uint32_t* px; int32_t w, h; std::atomic<uint32_t> gen{0}, done{0}; std::atomic<bool> stop{false}; };
+DWORD WINAPI TestRaceHelper(void* p)
+{
+    auto* const r = static_cast<TestRace*>(p);
+    for (uint32_t last = 0; !r->stop.load(std::memory_order_acquire);) {
+        const uint32_t gen = r->gen.load(std::memory_order_acquire);
+        if (gen == last) { YieldProcessor(); continue; }
+        GpuMenuShotServicePixels(gen, r->px, r->w, r->h);
+        last = gen;
+        r->done.store(gen, std::memory_order_release);
+    }
+    return 0;
+}
+}  // namespace
+int GpuMenuShotDeliveryTest()
+{
+    uint8_t* const copyWas = g_sites.arrayCopy;
+    uint8_t* const castWas = g_sites.broadcast;
+    g_sites.arrayCopy = reinterpret_cast<uint8_t*>(&TestCopy);
+    g_sites.broadcast = reinterpret_cast<uint8_t*>(&TestCast);
+    void* const freeWas = g_st.engineFree;
+    g_st.engineFree = reinterpret_cast<void*>(&TestFree);
+    uint8_t* const handlerWas = g_sites.handler;
+    g_sites.handler = reinterpret_cast<uint8_t*>(&TestHandler);
+    const int jobWas = g_jobs[0].state.load(), heldWas = g_jobs[0].leftovers, handlersWas = g_jobs[0].handlerCount;
+    const int32_t adjWas = g_jobs[0].handlerAdj[0];
+    uint8_t* const instWas = g_jobs[0].leftoverInst[0];
+    g_jobs[0].state.store(3);
+    g_jobs[0].leftovers = 0;
+    constexpr int32_t w = 6, h = 4;
+    uint32_t px[w * h];
+    for (int i = 0; i < w * h; ++i) px[i] = 0xFF000000u | static_cast<uint32_t>(i * 77);
+    auto* const pic = reinterpret_cast<ScriptArray*>(t_svcObj + kSvcPicture);
+    uint64_t handler[2] = {1, 3};
+    auto arm = [&] {
+        if (pic->data) free(pic->data);
+        memset(t_svcObj, 0, sizeof t_svcObj);
+        t_svcObj[kSvcCaptured] = 1;
+        *reinterpret_cast<int32_t*>(t_svcObj + kSvcW) = w;
+        *reinterpret_cast<int32_t*>(t_svcObj + kSvcH) = h;
+        *reinterpret_cast<uint64_t*>(t_svcObj + kSvcHandle) = 7;
+        t_copies = 0;
+        t_frees = 0;
+        t_casts = t_handlerCalls = 0;
+        return GpuMenuShotServiceArm(1, 0, 0, reinterpret_cast<void*>(&TestWeak), w, h);
+    };
+    auto same = [&] { return pic->num == w * h && pic->max == w * h + 3 && pic->data && memcmp(pic->data, px, sizeof px) == 0; };
+    int bad = 0;
+    uint32_t gen = arm();
+    DeliverService();
+    if (SvcState() != 1 || pic->data) bad |= 1;                                       // not read back yet: waits
+    GpuMenuShotServicePixels(gen, px, w, h);
+    void* const made = g_svc.picture.load() ? g_svc.picture.load()->data : nullptr;
+    if (SvcState() != 2 || t_copies != 1 || pic->data) bad |= 2;                      // the copy is made in the helper's call, the service untouched
+    DeliverService();
+    if (!same() || pic->data != made || t_copies != 1 || t_frees || SvcState() || g_svc.picture.load()) bad |= 4;  // the pointer taken over, no copy
+    gen = arm();
+    GpuMenuShotServicePixels(gen - 1, px, w, h);
+    if (SvcState() != 1 || t_copies) bad |= 8;                                        // another capture's picture: not even copied
+    GpuMenuShotServicePixels(gen, px, w, h);
+    t_svcObj[kSvcCaptured] = 0;
+    DeliverService();
+    if (pic->data || SvcState() || t_frees != 1 || g_svc.picture.load()) bad |= 16;   // the menu closed first: given back, nothing shown
+    gen = arm();
+    GpuMenuShotServicePixels(gen, px, w, h);
+    *reinterpret_cast<uint64_t*>(t_svcObj + kSvcHandle) = 8;
+    DeliverService();
+    if (pic->data || t_frees != 1) bad |= 32;                                         // a new capture began
+    gen = arm();
+    GpuMenuShotServicePixels(gen, px, w, h);
+    t_gone = true;
+    DeliverService();
+    t_gone = false;
+    if (pic->data || t_frees != 1) bad |= 64;                                         // the service is gone
+    gen = arm();
+    GpuMenuShotServicePixels(gen, px, w, h);
+    pic->data = malloc(4), pic->max = 1;
+    DeliverService();
+    if (!same() || t_copies != 2 || t_frees != 1) bad |= 128;                         // memory kept in the array: the game's copy, ours given back
+    gen = arm();
+    *reinterpret_cast<void**>(t_svcObj + kSvcHandlers) = handler;
+    *reinterpret_cast<int32_t*>(t_svcObj + kSvcHandlers + 8) = 1;
+    GpuMenuShotServicePixels(gen, px, w, h);
+    DeliverService();
+    if (!same() || t_casts != 1 || t_castFirst != px[0]) bad |= 256;                  // someone asked meanwhile: called with the picture in place
+    gen = arm();
+    GpuMenuShotServicePixels(gen, px, w, h);
+    arm();
+    if (SvcState() != 1 || g_svc.picture.load() || t_frees != 1) bad |= 512;          // armed again before the delivery: the old one given back
+    ReleaseService();
+    gen = arm();
+    t_inCopy = 1;
+    GpuMenuShotServicePixels(gen, px, w, h);
+    DeliverService();
+    if (SvcState() || pic->data || t_copies != 1 || t_frees != 1 || g_svc.picture.load()) bad |= 1024;  // dropped while the copy runs: the helper gives it back
+    gen = arm();
+    t_inCopy = 2;
+    GpuMenuShotServicePixels(gen, px, w, h);
+    if (SvcState() != 1 || t_copies != 1 || t_frees != 1 || g_svc.picture.load()) bad |= 2048;  // a new capture while the copy runs: still waits for its own
+    ReleaseService();
+    gen = arm();
+    g_jobs[0].state.store(4);
+    g_jobs[0].handlerCount = 1;
+    g_jobs[0].handlerAdj[0] = 8;
+    GpuMenuShotServicePixels(gen, px, w, h);
+    DeliverService();
+    if (!same() || t_handlerCalls != 1 || !t_handlerRight || SvcState()) bad |= 4096;  // not drawn by the GPU: the handler called again with the picture in place
+    g_jobs[0].state.store(3);
+    g_jobs[0].handlerCount = 0;
+    gen = arm();
+    memset(t_inst, 0, sizeof t_inst);
+    void* const instFn = t_svcObj;  // any function that is not the game's save callback: the rule says no
+    *reinterpret_cast<void**>(t_inst + kInstanceFn) = instFn;
+    handler[0] = reinterpret_cast<uint64_t>(t_inst);
+    *reinterpret_cast<void**>(t_svcObj + kSvcHandlers) = handler;
+    *reinterpret_cast<int32_t*>(t_svcObj + kSvcHandlers + 8) = 1;
+    g_jobs[0].leftovers = 1;
+    g_jobs[0].leftoverInst[0] = t_inst;
+    GpuMenuShotServicePixels(gen, px, w, h);
+    DeliverService();
+    if (!same() || t_casts != 1 || !t_heldOut || *reinterpret_cast<void**>(t_inst + kInstanceFn) != instFn) bad |= 8192;  // a save binding that changed: held out of the call, then as it was
+    g_jobs[0].leftovers = 0;
+    {
+        TestRace race{px, w, h};
+        arm();
+        ReleaseService();
+        int wrong = 0;
+        if (HANDLE t = CreateThread(nullptr, 0, &TestRaceHelper, &race, 0, nullptr)) {
+            for (int i = 0; i < 2000; ++i) {
+                const uint32_t g = GpuMenuShotServiceArm(1, 0, 0, reinterpret_cast<void*>(&TestWeak), w, h);
+                race.gen.store(g, std::memory_order_release);
+                for (int k = i % 97; k > 0; --k) YieldProcessor();
+                ReleaseService();
+                while (race.done.load(std::memory_order_acquire) != g) SwitchToThread();
+                if (SvcState() || g_svc.picture.load()) ++wrong;
+            }
+            race.stop.store(true, std::memory_order_release);
+            WaitForSingleObject(t, INFINITE);
+            CloseHandle(t);
+        } else wrong = 1;
+        if (wrong || t_copies == 0 || t_copies != t_frees) bad |= 16384;                                // dropped at any moment of the hand-over: copies were made, every one given back once
+    }
+    if (pic->data) free(pic->data);
+    memset(t_svcObj, 0, sizeof t_svcObj);
+    g_jobs[0].state.store(jobWas);
+    g_jobs[0].leftovers = heldWas;
+    g_jobs[0].handlerCount = handlersWas;
+    g_jobs[0].handlerAdj[0] = adjWas;
+    g_jobs[0].leftoverInst[0] = instWas;
+    g_sites.handler = handlerWas;
+    g_sites.arrayCopy = copyWas;
+    g_sites.broadcast = castWas;
+    g_st.engineFree = freeWas;
+    return bad;
 }
 
 // Game thread, mode 2: after the game's own read (SDR FColor, before ProcessScreenShots' alpha loop), compare with the GPU result.
@@ -1518,7 +3035,12 @@ void GpuMenuShotRenderThread(void** ctx, void* cmdList)
 {
     if (ctx[1] == &g_probeMarker) {
         (void)RenderThreadJob(&g_probeJob, ctx, cmdList);
-        Log("[gpushot] back buffer: format %d, %dx%d", g_bbFormat.load(), g_bbW.load(), g_bbH.load());
+        // logged when it changes (the probe ahead repeats every 2 s; mapbuild13)
+        static std::atomic<int64_t> lastLogged{INT64_MIN};
+        const int64_t seen = (static_cast<int64_t>(g_bbFormat.load() & 0xFFFF) << 48) | (static_cast<int64_t>(g_bbW.load() & 0xFFFFFF) << 24) |
+                             static_cast<int64_t>(g_bbH.load() & 0xFFFFFF);
+        if (g_bbFormat.load() >= 0 && lastLogged.exchange(seen) != seen)  // not before a back buffer was read (main menu start)
+            Log("[gpushot] back buffer: format %d, %dx%d", g_bbFormat.load(), g_bbW.load(), g_bbH.load());
         return;
     }
     Job* j = nullptr;
@@ -1614,8 +3136,10 @@ void GpuMenuShotTaken(int job, uint64_t gtTicks)
     s_taken.fetch_add(1, std::memory_order_relaxed);
     s_gtTicks.fetch_add(gtTicks, std::memory_order_relaxed);
     const Job& j = g_jobs[job - 1];
-    Log("[gpushot] menu screenshot %dx%d (%s route%s, mode %d, %d texture(s)) taken over: game thread %.2f ms%s", j.w, j.h,
-        j.hdr ? "HDR" : "SDR", j.post ? ", HdrMenuBackground table" : "", j.mode, j.textureCount, Ms(gtTicks),
+    const char* const given = g_lastGiven ? " (placeholder texture made ahead)" : "";
+    g_lastGiven = false;
+    Log("[gpushot] menu screenshot %dx%d (%s route%s, mode %d, %d texture(s)) taken over: game thread %.2f ms%s%s", j.w, j.h,
+        j.hdr ? "HDR" : "SDR", j.post ? ", HdrMenuBackground table" : "", j.mode, j.textureCount, Ms(gtTicks), given,
         j.leftovers ? " (leftover save binding(s) on the service: they get the picture with its delivery)" : "");
 }
 
@@ -1633,6 +3157,18 @@ void LogGpuMenuShotStats()
     if (sd || sx || sl)
         Log("[gpushot] service pictures: %llu delivered on the game thread, %llu dropped, %llu late requesters served",
             static_cast<unsigned long long>(sd), static_cast<unsigned long long>(sx), static_cast<unsigned long long>(sl));
+    {
+        const uint64_t made = s_spareMade.exchange(0), given = s_spareGiven.exchange(0), letGo = s_spareLetGo.exchange(0),
+                       none = s_spareNone.exchange(0), notZero = s_spareNotZero.exchange(0), ticks = s_spareMakeTicks.exchange(0);
+        const uint64_t over = s_spareOver.exchange(0), inLoad = s_spareLoadMade.load(), inMenu = s_spareMenuMade.load();
+        if (made || given || letGo || none || notZero)
+            Log("[gpushot] spare placeholder texture since last report: %llu made ahead (%.2f ms each; since start %llu behind loading "
+                "screens, %llu in menu frames), %llu handed out at a takeover, %llu let go, %llu takeovers without a spare, %llu refused "
+                "(not zeros), %llu menu make frame(s) of 28 ms or more", static_cast<unsigned long long>(made),
+                made ? Ms(ticks) / static_cast<double>(made) : 0.0, static_cast<unsigned long long>(inLoad), static_cast<unsigned long long>(inMenu),
+                static_cast<unsigned long long>(given), static_cast<unsigned long long>(letGo), static_cast<unsigned long long>(none),
+                static_cast<unsigned long long>(notZero), static_cast<unsigned long long>(over));
+    }
     const uint64_t t = s_taken.exchange(0), r = s_recorded.exchange(0), d = s_declined.exchange(0), f = s_failed.exchange(0),
                    ok = s_verifyOk.load(), bad = s_verifyBad.load(), sk = s_skipResize.exchange(0), gt = s_gtTicks.exchange(0),
                    lo = s_leftoverShots.exchange(0);
@@ -1644,10 +3180,511 @@ void LogGpuMenuShotStats()
     if (t || r || d || f || sk || compared)
         Log("[gpushot] since last report: %llu taken over (game thread %.2f ms each), %llu recorded on the RHI thread, %llu left to the "
             "game, %llu failed, %llu resizes skipped; compares since start %llu identical, %llu different; %llu taken over with "
-            "leftover save bindings",
+            "leftover save bindings; back buffer probed ahead %llu time(s) since start",
             static_cast<unsigned long long>(t), t ? Ms(gt) / static_cast<double>(t) : 0.0, static_cast<unsigned long long>(r),
             static_cast<unsigned long long>(d), static_cast<unsigned long long>(f), static_cast<unsigned long long>(sk),
-            static_cast<unsigned long long>(ok), static_cast<unsigned long long>(bad), static_cast<unsigned long long>(lo));
+            static_cast<unsigned long long>(ok), static_cast<unsigned long long>(bad), static_cast<unsigned long long>(lo),
+            static_cast<unsigned long long>(s_probeAhead.load(std::memory_order_relaxed)));
+}
+
+// Self-test (spareup2 review S3-4): UpScreenStep, the behind-the-screen decision, driven frame by frame on made-up samples (MB).
+// A bit per failed case (0 = all passed). Pure: g_ups is not touched.
+int GpuMenuShotUpScreenTest()
+{
+    int fail = 0;
+    const uint64_t MB = 1ull << 20;
+    const char* why = nullptr;
+    struct Drive {
+        UpScreenState s;
+        UpScreenIn in;
+        double t = 0;
+        UpScreenAct step(bool loading, bool up, uint64_t usedMB, const char** w, double dt = 20)
+        {
+            t += dt;
+            in.nowMs = t;
+            in.inLoading = loading;
+            in.up = up;
+            in.used = usedMB << 20;
+            in.budget = usedMB ? 12600ull << 20 : 0;
+            return UpScreenStep(s, in, w);
+        }
+    };
+    const auto fresh = [&](Drive& d, uint64_t loadStart, uint64_t startMB) {
+        d.in.loadStart = loadStart;
+        d.in.pool = 32 * MB;
+        return d.step(true, false, startMB, &why);
+    };
+    // 0: an interior entry (spareup-S1: the old place 9.5-10 GB at the screen's start, down ~2 GB after the area is in): requested
+    //    once 3 samples did not rise; then watched: kept to 1 s after the fade-in
+    {
+        Drive d;
+        UpScreenAct a = fresh(d, 100, 10000);
+        UpScreenAct b = d.step(true, false, 9900, &why), c = d.step(true, true, 9800, &why), e = d.step(true, true, 7600, &why);
+        UpScreenAct f = d.step(true, true, 7500, &why);  // 3 samples since the area was in, not rising, 2.5 GB under: 40 ms after it
+        if (a != kUsNewScreen || b != kUsNone || c != kUsNone || e != kUsNone || f != kUsRequest) fail |= 1 << 0;
+        d.s.phase = 1;  // the caller's answer 0
+        d.s.pool = 32 * MB;
+        UpScreenAct h = d.step(true, true, 7600, &why), i = d.step(false, false, 7700, &why), j = d.step(false, false, 7900, &why, 500);
+        UpScreenAct k = d.step(false, false, 8000, &why, 600), l = d.step(false, false, 8000, &why);
+        if (h != kUsNone || i != kUsFade || j != kUsNone || k != kUsEnd || l != kUsNone || d.s.maxAfter != 8000 * MB) fail |= 1 << 1;
+    }
+    // 2: an exit (spareup-S1: 5.8-6.5 GB at the area's arrival, rising 2.5-3.4 GB through the fade-in): never requested, refused
+    //    when the window passes (review S1-1)
+    {
+        Drive d;
+        fresh(d, 200, 6800);
+        UpScreenAct last = kUsNone;
+        int requests = 0;
+        uint64_t used = 5800;
+        for (int n = 0; n < 30 && last != kUsRefused; ++n, used += 120) {
+            last = d.step(true, true, used, &why);
+            requests += last == kUsRequest;
+        }
+        if (requests || last != kUsRefused || d.s.phase != 2 || d.t > 400) fail |= 1 << 2;
+    }
+    // 3: an exit standing still 1.26 GB under its highest before the arrival (spareup-S1's largest gap): refused (not 1.5 GB under)
+    {
+        Drive d;
+        fresh(d, 300, 6880);
+        UpScreenAct last = kUsNone;
+        int requests = 0;
+        for (int n = 0; n < 30 && last != kUsRefused; ++n) requests += (last = d.step(true, true, 5622, &why)) == kUsRequest;
+        if (requests || last != kUsRefused) fail |= 1 << 3;
+    }
+    // 4: an interior entry whose fall comes only after the window (350 ms): refused, never late (review S2-1)
+    {
+        Drive d;
+        fresh(d, 400, 10000);
+        UpScreenAct last = kUsNone;
+        int requests = 0;
+        for (int n = 0; n < 30 && last != kUsRefused; ++n) requests += (last = d.step(true, true, 9900, &why)) == kUsRequest;
+        UpScreenAct after = d.step(true, true, 7000, &why);
+        if (requests || last != kUsRefused || after != kUsNone) fail |= 1 << 4;
+    }
+    // 5: the fade-in before the window ends, nothing requested yet: refused at the fade-in, nothing after
+    {
+        Drive d;
+        fresh(d, 500, 10000);
+        UpScreenAct a = d.step(true, true, 9900, &why), b = d.step(false, false, 7000, &why), c = d.step(false, false, 7000, &why);
+        if (a != kUsNone || b != kUsRefused || c != kUsNone) fail |= 1 << 5;
+    }
+    // 6: the watch: the use climbs back within the pool + 512 MB of the highest before the request (an arrival after all): given back
+    {
+        Drive d;
+        fresh(d, 600, 10000);
+        d.step(true, true, 7500, &why);
+        d.step(true, true, 7500, &why);
+        UpScreenAct r = d.step(true, true, 7500, &why);
+        d.s.phase = 1;
+        d.s.pool = 32 * MB;
+        UpScreenAct a = d.step(true, true, 9000, &why), b = d.step(true, true, 9460, &why), c = d.step(true, true, 9900, &why);
+        if (r != kUsRequest || a != kUsNone || b != kUsBack || c != kUsNone) fail |= 1 << 6;
+    }
+    // 7: a new loading screen while watching: starts over (the caller wakes our thread: review S2-2)
+    {
+        Drive d;
+        fresh(d, 700, 10000);
+        for (int n = 0; n < 3; ++n) d.step(true, true, 7500, &why);
+        d.s.phase = 1;
+        d.in.loadStart = 701;
+        UpScreenAct a = d.step(true, false, 7600, &why);
+        if (a != kUsNewScreen || d.s.phase != 0 || d.s.maxUsed != 7600 * MB || d.s.upAtMs >= 0) fail |= 1 << 7;
+    }
+    // 8: no picture size / the loading state not tracked: refused once the window passes; the caller's retry (answer 4) asks again
+    {
+        Drive d;
+        fresh(d, 800, 10000);
+        d.in.pool = 0;
+        UpScreenAct last = kUsNone;
+        for (int n = 0; n < 30 && last != kUsRefused; ++n) last = d.step(true, true, 7000, &why);
+        Drive e;
+        fresh(e, 801, 10000);
+        e.in.tracked = false;
+        UpScreenAct last2 = kUsNone;
+        for (int n = 0; n < 30 && last2 != kUsRefused; ++n) last2 = e.step(true, true, 7000, &why);
+        Drive f;
+        fresh(f, 802, 10000);
+        for (int n = 0; n < 2; ++n) f.step(true, true, 7000, &why);
+        UpScreenAct r1 = f.step(true, true, 7000, &why), r2 = f.step(true, true, 7000, &why);  // the caller left phase 0 (answer 4)
+        if (last != kUsRefused || last2 != kUsRefused || r1 != kUsRequest || r2 != kUsRequest) fail |= 1 << 8;
+    }
+    // 9 (firstbuild2, review3 S2): ONE check for both makes on a screen: 1.55 GB under the highest allows the spare's 32 MB pool alone,
+    //    not the pool and the takeover's 63 MB pair together (use + both not 1.5 GB under): refused; the pair alone at 1.6 GB: allowed
+    {
+        Drive d;
+        fresh(d, 900, 10000);
+        UpScreenAct a = kUsNone;
+        for (int n = 0; n < 3; ++n) a = d.step(true, true, 8418, &why);  // 10000 - 8418 = 1582 MB: 32 MB + 1536 fits (1568)
+        Drive e;
+        fresh(e, 901, 10000);
+        e.in.pool = (32 + 63) * MB;                                        // 1631 MB needed
+        UpScreenAct b = kUsNone, last = kUsNone;
+        for (int n = 0; n < 3; ++n) b = e.step(true, true, 8418, &why);
+        for (int n = 0; n < 30 && last != kUsRefused; ++n) last = e.step(true, true, 8418, &why);
+        Drive f;
+        fresh(f, 902, 10000);
+        f.in.pool = 63 * MB;
+        UpScreenAct c = kUsNone;
+        for (int n = 0; n < 3; ++n) c = f.step(true, true, 8400, &why);
+        if (a != kUsRequest || b != kUsNone || last != kUsRefused || c != kUsRequest) fail |= 1 << 9;
+    }
+    // 10 (spareup2 review3 S3-3): the area flag stuck up after a request: the watch ends 5 s after the request, sampling stops
+    {
+        Drive d;
+        fresh(d, 1000, 10000);
+        UpScreenAct a = kUsNone;
+        for (int n = 0; n < 3; ++n) a = d.step(true, true, 7500, &why);
+        d.s.phase = 1, d.s.pool = 32 * MB, d.s.reqAtMs = d.t;  // the caller's answer 0
+        UpScreenAct before = d.step(true, true, 7500, &why, 4000), at = d.step(true, true, 7500, &why, 1100);
+        const bool sampled = UpScreenWantsSample(d.s, 10, true);
+        if (a != kUsRequest || before != kUsNone || at != kUsEnd || d.s.phase != 2 || sampled) fail |= 1 << 10;
+    }
+    return fail;
+}
+
+// Self-test (menushotspare): the spare's rooting, liveness, hand-out and make rules on a fake GUObjectArray and fake objects.
+// Returns the failed checks as bits (0 = all passed). Saves and restores the module's state.
+int GpuMenuShotSpareTestLogic()
+{
+    int fail = 0;
+    static OaItem items[8];
+    static OaItem* chunks[1] = {items};
+    static uint8_t fakeArray[0x40];
+    static uint8_t objs[8][0x30];
+    memset(items, 0, sizeof items);
+    memset(fakeArray, 0, sizeof fakeArray);
+    OaItem** pc = chunks;
+    memcpy(fakeArray + kOaChunks, &pc, 8);
+    const int32_t num = 8;
+    memcpy(fakeArray + kOaNum, &num, 4);
+    for (int32_t i = 0; i < 8; ++i) {
+        items[i].object = objs[i];
+        items[i].serialNumber = 500 + i;
+        memcpy(objs[i] + kObjIndex, &i, 4);
+        const void* const cls = &objs[7];
+        memcpy(objs[i] + kObjClass, &cls, 8);
+    }
+    uint8_t* const savedArray = g_oaArray.load();
+    const SpareTex savedSpare = g_spare;
+    const int savedKey = g_spareKey.load();
+    const bool savedLast = g_lastGiven;
+    const DWORD savedGt = g_spareGt;
+    const SpareWant savedWant = g_want;
+    g_oaArray.store(fakeArray);
+    g_spare = {};
+    g_spareKey.store(1);
+    g_spareGt = GetCurrentThreadId();
+
+    // rooting: a fresh object is rooted; garbage / loading / already rooted / cluster member / wrong slot are refused
+    items[2].flags = kOaGarbage;
+    items[3].flags = kOaAsyncLoading;
+    items[4].flags = kOaRootSet;
+    items[5].clusterRootIndex = 3;
+    items[6].object = objs[7];
+    SpareTex a;
+    if (!SpareRoot(a, objs[0]) || !(items[0].flags & kOaRootSet) || a.serial != 500 || a.index != 0 || a.cls != &objs[7]) fail |= 1;
+    SpareTex b;
+    for (int i : {2, 3, 4, 5, 6})
+        if (SpareRoot(b, objs[i])) fail |= 2;
+    if (items[2].flags != kOaGarbage || items[3].flags != kOaAsyncLoading || items[4].flags != kOaRootSet || items[5].flags != 0) fail |= 2;
+    if (SpareRoot(b, nullptr)) fail |= 2;
+    // liveness: ours while pointer, serial, class and the root bit hold and it is not garbage
+    if (!SpareLive(a)) fail |= 4;
+    items[0].serialNumber = 999;
+    if (SpareLive(a)) fail |= 4;
+    items[0].serialNumber = 500;
+    items[0].flags &= ~kOaRootSet;
+    if (SpareLive(a)) fail |= 4;
+    items[0].flags |= kOaRootSet;
+    items[0].flags |= kOaUnreachable;
+    if (SpareLive(a)) fail |= 4;
+    items[0].flags &= ~kOaUnreachable;
+    const void* const otherCls = &objs[6];
+    const void* const myCls = &objs[7];
+    memcpy(objs[0] + kObjClass, &otherCls, 8);
+    if (SpareLive(a)) fail |= 4;
+    memcpy(objs[0] + kObjClass, &myCls, 8);
+    if (!SpareLive(a) || SpareLive(SpareTex{})) fail |= 4;
+    // unroot: only where the item still holds our object (never somebody else's root)
+    items[0].serialNumber = 999;
+    SpareUnroot(a);
+    if (!(items[0].flags & kOaRootSet)) fail |= 8;  // another object in the slot: its root stays
+    items[0].serialNumber = 500;
+    SpareUnroot(a);
+    if (items[0].flags & kOaRootSet) fail |= 8;
+    if (!SpareRoot(a, objs[0])) fail |= 8;
+
+    // hand-out and release through the real functions
+    static uint32_t zeros[64 * 40];
+    ImageViewPod v{};
+    v.sizeX = 64;
+    v.sizeY = 40;
+    v.numSlices = 1;
+    v.format = kRawBgra8;
+    v.gamma = kGammaSrgb;
+    v.rawData = zeros;
+    a.w = 64;
+    a.h = 40;
+    a.fmt = kRawBgra8;
+    a.gamma = kGammaSrgb;
+    g_spare = a;
+    if (SpareTake(&v, 4) != nullptr || !g_spare.obj) fail |= 16;   // the job already holds 4: stock call, spare kept
+    zeros[0] = 0x01000000u;
+    if (SampleZero(zeros, sizeof zeros)) fail |= 32;               // the first block
+    zeros[0] = 0;
+    zeros[64 * 40 - 1] = 7;
+    if (SampleZero(zeros, sizeof zeros)) fail |= 32;               // the last block
+    zeros[64 * 40 - 1] = 0;
+    if (!SampleZero(zeros, sizeof zeros)) fail |= 32;
+    if (SampleZero(nullptr, 1 << 20) || SampleZero(zeros, 64)) fail |= 32;
+    zeros[0] = 1;
+    if (SpareTake(&v, 0) != nullptr || !g_spare.obj || !(items[0].flags & kOaRootSet)) fail |= 64;  // not zeros: stock call, spare kept
+    zeros[0] = 0;
+    ImageViewPod v2 = v;
+    v2.sizeX = 63;
+    if (SpareTake(&v2, 0) != nullptr || g_spare.obj || (items[0].flags & kOaRootSet)) fail |= 128;  // another size: let go, unrooted
+    if (!SpareRoot(a, objs[0])) fail |= 128;
+    g_spare = a;
+    v2 = v;
+    v2.format = 4;
+    if (SpareTake(&v2, 0) != nullptr || g_spare.obj) fail |= 128;  // another format: let go
+    if (!SpareRoot(a, objs[0])) fail |= 128;
+    g_spare = a;
+    items[0].serialNumber = 999;
+    if (SpareTake(&v, 0) != nullptr || g_spare.obj) fail |= 256;   // no longer ours: let go (and its slot's root is not ours to clear)
+    items[0].serialNumber = 500;
+    items[0].flags &= ~kOaRootSet;
+    if (!SpareRoot(a, objs[0])) fail |= 256;
+    g_spare = a;
+    g_lastGiven = false;
+    void* const got = SpareTake(&v, 0);
+    if (got != objs[0] || g_spare.obj || (items[0].flags & kOaRootSet) || !g_lastGiven) fail |= 512;  // handed out, root off, spare gone
+    if (SpareTake(&v, 0) != nullptr) fail |= 512;                  // a second takeover without a new spare: stock call
+    g_spareKey.store(0);
+    if (!SpareRoot(a, objs[0])) fail |= 512;
+    g_spare = a;
+    if (SpareTake(&v, 0) != nullptr || !g_spare.obj) fail |= 1024;  // key off: stock call (the frame hook lets the spare go)
+    SpareRelease("self-test");
+    if (g_spare.obj || (items[0].flags & kOaRootSet)) fail |= 1024;
+    g_spareKey.store(1);
+
+    // the make rule: every condition on its own
+    SpareMakeView m;
+    m.keyOn = m.installed = m.viewPinned = true;
+    m.mode = 1;
+    m.wantKnown = m.svcIdle = m.jobsIdle = m.inMenu = true;
+    m.w = 3840;
+    m.h = 2160;
+    m.nextTry = 0;
+    m.runStart = 1000;                       // the menu's freeze began at frame 1000 ...
+    m.wantFrame = 1001;                      // ... its open's backdrop call was in it
+    m.frame = 1200;
+    m.calm = kSpareCalmFrames;
+    m.runMs = kSpareMinRunMs;
+    if (SpareMakeRule(m) != nullptr) fail |= 1 << 11;
+    m.mode = 3;
+    if (SpareMakeRule(m) != nullptr) fail |= 1 << 11;
+    auto refused = [&](SpareMakeView x) { return SpareMakeRule(x) != nullptr; };
+    SpareMakeView x = m;
+    int refusedN = 0, cases = 0;
+    auto expect = [&](SpareMakeView y) { ++cases; if (refused(y)) ++refusedN; };
+    x = m; x.keyOn = false; expect(x);
+    x = m; x.installed = false; expect(x);
+    x = m; x.viewPinned = false; expect(x);
+    x = m; x.mode = 0; expect(x);
+    x = m; x.mode = 2; expect(x);
+    x = m; x.dead = true; expect(x);
+    x = m; x.haveSpare = true; expect(x);
+    x = m; x.wantKnown = false; expect(x);
+    x = m; x.w = 0; expect(x);
+    x = m; x.h = 100000; expect(x);
+    x = m; x.svcIdle = false; expect(x);
+    x = m; x.jobsIdle = false; expect(x);
+    x = m; x.frame = m.wantFrame + kSpareMinFrames - 1; expect(x);
+    x = m; x.nextTry = m.frame + 1; expect(x);
+    x = m; x.inMenu = false; expect(x);
+    x = m; x.calm = kSpareCalmFrames - 1; expect(x);
+    x = m; x.calm = 0; expect(x);
+    x = m; x.frame = m.runStart + kSpareMinRunFrames - 1; x.wantFrame = m.runStart; expect(x);  // the freeze is too young
+    x = m; x.runMs = kSpareMinRunMs - 1; expect(x);        // ... in time (many frames at a high rate)
+    x = m; x.wantFrame = m.runStart - 1; expect(x);        // the last backdrop call was before this menu: no spare (S1-1)
+    x = m; x.wantFrame = 0; expect(x);
+    if (refusedN != cases) fail |= 1 << 12;
+    x = m; x.calm = kSpareCalmFrames; if (refused(x)) fail |= 1 << 12;                               // the limits themselves go
+    x = m; x.frame = m.runStart + kSpareMinRunFrames; x.wantFrame = m.runStart; if (refused(x)) fail |= 1 << 12;
+    x = m; x.nextTry = m.frame; if (refused(x)) fail |= 1 << 12;
+    // mapbuild13: room in the menu frame, the zero block, a guessed size (loading screens only)
+    x = m; x.predictedMs = kSpareBudgetMs + 0.1; if (!refused(x)) fail |= 1 << 16;
+    x = m; x.predictedMs = kSpareBudgetMs; if (refused(x)) fail |= 1 << 16;
+    x = m; x.prepReady = false; if (!refused(x)) fail |= 1 << 16;
+    x = m; x.guessed = true; if (!refused(x)) fail |= 1 << 16;
+    // mapbuild13fix: this frame's own time so far + the estimate (review S2-2), video memory in the menu too (review S2-1)
+    x = m; x.nowPredictedMs = kSpareBudgetMs + 0.1; if (!refused(x)) fail |= 1 << 20;
+    x = m; x.nowPredictedMs = kSpareBudgetMs; if (refused(x)) fail |= 1 << 20;
+    x = m; x.nowPredictedMs = -1; if (refused(x)) fail |= 1 << 20;   // not known (pacing off): the history check alone
+    x = m; x.vramOk = false; if (!refused(x)) fail |= 1 << 20;
+    { SpareMakeView l = m; l.inMenu = false; l.inLoading = true; l.loadStart = 5000; l.frame = 5000 + kSpareLoadMinFrames;
+      l.nowPredictedMs = 100; if (refused(l)) fail |= 1 << 20; }      // behind a loading screen: no frame budget
+    // mapbuild13: behind a loading screen: no menu-run, calm, backdrop or budget conditions; its own age, video memory, zero block
+    {
+        SpareMakeView l = m;
+        l.inMenu = false;
+        l.inLoading = true;
+        l.loadStart = 5000;
+        l.frame = 5000 + kSpareLoadMinFrames;
+        l.runStart = l.wantFrame = 0;
+        l.calm = 0;
+        l.predictedMs = 100;
+        l.guessed = true;
+        if (refused(l)) fail |= 1 << 17;
+        int lr = 0, lc = 0;
+        auto lexpect = [&](SpareMakeView y) { ++lc; if (refused(y)) ++lr; };
+        SpareMakeView y = l;
+        y.frame = l.loadStart + kSpareLoadMinFrames - 1; lexpect(y);
+        y = l; y.vramOk = false; lexpect(y);
+        y = l; y.prepReady = false; lexpect(y);
+        y = l; y.svcIdle = false; lexpect(y);
+        y = l; y.jobsIdle = false; lexpect(y);
+        y = l; y.haveSpare = true; lexpect(y);
+        y = l; y.nextTry = l.frame + 1; lexpect(y);
+        y = l; y.keyOn = false; lexpect(y);
+        y = l; y.mode = 0; lexpect(y);
+        y = l; y.dead = true; lexpect(y);
+        y = l; y.w = 8; lexpect(y);
+        if (lr != lc) fail |= 1 << 17;
+    }
+    // spareup2: the rule for the upload pool behind a loading screen (peak not raised, pool + 256 MB under the budget) and the pool size
+    {
+        const uint64_t MB = 1ull << 20;
+        if (SpareUpScreenRule(7000 * MB, 12600 * MB, 10500 * MB, 32 * MB, true) != nullptr) fail |= 1 << 21;   // an interior entry: the old place gone
+        if (SpareUpScreenRule(7000 * MB, 12600 * MB, 10500 * MB, 32 * MB, false) == nullptr) fail |= 1 << 21;  // still rising (review S1-1)
+        if (SpareUpScreenRule(9000 * MB, 12600 * MB, 10500 * MB, 32 * MB, true) == nullptr) fail |= 1 << 21;   // under, but not 1.5 GB under
+        if (SpareUpScreenRule(8932 * MB, 12600 * MB, 10500 * MB, 32 * MB, true) != nullptr) fail |= 1 << 21;   // exactly 1.5 GB under: allowed
+        if (SpareUpScreenRule(5600 * MB, 12600 * MB, 6880 * MB, 32 * MB, true) == nullptr) fail |= 1 << 21;    // spareup-S1's exit 1.26 GB under
+        if (SpareUpScreenRule(7400 * MB, 7600 * MB, 10500 * MB, 32 * MB, true) == nullptr) fail |= 1 << 21;    // < pool + 256 MB free
+        if (SpareUpScreenRule(0, 12600 * MB, 10500 * MB, 32 * MB, true) == nullptr || SpareUpScreenRule(7000 * MB, 0, 10500 * MB, 32 * MB, true) == nullptr)
+            fail |= 1 << 21;  // figures not known
+        if (UpScreenPoolBytes(3840ull * 2160 * 4) != 32 * MB || UpScreenPoolBytes(3440ull * 1440 * 4) != 32 * MB ||
+            UpScreenPoolBytes(2560ull * 1440 * 4) != 16 * MB || UpScreenPoolBytes(1920ull * 1080 * 4) != 8 * MB ||
+            UpScreenPoolBytes(7680ull * 4320 * 4) != 64 * MB)
+            fail |= 1 << 21;
+        // review S3-5: rows padded to 256 bytes (3440x1440: the game's 19,906,560-byte call; 4K rows are already aligned)
+        if (UpScreenUploadBytes(3440, 1440) != 13824ull * 1440 || UpScreenUploadBytes(3840, 2160) != 3840ull * 2160 * 4 ||
+            UpScreenPoolBytes(UpScreenUploadBytes(3440, 1440)) != 32 * MB)
+            fail |= 1 << 21;
+    }
+    // mapbuild13: the zero block is touched 2 MB per frame and stays zeros; a frame that touched makes nothing; no touch, no progress
+    {
+        const SparePrep savedPrep = g_prep;
+        g_prep = {};
+        const size_t bytes = (5u << 20) + 4096;
+        int r1 = PrepStep(bytes, true), r2 = PrepStep(bytes, false), r3 = PrepStep(bytes, true), r4 = PrepStep(bytes, true), r5 = PrepStep(bytes, true);
+        bool zero = g_prep.zero != nullptr;
+        for (size_t o = 0; zero && o < bytes; o += 8) zero = *reinterpret_cast<const uint64_t*>(g_prep.zero + o) == 0;
+        if (r1 != 0 || r2 != 0 || r3 != 0 || r4 != 0 || r5 != 1 || !zero || g_prep.touched != bytes) fail |= 1 << 18;
+        if (PrepStep(bytes - 4096, true) != 0 || g_prep.bytes != bytes - 4096 || g_prep.touched != kSparePrefaultBytes) fail |= 1 << 18;  // another size: a new block
+        PrepFree();
+        if (g_prep.zero || g_prep.bytes) fail |= 1 << 18;
+        g_prep = savedPrep;
+    }
+    // mapbuild13: the make's estimate and the make frame's reading
+    {
+        const IdleEstimate savedEst = g_spareEst;
+        const SpareLastMake savedMake = g_lastMake;
+        const uint64_t savedOver = s_spareOver.load(), savedMenu = s_spareMenuMade.load();
+        g_spareEst = IdleEstimate{};
+        if (SpareEstMs(3840, 2160) != kSpareInitEstMs || SpareEstMs(1920, 1080) != kSpareInitEstMs / 4 || SpareEstMs(100, 100) != 2.0) fail |= 1 << 19;
+        s_spareMenuMade.store(100);  // quiet
+        g_lastMake = SpareLastMake{true, false, 50, 8.0, 10.0, 12.0};
+        SpareAfterMake(52, 40.0);    // a frame missed: no reading
+        if (g_lastMake.pending || SpareEstMs(3840, 2160) != kSpareInitEstMs || s_spareOver.load() != savedOver) fail |= 1 << 19;
+        g_lastMake = SpareLastMake{true, false, 50, 8.0, 10.0, 12.0};
+        SpareAfterMake(51, 30.0);    // 30 ms: counted; effective cost 30 - 10 = 20
+        if (s_spareOver.load() != savedOver + 1 || SpareEstMs(3840, 2160) != 20.0) fail |= 1 << 19;
+        g_lastMake = SpareLastMake{true, false, 60, 9.0, 12.0, 20.0};
+        SpareAfterMake(61, 19.0);    // effective 7 < make 9: the make counts; the estimate stays the largest (20)
+        if (s_spareOver.load() != savedOver + 1 || SpareEstMs(3840, 2160) != 20.0 || g_spareEst.s[1] != 9.0) fail |= 1 << 19;
+        g_lastMake = SpareLastMake{true, true, 70, 15.0, 0, 0};
+        SpareAfterMake(71, 60.0);    // behind a loading screen: not counted, not in the estimate
+        if (s_spareOver.load() != savedOver + 1 || g_spareEst.s[2] != 0.0) fail |= 1 << 19;
+        // idleest: the mapdrift lockout (one 24.1 ms make at busy 3: 27.1 > 25 alone) ages out after 3 refused menus
+        g_spareEst = IdleEstimate{};
+        g_lastMake = SpareLastMake{true, false, 80, 9.0, 3.0, 12.0};
+        SpareAfterMake(81, 27.1);    // effective 24.1, slow
+        if (SpareEstMs(3840, 2160) < 24.0 || g_spareEst.slowBuilds != 1) fail |= 1 << 19;
+        g_spareEst.NoteBlocked(), g_spareEst.NoteBlocked();
+        if (SpareEstMs(3840, 2160) < 24.0) fail |= 1 << 19;
+        g_spareEst.NoteBlocked();
+        if (SpareEstMs(3840, 2160) != kSpareInitEstMs || g_spareEst.asideSinceBuild != 1) fail |= 1 << 19;
+        // review S2-1: the red guard (busy 3 + 24.1 = 27.1 makes, busy 4 does not); a make whose frame was red doubles the gap
+        if (g_spareEst.RedRisk(3.0, kSpareOverMs) || !g_spareEst.RedRisk(4.0, kSpareOverMs)) fail |= 1 << 19;
+        g_lastMake = SpareLastMake{true, false, 90, 9.0, 3.0, 12.0, true};
+        SpareAfterMake(91, 30.0);    // effective 27, frame 30: red -> gap 6, the guard keeps 27
+        if (g_spareEst.gap != 6 || g_spareEst.lastAside != 27.0 || g_spareEst.overs != 1) fail |= 1 << 19;
+        g_lastMake = SpareLastMake{true, false, 95, 7.0, 3.0, 12.0};
+        SpareAfterMake(96, 16.0);    // frame 16: under the red line -> gap 3, guard forgotten
+        if (g_spareEst.gap != 3 || g_spareEst.lastAside != 0.0) fail |= 1 << 19;
+        if (SpareMakeRule(SpareMakeView{}) == kSpareNoRoom) fail |= 1 << 19;
+        g_spareEst = savedEst;
+        g_lastMake = savedMake;
+        s_spareOver.store(savedOver);
+        s_spareMenuMade.store(savedMenu);
+    }
+
+    // the menu run (S1-1 / S2-3): a quick peek then a container never makes in the container's open frame
+    {
+        SpareRun r;
+        for (uint64_t f = 10; f < 20; ++f) SpareRunStep(r, false, f, 16.7);     // gameplay
+        if (r.active) fail |= 1 << 14;
+        SpareRunStep(r, true, 20, 16.7);                                         // the player menu's open frame: freeze up
+        if (!r.active || r.start != 20 || r.calm != 1) fail |= 1 << 14;
+        SpareRunStep(r, true, 21, 40.0);                                         // a page switch
+        if (r.start != 20 || r.calm != 0) fail |= 1 << 14;
+        for (uint64_t f = 22; f < 32; ++f) SpareRunStep(r, true, f, 16.7);
+        if (r.calm != 10) fail |= 1 << 14;
+        SpareRunStep(r, false, 32, 16.7);                                        // closed
+        if (r.active || r.calm != 0) fail |= 1 << 14;
+        SpareRunStep(r, true, 40, 16.7);                                         // a container opened at once: a new run ...
+        SpareMakeView c = m;
+        c.runStart = r.start;
+        c.wantFrame = 22;                                                        // ... the last backdrop call was the peek's
+        c.frame = 40 + 200;
+        c.calm = 50;
+        if (!refused(c)) fail |= 1 << 14;
+        c.wantFrame = 40;                                                        // a backdrop made in this run: allowed once calm
+        if (refused(c)) fail |= 1 << 14;
+    }
+    // a serial number that was 0 at rooting and is assigned later: still ours (S3-1)
+    items[1].serialNumber = 0;
+    SpareTex z;
+    if (!SpareRoot(z, objs[1]) || z.serial != 0 || !SpareLive(z)) fail |= 1 << 15;
+    items[1].serialNumber = 77;
+    if (!SpareLive(z)) fail |= 1 << 15;
+    SpareUnroot(z);
+    if (items[1].flags & kOaRootSet) fail |= 1 << 15;
+    items[1].serialNumber = 501;
+
+    // the give rule: every condition on its own
+    SpareGiveView gv;
+    gv.keyOn = gv.active = gv.room = gv.haveSpare = gv.live = gv.shape = gv.zero = true;
+    if (SpareGiveRule(gv) != nullptr) fail |= 1 << 13;
+    refusedN = cases = 0;
+    for (int k = 0; k < 7; ++k) {
+        SpareGiveView y = gv;
+        bool* const f[7] = {&y.keyOn, &y.active, &y.room, &y.haveSpare, &y.live, &y.shape, &y.zero};
+        *f[k] = false;
+        ++cases;
+        if (SpareGiveRule(y) != nullptr) ++refusedN;
+    }
+    if (refusedN != cases) fail |= 1 << 13;
+
+    g_oaArray.store(savedArray);
+    g_spare = savedSpare;
+    g_spareKey.store(savedKey);
+    g_lastGiven = savedLast;
+    g_spareGt = savedGt;
+    g_want = savedWant;
+    return fail;
 }
 
 // Self-test: the shader's arithmetic on the CPU (the same integer steps, with the tables the game's conversion makes)

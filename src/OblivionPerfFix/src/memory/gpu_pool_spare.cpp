@@ -255,10 +255,371 @@ void Request(void* alloc, uint32_t type, uint32_t size)
     if (wake && g_wake) SetEvent(g_wake);
 }
 
+// ---- The menu spare's upload pool made ahead (spareup, S-051, 2026-12-17) ----
+// GpuMenuShotSpare's make (CreateTexture2DFromImage -> UpdateResource) writes the 31.6 MB zero block of a 4K placeholder through
+// RHILockTexture2D (write-only): the upload heap's big-block allocator (8 MB pools, up to 64 MB) has no pool for it, so on the
+// render thread CreateNewPool makes a 32 MB upload pool (the next power of two) and FD3D12MemoryPool::Init maps it (the D3DKMT
+// Lock2): 35-40 ms whenever UploadMemoryKeep's kept pool was handed back at a door (LoadPeakKeepsBack), 0.5 s into the map open
+// (findings mapgap: 24 of 24 indoor first opens). Here that pool is made ahead on OPF-PoolAhead when the spare's zero block starts
+// being prepared in a menu (GpuPoolSpareUploadAhead, ~0.3 s before the make), with the game's own CreateNewPool and the minimum size
+// the game's own call for that upload used before (learned from it: allocator, resource type, minimum size); the hook hands it out
+// only to a call of the same allocator and type whose pool size (default, or the minimum rounded up to a power of two, at most the
+// allocator's maximum: UE 5.3 FD3D12PoolAllocator::CreateNewPool) is the same, after the same untouched check as the video spares.
+// Identical as those: the pool the game gets is the one its own call would have made (same allocator, configuration, size, type,
+// index, fresh free list). Requested only when the game may not hold that pool any more (review S2-1): never seen made, or an upload
+// clean-up since the game last made or took it ran with a lag other than UploadMemoryKeep's session keep (LoadPeakKeepsBack's
+// hand-back, MemoryRelief, the keep off, the game's 20 frames; UploadPoolFreeingCleanups). Upload memory is counted where the driver
+// puts it (with AMD SAM / ReBAR often video memory: findings longsess), so a held one is given back with our other keeps (review
+// S2-4): MemoryRelief / LoadPeakKeepsBack (the monitor's relief.upload) and LoadPeakDrain's loading screen near the budget. It is
+// not in the video spares' bytes (a different allocator, outside their cap). Bound: one, held until 2 s after the menu's make or
+// the end of the menu run that asked for it, at most kUpHoldCapMs.
+// spareup2 (2026-12-17, run spareup-S1: our make in the menu still stalled the render thread on 2 of 7 first opens, 25-40 ms): the
+// pool is made BEHIND THE DOOR'S LOADING SCREEN instead (GpuPoolSpareUploadBehindScreen, from the game thread after the screen's
+// streaming started: StreamBehindDestinationUp, 576-1692 ms before the fade-in in spareup-S1's 33 screens), and only once the new
+// place's arrival is over by the game thread's samples (review S1-1, gpu_menu_shot.cpp SpareUpScreenRule: use not rising and the
+// pool 1.5 GB under the screen's highest; exits, whose arrival comes after that moment, are refused and left to the in-menu path).
+// The game thread keeps sampling after the request until 1 s after the fade-in and gives the pool back (GpuPoolSpareUploadScreenBack)
+// if the use climbs back toward the screen's highest. A screen request not made within kUpScreenMakeMs, or still pending when the
+// fade-in begins (GpuPoolSpareUploadScreenFade), is dropped, never made in play (review S2-1). Such a pool ("screen" pool) belongs to
+// that screen: LoadPeakKeepsBack's episode and LoadPeakDrain of THAT screen do not give it back (they are the reason it is needed: the
+// hand-back took the game's own pool); at any later screen they give it back at once (review S2-2); MemoryRelief (RAM short) and
+// VramDemote always do. It is held until the game takes it (the menu's make, or any upload of that pool size), 2 s after a menu make
+// that did not take it, or until the next loading screen has been up for kUpNextScreenMs (given back behind that screen: it never
+// rides through a later load). No time cap: only while UploadMemoryKeep keeps empty upload pools for the session (its shipped default), which
+// would have kept the game's own pool through play had the door not been near the budget; otherwise the path is off. The in-menu
+// request above stays as the fallback when no pool of ours is held (no screen make happened). Epic's ue5-main 982b0cbcab makes overflow pools for upload
+// allocators too (default size); this one is sized for the one known big upload. At the game's end it is left as it is (review
+// S3-1): the upload allocator is a member of the adapter's upload heap allocator, whose destructor is not a vtable call, so
+// DtorHook never sees it; the devices' pool allocators go first (~FD3D12Adapter), which sets g_ending and stops our thread.
+constexpr uint32_t kHeapUpload = 2;       // D3D12_HEAP_TYPE_UPLOAD
+constexpr uint32_t kMaxAllocSize = 0x18;  // the allocator's MaxAllocationSize (kCreate: mov r15d,[rcx+18h] in the power-of-two case)
+constexpr uint64_t kUpHoldCapMs = 20000;  // a ready upload spare is never held longer than this after its request
+constexpr uint64_t kUpAfterMs = 2000;     // ... nor longer than this after the menu's make or the end of its menu run
+// review S2-1: a screen request is made by our thread within this long or dropped (requested <= 350 ms after the area was in, the
+// fade-in came >= 576 ms after it in spareup-S1's 33 screens, the make ~40 ms: it ends before the fade-in)
+constexpr uint64_t kUpScreenMakeMs = 150;
+// review S2-2: a screen pool goes back once a later loading screen has been up this long (a loading-state flicker of a frame or
+// two does not give it back); at once when that screen hands our keeps back (LoadPeakKeepsBack's episode, LoadPeakDrain)
+constexpr uint64_t kUpNextScreenMs = 200;
+constexpr int kUpSeenN = 8;  // firstbuild2 (T5): was 4, filled by one door's own 16 MB calls (see UpLearn)
+struct UpSeen {
+    void* alloc;
+    uint32_t type, minSize;
+};
+struct UpSpare {
+    void* alloc;
+    uint32_t type, minSize, size;
+    void* pool;
+    State state;
+    uint64_t reqAt, madeAt, madeUs;
+    uint64_t holdUntil;  // QPC: given back (ready) or dropped (pending) from then on
+    bool screen;         // spareup2: requested behind a loading screen (belongs to it; see above)
+};
+UpSeen g_upSeen[kUpSeenN] = {};  // under g_lock: the last big upload pool calls, newest first (review4 S3-6: a repeat moves to the front)
+int g_upSeenAt = 0;              // unused since review4 (kept for the test set-up's reset)
+UpSeen g_upPrefer = {};          // under g_lock (review4 S3-6): the allocator / type of the last call that took ours (a confirmed kind)
+UpSpare g_up = {};               // under g_lock
+std::atomic<bool> g_upOn{false};  // GpuMenuShotSpareUploadAhead (live, from GpuMenuShotSpare's monitor call)
+std::atomic<bool> g_upRelief{false};  // MemoryRelief's own (RAM short) or VramDemote: our keeps go back, none is made (any pool of ours)
+std::atomic<bool> g_upLoadPeak{false};  // spareup2: LoadPeakKeepsBack's episode: a pool made before this screen goes back (review S2-4)
+// spareup2 fixes (game thread writes, our thread reads): the screen that requested is still behind its picture (the fade-in has not
+// begun, review S2-1); the game thread's samples ask for the screen pool back (review S1-1); the fade-in's QPC (0 = not yet)
+std::atomic<bool> g_upBehind{false}, g_upBackAsk{false};
+std::atomic<uint64_t> g_upFadeQpc{0}, g_upScreenMadeQpc{0};
+int64_t g_testSince = -1;              // self-test: LoadingScreenSince() as if this many ms ago (0 = not loading); -1 real
+int g_testKeepSession = -1;            // self-test: UploadKeepIsSession() as if 0 / 1; -1 real
+uint64_t ScreenSinceQpc()
+{
+    if (g_testSince < 0) return LoadingScreenSince();
+    return g_testSince == 0 ? 0 : Now() - static_cast<uint64_t>(g_testSince) * (g_qpf / 1000);
+}
+bool KeepIsSession() { return g_testKeepSession >= 0 ? g_testKeepSession == 1 : UploadKeepIsSession(); }
+// review S2-1: the pool the game last made or took for a big upload (under g_lock) and the freeing clean-ups counted then
+void* g_upHaveAlloc = nullptr;
+uint32_t g_upHaveSize = 0, g_upHaveMark = 0;
+int g_testUpKeep = -1;          // self-test: -1 real; 0 the keep not hooked; 1 hooked with g_testUpMark freeing clean-ups
+uint32_t g_testUpMark = 0;
+bool UpFreeing(uint32_t* n)
+{
+    if (g_testUpKeep >= 0) return *n = g_testUpMark, g_testUpKeep == 1;
+    return UploadPoolFreeingCleanups(n);
+}
+// events of the hook (render thread, under the allocator's lock), logged by our thread
+std::atomic<uint64_t> g_upTakeAt{0}, g_upTakeMadeAt{0}, g_upTakeMadeUs{0}, g_upTakeSize{0};
+std::atomic<uint64_t> g_upUnderAt{0}, g_upUnderUs{0}, g_upUnderSize{0}, g_upUnderWhy{0};
+std::atomic<uint64_t> s_upTaken{0}, s_upUnder{0}, s_upMade{0}, s_upBack{0}, s_upScreenMade{0};
+
+uint32_t PoolSizeFor(const void* alloc, uint32_t minSize)
+{
+    const uint32_t def = F<uint32_t>(const_cast<void*>(alloc), kDefaultPoolSize);
+    if (minSize <= def) return def;
+    uint64_t s = 1;
+    while (s < minSize) s <<= 1;
+    const uint32_t mx = F<uint32_t>(const_cast<void*>(alloc), kMaxAllocSize);
+    return s < mx ? static_cast<uint32_t>(s) : mx;
+}
+
+// Under g_lock: remember a big upload pool call. firstbuild2 (T5, the session's first door): one entry per allocator, type and POOL
+// size (the newest minimum kept), not per minimum: in all six T5 launches the door's own load made four 16 MB pool calls of other
+// minimums after the save load's 32 MB ones and pushed them out of the 4 entries, so the first menu's spare found "no upload of this
+// size seen yet" and the game made its 32 MB pool under its lock in the open (42-45 ms)
+void UpLearn(void* alloc, uint32_t type, uint32_t minSize)
+{
+    const uint32_t size = PoolSizeFor(alloc, minSize);
+    int at = kUpSeenN - 1;  // review4 S3-6: newest first; a repeat (same allocator, type, pool size) moves to the front, else the oldest goes
+    for (int i = 0; i < kUpSeenN; ++i)
+        if (g_upSeen[i].alloc == alloc && g_upSeen[i].type == type && PoolSizeFor(alloc, g_upSeen[i].minSize) == size) {
+            at = i;
+            break;
+        }
+    for (int i = at; i > 0; --i) g_upSeen[i] = g_upSeen[i - 1];
+    g_upSeen[0] = {alloc, type, minSize};
+}
+
+void UpWake()
+{
+    if (g_wake && !g_testNoThread) SetEvent(g_wake);
+}
+
+// review S2-1: under g_lock: the game now holds a pool of this size in this allocator (made or taken); kept pools go only at a
+// freeing clean-up, counted from here
+void UpHave(void* alloc, uint32_t size)
+{
+    uint32_t n = 0;
+    UpFreeing(&n);
+    g_upHaveAlloc = alloc;
+    g_upHaveSize = size;
+    g_upHaveMark = n;
+}
+
+// The hook's path for a big upload pool (larger than the allocator's default): our ready spare of the same pool, or the game's call.
+// why codes for the log: 1 none made ahead, 2 ours of another allocator / type / size, 3 ours still being made,
+// 4 GpuMenuShotSpareUploadAhead off, 5 GpuPoolSpareAhead off (no log for 4 and 5: review S3-3)
+void* UpHook(void* self, uint16_t index, uint32_t minSize, uint32_t type, bool on)
+{
+    const bool upOn = on && g_upOn.load(std::memory_order_relaxed);
+    const uint32_t want = PoolSizeFor(self, minSize);
+    void* pool = nullptr;
+    uint64_t madeAt = 0, madeUs = 0, why = upOn ? 1 : on ? 4 : 5;
+    AcquireSRWLockExclusive(&g_lock);
+    UpLearn(self, type, minSize);
+    if (upOn && g_up.state == kReady) {
+        if (g_up.alloc == self && g_up.type == type && g_up.size == want) {
+            pool = g_up.pool;
+            madeAt = g_up.madeAt;
+            madeUs = g_up.madeUs;
+            g_up = {};
+            g_upPrefer = {self, type, minSize};  // review4 S3-6: the kind a make of ours was taken by: asked first from now on
+        } else why = 2;
+    } else if (upOn && (g_up.state == kPending || g_up.state == kMaking)) why = 3;
+    ReleaseSRWLockExclusive(&g_lock);
+    if (pool && !Untouched(pool, want, type)) {  // never seen: left alone, the key goes off (as for the video spares)
+        g_bad.fetch_add(1, std::memory_order_relaxed);
+        g_broken.store(true, std::memory_order_relaxed);
+        pool = nullptr;
+    }
+    if (pool) {
+        Place(pool, index);
+        AcquireSRWLockExclusive(&g_lock);
+        UpHave(self, want);
+        ReleaseSRWLockExclusive(&g_lock);
+        g_upTakeMadeAt.store(madeAt, std::memory_order_relaxed);
+        g_upTakeMadeUs.store(madeUs, std::memory_order_relaxed);
+        g_upTakeSize.store(want, std::memory_order_relaxed);
+        g_upTakeAt.store(Now(), std::memory_order_release);
+        s_upTaken.fetch_add(1, std::memory_order_relaxed);
+        UpWake();
+        return pool;
+    }
+    const uint64_t t0 = Now();
+    pool = Orig()(self, index, minSize, type);
+    const uint64_t t1 = Now();
+    const uint64_t us = Us(t1 - t0);
+    if (pool) {
+        AcquireSRWLockExclusive(&g_lock);
+        UpHave(self, want);
+        ReleaseSRWLockExclusive(&g_lock);
+    }
+    s_upUnder.fetch_add(1, std::memory_order_relaxed);
+    if (upOn) {  // review S3-3: logged (and our thread woken) only while the switch is on
+        g_upUnderUs.store(us, std::memory_order_relaxed);
+        g_upUnderSize.store(want, std::memory_order_relaxed);
+        g_upUnderWhy.store(why, std::memory_order_relaxed);
+        g_upUnderAt.store(Now(), std::memory_order_release);
+        UpWake();
+    }
+    return pool;
+}
+
+// Our thread: the hook's events as log lines (one per event; the last one wins if two fall between wakes).
+void UpLogEvents()
+{
+    if (const uint64_t at = g_upTakeAt.exchange(0, std::memory_order_acquire)) {
+        const uint64_t made = g_upTakeMadeAt.load(std::memory_order_relaxed);
+        Log("[poolspare] upload pool for the menu spare: TAKEN from ours by the game's allocation (no pool made on its thread); %llu MB, "
+            "made %.0f ms before on OPF-PoolAhead in %.1f ms",
+            static_cast<unsigned long long>(g_upTakeSize.load(std::memory_order_relaxed) >> 20),
+            made && at > made ? Us(at - made) / 1000.0 : -1.0, g_upTakeMadeUs.load(std::memory_order_relaxed) / 1000.0);
+    }
+    if (g_upUnderAt.exchange(0, std::memory_order_acquire)) {
+        static const char* const kWhy[] = {"-", "none made ahead", "ours is for another allocator, type or size", "ours still being made",
+                                           "GpuMenuShotSpareUploadAhead off", "GpuPoolSpareAhead off"};
+        const uint64_t w = g_upUnderWhy.load(std::memory_order_relaxed);
+        Log("[poolspare] upload pool of %llu MB made by the game under its lock (the calling thread waited %.1f ms): %s",
+            static_cast<unsigned long long>(g_upUnderSize.load(std::memory_order_relaxed) >> 20),
+            g_upUnderUs.load(std::memory_order_relaxed) / 1000.0, kWhy[w < 6 ? w : 0]);
+    }
+}
+
+// Our thread: give back an old or unwanted ready upload spare, or make a requested one. True: did something (call again).
+bool UpWork(DWORD* retryMs)
+{
+    UpLogEvents();
+    void* destroy = nullptr;
+    void* alloc = nullptr;
+    uint32_t type = 0, minSize = 0, size = 0;
+    const char* why = nullptr;
+    const char* dropWhy = nullptr;
+    AcquireSRWLockExclusive(&g_lock);
+    if (g_ending.load(std::memory_order_relaxed)) {
+        ReleaseSRWLockExclusive(&g_lock);
+        return false;
+    }
+    const bool on = g_on.load(std::memory_order_relaxed) && !g_broken.load(std::memory_order_relaxed) && g_upOn.load(std::memory_order_relaxed);
+    // review S2-4: upload memory may be video memory (SAM / ReBAR): given back with our other keeps (MemoryRelief, LoadPeakKeepsBack)
+    // and behind LoadPeakDrain's loading screen near the budget. spareup2: a screen pool (made behind a screen once its arrival was
+    // over) is not given back by THAT screen's LoadPeakKeepsBack / LoadPeakDrain (review S2-2: only that one: own), only by
+    // MemoryRelief, the game thread's samples (the use climbing back toward the screen's highest, review S1-1), UploadMemoryKeep no
+    // longer keeping for the session (review S3-1), and a later loading screen (at once when it hands our keeps back, else 200 ms up)
+    const bool relief = g_upRelief.load(std::memory_order_relaxed);
+    const bool screen = g_up.state != kFree && g_up.screen;
+    const uint64_t now = Now();
+    const uint64_t since = screen ? ScreenSinceQpc() : 0;  // the loading screen up now began then (0 = none)
+    const bool later = screen && since && since > g_up.reqAt;  // ... and it is a later screen than the one that asked
+    const bool own = screen && !later;                         // the screen that asked (or play after it)
+    const bool loadPeak = !own && g_upLoadPeak.load(std::memory_order_relaxed);
+    const bool drain = g_up.state != kFree && !own && LoadPeakDrainNow();
+    const uint64_t nextMs = kUpNextScreenMs * (g_qpf / 1000);
+    const bool nextScreen = later && now >= since + nextMs;
+    const bool backAsk = screen && g_upBackAsk.load(std::memory_order_relaxed);
+    // review S3-1: UploadMemoryKeep no longer keeping for the session; review S3-2: the loading state no longer tracked (the next-screen
+    // bound needs it): both give a screen pool back
+    const bool noKeep = screen && (!KeepIsSession() || (g_testSince < 0 && LoadingScreenNow() < 0));
+    if (g_up.state == kReady) {
+        if (!on || relief || loadPeak || drain || nextScreen || backAsk || noKeep || now >= g_up.holdUntil) {
+            destroy = g_up.pool;
+            why = !on         ? "switched off"
+                  : relief   ? (screen ? "our keeps are given back (MemoryRelief)" : "our keeps are given back (MemoryRelief or LoadPeakKeepsBack)")
+                  : loadPeak ? (screen ? "a later loading screen gives our keeps back (LoadPeakKeepsBack)" : "our keeps are given back (LoadPeakKeepsBack)")
+                  : drain    ? "a loading screen near the video memory budget (LoadPeakDrain)"
+                  : backAsk  ? "the video memory use climbed back toward this loading screen's highest (the new place's arrival came after our make)"
+                  : noKeep   ? "UploadMemoryKeep no longer keeps upload pools for the session, or the loading state is no longer tracked"
+                  : nextScreen ? "the next loading screen began (made behind the last one; it never rides through a later load)"
+                               : "not taken by the menu's make (a kept pool of that size fitted, or no make came)";
+            g_up = {};
+        } else if (retryMs) {
+            uint64_t left = Us(g_up.holdUntil - now) / 1000 + 1;
+            if (screen) {  // spareup2: look again for the next loading screen (the game thread also wakes us at its start)
+                const uint64_t toNext = later ? Us(since + nextMs - now) / 1000 + 1 : 1000;
+                if (left > toNext) left = toNext;
+            }
+            if (*retryMs > left) *retryMs = static_cast<DWORD>(left);
+        }
+    } else if (g_up.state == kPending) {
+        // review S2-1: a screen request is made only while its screen is still behind the picture and within kUpScreenMakeMs
+        const bool late = screen && (!g_upBehind.load(std::memory_order_relaxed) || now >= g_up.holdUntil);
+        if (!on || relief || loadPeak || nextScreen || backAsk || noKeep || late || now >= g_up.holdUntil) {
+            if (screen)  // logged after the lock
+                dropWhy = late ? (!g_upBehind.load(std::memory_order_relaxed) ? "the fade-in began before our thread got to it"
+                                                                               : "not made within 150 ms of the request (our thread was busy)")
+                          : backAsk ? "the video memory use climbed back toward the screen's highest"
+                          : noKeep ? "UploadMemoryKeep no longer keeps upload pools for the session" : "switched off or our keeps given back";
+            g_up = {};
+        } else if (drain) {
+            if (retryMs && *retryMs > 250) *retryMs = 250;
+        } else {
+            g_up.state = kMaking;
+            alloc = g_up.alloc;
+            type = g_up.type;
+            minSize = g_up.minSize;
+            size = g_up.size;
+        }
+    }
+    if (destroy || alloc) g_busy = true;  // the game's end waits until we are out of the game call
+    ReleaseSRWLockExclusive(&g_lock);
+    if (dropWhy) Log("[poolspare] upload pool request behind the loading screen dropped, never made: %s", dropWhy);
+    if (destroy) {
+        DestroyPool(destroy);
+        s_upBack.fetch_add(1, std::memory_order_relaxed);
+        AcquireSRWLockExclusive(&g_lock);
+        g_busy = false;
+        ReleaseSRWLockExclusive(&g_lock);
+        Log("[poolspare] upload pool for the menu spare given back unused: %s", why);
+        return true;
+    }
+    if (!alloc) return false;
+    const uint64_t t0 = Now();
+    void* const pool = Orig()(alloc, kSpareIndex, minSize, type);  // the game's own call, with the minimum size its call used
+    const uint64_t t1 = Now();
+    const uint64_t us = Us(t1 - t0);
+    const bool fresh = pool && Untouched(pool, size, type);
+    bool keep = false, wasScreen = false;
+    AcquireSRWLockExclusive(&g_lock);
+    const bool ending = g_ending.load(std::memory_order_relaxed);
+    if (g_up.state == kMaking && g_up.alloc == alloc) {
+        wasScreen = g_up.screen;
+        keep = fresh && (ending || (g_on.load(std::memory_order_relaxed) && g_upOn.load(std::memory_order_relaxed) &&
+                                    !g_upRelief.load(std::memory_order_relaxed) &&
+                                    (g_up.screen ? !g_upBackAsk.load(std::memory_order_relaxed) && KeepIsSession()
+                                                 : !g_upLoadPeak.load(std::memory_order_relaxed))));
+        if (keep) {
+            g_up.pool = pool;
+            g_up.state = kReady;
+            g_up.madeAt = Now();
+            g_up.madeUs = us;
+            if (g_up.screen) {
+                g_up.holdUntil = ~0ull;  // review S2-1: the 150 ms bound was for the make only
+                g_upScreenMadeQpc.store(g_up.madeAt, std::memory_order_relaxed);
+            }
+        } else g_up = {};
+    }
+    const bool destroy2 = pool && fresh && !keep && !ending;
+    if (!destroy2) g_busy = false;
+    ReleaseSRWLockExclusive(&g_lock);
+    if (pool && !fresh) {
+        g_bad.fetch_add(1, std::memory_order_relaxed);
+        g_broken.store(true, std::memory_order_relaxed);
+    } else if (destroy2) {
+        DestroyPool(pool);
+        s_upBack.fetch_add(1, std::memory_order_relaxed);
+        AcquireSRWLockExclusive(&g_lock);
+        g_busy = false;
+        ReleaseSRWLockExclusive(&g_lock);
+    }
+    if (wasScreen && pool) {  // review S2-1: the make's end against the fade-in (the game thread logs it at the fade-in too)
+        const uint64_t fade = g_upFadeQpc.load(std::memory_order_relaxed);
+        if (fade || !g_upBehind.load(std::memory_order_relaxed))
+            Log("[poolspare] upload pool behind the loading screen: the make ended %.1f ms AFTER the fade-in began (%s)",
+                fade && t1 > fade ? Us(t1 - fade) / 1000.0 : -1.0, keep ? "kept" : "given back");
+    }
+    if (keep) {
+        s_upMade.fetch_add(1, std::memory_order_relaxed);
+        if (wasScreen) s_upScreenMade.fetch_add(1, std::memory_order_relaxed);
+        Log("[poolspare] upload pool for the menu spare made ahead %son OPF-PoolAhead (tid %lu): %u MB in %.1f ms (minimum %u bytes, as "
+            "the game's own call); ready for the spare's upload", wasScreen ? "behind the loading screen " : "", GetCurrentThreadId(),
+            size >> 20, us / 1000.0, minSize);
+    }
+    return true;
+}
+
 // The hook: the game's CreateNewPool call (TryAllocateInternal, the allocator's lock held).
 void* Hook(void* self, uint16_t index, uint32_t minSize, uint32_t type)
 {
     const uint32_t size = F<uint32_t>(self, kDefaultPoolSize);
+    if (F<uint32_t>(self, kHeapType) == kHeapUpload && minSize > size)  // spareup: a big upload pool (never a video spare's call)
+        return UpHook(self, index, minSize, type,
+                      g_on.load(std::memory_order_relaxed) && !g_broken.load(std::memory_order_relaxed) &&
+                          !g_ending.load(std::memory_order_relaxed));
     const bool video = F<uint32_t>(self, kHeapType) == kHeapDefault;
     const bool on = g_on.load(std::memory_order_relaxed) && !g_broken.load(std::memory_order_relaxed) &&
                     !g_ending.load(std::memory_order_relaxed);
@@ -304,6 +665,7 @@ void* Hook(void* self, uint16_t index, uint32_t minSize, uint32_t type)
 // *retryMs: a spare waits for the quiet time; wake again after this many ms (else unchanged).
 bool Work(DWORD* retryMs)
 {
+    if (UpWork(retryMs)) return true;  // spareup: the menu spare's upload pool first (requested ~0.3 s before it is needed)
     void* toDestroy = nullptr;
     void* alloc = nullptr;
     uint32_t type = 0, size = 0;
@@ -342,13 +704,13 @@ bool Work(DWORD* retryMs)
             const uint64_t since = now > last ? Us(now - last) / 1000 : 0;  // a newer stamp than now: not quiet
             if (since < q) {
                 quiet = false;
-                if (retryMs) *retryMs = static_cast<DWORD>(q - since + 1);
+                if (retryMs && *retryMs > q - since + 1) *retryMs = static_cast<DWORD>(q - since + 1);  // review S3-4: only sooner (UpWork's hold)
             }
         }
     }
     if (!toDestroy && quiet && LoadPeakDrainNow()) {  // LoadPeakDrain: no spare made behind a loading screen near the budget
         quiet = false;
-        if (retryMs) *retryMs = 250;
+        if (retryMs && *retryMs > 250) *retryMs = 250;
     }
     if (!toDestroy && quiet)
         for (int i = 0; i < kMaxSpares; ++i)
@@ -434,7 +796,7 @@ void* DtorHook(void* self, uint32_t flags)
         AcquireSRWLockExclusive(&g_lock);
     }
     const bool stuck = g_busy;  // still in its call (after a time-out): its slot is left as it is
-    void* mine[kMaxSpares];
+    void* mine[kMaxSpares + 1];  // + the upload spare (spareup)
     int n = 0;
     for (Spare& s : g_sp) {
         if (s.state == kFree || s.alloc != self || (stuck && s.state == kMaking)) continue;
@@ -442,6 +804,16 @@ void* DtorHook(void* self, uint32_t flags)
         g_bytes.fetch_sub(s.size, std::memory_order_relaxed);  // 0 for a cancelled one (its bytes went at the cancel)
         s = {};
     }
+    // spareup: the upload spare likewise. Defensive (review S3-1): the upload big-block allocator is a member of the upload heap
+    // allocator, destroyed without a vtable call, so this does not run for it in the game (the end leaves a ready one as it is)
+    if (g_up.state != kFree && g_up.alloc == self && !(stuck && g_up.state == kMaking)) {
+        if (g_up.state == kReady && g_up.pool) mine[n++] = g_up.pool;
+        g_up = {};
+    }
+    for (UpSeen& u : g_upSeen)
+        if (u.alloc == self) u = {};  // a deleted allocator is never requested again
+    if (g_upPrefer.alloc == self) g_upPrefer = {};
+    if (g_upHaveAlloc == self) g_upHaveAlloc = nullptr;
     ReleaseSRWLockExclusive(&g_lock);
     for (int i = 0; i < n; ++i) DestroyPool(mine[i]);  // as the allocator's own pools, which its destructor destroys next
     g_givenBack.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
@@ -662,6 +1034,155 @@ void SetGpuPoolSpare(bool on, int keepBudgetMB, int quietMs)
 
 uint64_t GpuPoolSpareBytes() { return g_bytes.load(std::memory_order_relaxed); }
 
+// spareup (S-051): GpuMenuShotSpareUploadAhead's live switch (monitor thread, with GpuMenuShotSpare's call); relief = MemoryRelief's
+// own (RAM short) or VramDemote: any pool of ours goes back, none is made; loadPeak (spareup2) = LoadPeakKeepsBack's episode: a pool
+// made before this screen goes back, none is made in a menu (review S2-4); a request behind this screen still goes ahead
+void SetGpuPoolSpareUploadAhead(bool on, bool relief, bool loadPeak)
+{
+    static int logged = -1;
+    const bool was = g_upOn.exchange(on);
+    const bool wasRelief = g_upRelief.exchange(relief);
+    const bool wasPeak = g_upLoadPeak.exchange(loadPeak);
+    if ((was && !on) || (relief && !wasRelief) || (loadPeak && !wasPeak)) UpWake();  // a ready one is given back
+    if (logged != static_cast<int>(on)) {  // the arm, once per change (bench reads it back)
+        logged = on ? 1 : 0;
+        Log("[poolspare] GpuMenuShotSpareUploadAhead %d (the menu spare's upload pool made ahead, behind the door's loading screen first%s)",
+            logged, g_installed ? "" : "; GpuPoolSpareAhead is not installed: nothing is made");
+    }
+}
+namespace {
+// The request of both paths (game thread). screen: behind a loading screen after its load work (spareup2).
+int UpRequest(uint64_t bytes, bool screen)
+{
+    if ((!g_installed && !g_testNoThread) || !g_on.load(std::memory_order_relaxed) || !g_upOn.load(std::memory_order_relaxed) ||
+        g_broken.load(std::memory_order_relaxed) || g_ending.load(std::memory_order_relaxed) || g_upRelief.load(std::memory_order_relaxed) ||
+        (!screen && g_upLoadPeak.load(std::memory_order_relaxed)))
+        return 3;
+    if (screen && !KeepIsSession()) return 5;
+    int r = 2;
+    AcquireSRWLockExclusive(&g_lock);
+    if (g_ending.load(std::memory_order_relaxed)) r = 3;
+    else if (g_up.state != kFree) r = 1;
+    else
+        for (int k = 0; k < 2 * kUpSeenN; ++k) {  // newest first; review4 S3-6: first pass only the kind that last took ours
+            const UpSeen& u = g_upSeen[k % kUpSeenN];
+            if (k < kUpSeenN && (!g_upPrefer.alloc || u.alloc != g_upPrefer.alloc || u.type != g_upPrefer.type)) continue;
+            if (!u.alloc || bytes > 0xFFFFFFFFull) continue;
+            const uint32_t size = PoolSizeFor(u.alloc, u.minSize);
+            if (bytes <= F<uint32_t>(u.alloc, kDefaultPoolSize) || PoolSizeFor(u.alloc, static_cast<uint32_t>(bytes)) != size) continue;
+            uint32_t n = 0;
+            if (g_upHaveAlloc == u.alloc && g_upHaveSize == size && UpFreeing(&n) && n == g_upHaveMark) {
+                r = 4;
+                break;
+            }
+            const uint64_t now = Now();
+            g_up = {u.alloc, u.type, u.minSize, size, nullptr, kPending, now, 0, 0,
+                    now + (screen ? kUpScreenMakeMs : kUpHoldCapMs) * (g_qpf / 1000), screen};  // review S2-1: a screen one is made soon or never
+            if (screen) {
+                g_upBehind.store(true, std::memory_order_relaxed);
+                g_upBackAsk.store(false, std::memory_order_relaxed);
+                g_upFadeQpc.store(0, std::memory_order_relaxed);
+                g_upScreenMadeQpc.store(0, std::memory_order_relaxed);
+            }
+            r = 0;
+            break;
+        }
+    ReleaseSRWLockExclusive(&g_lock);
+    if (r == 0) UpWake();
+    return r;
+}
+}  // namespace
+// Game thread, when a menu starts preparing the spare's zero block of `bytes`: request the upload pool that its make will need.
+// 0 requested, 1 one is already pending / being made / ready, 2 no game call of that pool size seen yet, 3 off (GpuPoolSpareAhead not
+// installed or off, the switch off, broken, the game ending, our keeps being given back), 4 not needed: the game holds a pool of
+// that size since it last made or took one (no freeing upload clean-up since: review S2-1)
+// Matched by pool size (review S3-2): the upload's rows are padded (3440x1440: +92 KB), so the learned minimum is not `bytes`.
+int GpuPoolSpareUploadAhead(uint64_t bytes) { return UpRequest(bytes, false); }
+// spareup2, game thread: behind a loading screen, once the new place's load work is over and the game thread's video memory rule
+// allowed it (gpu_menu_shot.cpp SpareUpScreenRule): request the pool for the next menu make. The same answers, plus 5: UploadMemoryKeep
+// does not keep pools for the session (the held pool would be a keep the player did not configure); 3 also under MemoryRelief only
+// (LoadPeakKeepsBack's episode of this screen does not refuse it)
+int GpuPoolSpareUploadBehindScreen(uint64_t bytes) { return UpRequest(bytes, true); }
+// Game thread (review S3-4): the menu's make was issued, or the menu run that asked ended: a held one goes back kUpAfterMs later
+// (the make's upload is taken on the render thread a few frames after the make), a pending one at once
+void GpuPoolSpareUploadDone()
+{
+    AcquireSRWLockExclusive(&g_lock);
+    const uint64_t until = Now() + kUpAfterMs * (g_qpf / 1000);
+    if (g_up.state == kPending) g_up = {};
+    else if (g_up.state != kFree && g_up.holdUntil > until) g_up.holdUntil = until;
+    ReleaseSRWLockExclusive(&g_lock);
+    UpWake();
+}
+// spareup2 fixes, game thread. The fade-in of the screen that requested began (review S2-1): a pending request is dropped by our
+// thread, never made in play. Answers what ours was at that moment: 0 none (never made or given back), 1 pending (dropped now), 2 being
+// made (the make ends after the fade-in; logged by our thread), 3 ready (*madeBeforeMs = how long before the fade-in it was made)
+int GpuPoolSpareUploadScreenFade(double* madeBeforeMs)
+{
+    const uint64_t now = Now();
+    AcquireSRWLockExclusive(&g_lock);
+    g_upFadeQpc.store(now, std::memory_order_relaxed);
+    g_upBehind.store(false, std::memory_order_relaxed);
+    const int s = !g_up.screen || g_up.state == kFree ? 0 : g_up.state == kPending ? 1 : g_up.state == kMaking ? 2 : 3;
+    const uint64_t made = g_upScreenMadeQpc.load(std::memory_order_relaxed);
+    ReleaseSRWLockExclusive(&g_lock);
+    if (madeBeforeMs) *madeBeforeMs = s == 3 && made && now >= made ? Us(now - made) / 1000.0 : -1.0;
+    if (s == 1) UpWake();
+    return s;
+}
+// Game thread (review S1-1): after the screen request, the game's video memory use came back within the pool + 512 MB of the screen's
+// highest before the request (the new place's arrival came after all): the screen pool goes back (a pending one is dropped)
+void GpuPoolSpareUploadScreenBack()
+{
+    g_upBackAsk.store(true, std::memory_order_relaxed);
+    UpWake();
+}
+// Game thread (review S2-2): a new loading screen began: our thread looks at a held screen pool now (not at its next 1 s wake)
+void GpuPoolSpareUploadScreenBegan()
+{
+    g_upBehind.store(false, std::memory_order_relaxed);
+    AcquireSRWLockShared(&g_lock);
+    const bool held = g_up.state != kFree && g_up.screen;
+    ReleaseSRWLockShared(&g_lock);
+    if (held) UpWake();
+}
+// 0 none, 1 pending or being made, 2 ready
+int GpuPoolSpareUploadState()
+{
+    AcquireSRWLockShared(&g_lock);
+    const int s = g_up.state == kReady ? 2 : g_up.state == kFree ? 0 : 1;
+    ReleaseSRWLockShared(&g_lock);
+    return s;
+}
+void GpuPoolSpareTestUpScreen(int64_t sinceMs, int keepSession)  // self-test: LoadingScreenSince as if sinceMs ago (0 none, -1 real); the keep
+{
+    g_testSince = sinceMs;
+    g_testKeepSession = keepSession;
+}
+uint64_t GpuPoolSpareTestUpScreenMade() { return s_upScreenMade.load(); }
+void GpuPoolSpareTestUpCounts(uint64_t* taken, uint64_t* under, uint64_t* made, uint64_t* back)
+{
+    *taken = s_upTaken.load(); *under = s_upUnder.load(); *made = s_upMade.load(); *back = s_upBack.load();
+}
+void GpuPoolSpareTestUpAge(uint64_t ms)  // self-test: the held upload spare as if requested / made `ms` ago
+{
+    AcquireSRWLockExclusive(&g_lock);
+    if (g_up.state != kFree) g_up.madeAt -= ms * (g_qpf / 1000), g_up.holdUntil -= ms * (g_qpf / 1000), g_up.reqAt -= ms * (g_qpf / 1000);
+    ReleaseSRWLockExclusive(&g_lock);
+}
+void GpuPoolSpareTestUpKeep(int hooked, uint32_t freeing)  // self-test: UploadMemoryKeep's clean-up as if hooked (1) or not (0); -1 real
+{
+    g_testUpKeep = hooked;
+    g_testUpMark = freeing;
+}
+void GpuPoolSpareTestUpMaking(bool making)  // self-test: a pending upload spare as if our thread were making it (true) or back
+{
+    AcquireSRWLockExclusive(&g_lock);
+    if (making && g_up.state == kPending) g_up.state = kMaking;
+    else if (!making && g_up.state == kMaking) g_up.state = kPending;
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
 void LogGpuPoolSpareStats()
 {
     if (!g_installed) return;
@@ -707,9 +1228,25 @@ void GpuPoolSpareTestSetup(void* orig, const void* vtbl, void* origDtor)
 {
     AcquireSRWLockExclusive(&g_lock);
     for (Spare& s : g_sp) s = {};
+    g_up = {};
+    for (UpSeen& u : g_upSeen) u = {};
+    g_upSeenAt = 0;
+    g_upPrefer = {};
+    g_upHaveAlloc = nullptr;
+    g_upHaveSize = g_upHaveMark = 0;
+    g_testUpKeep = -1;
+    g_upRelief = false;
+    g_upLoadPeak = false;
+    g_upBehind = false;
+    g_upBackAsk = false;
+    g_upFadeQpc = 0;
+    g_upScreenMadeQpc = 0;
+    g_testSince = -1;
+    g_testKeepSession = -1;
     g_growth = 0;
     g_busy = false;
     ReleaseSRWLockExclusive(&g_lock);
+    s_upTaken = 0; s_upUnder = 0; s_upMade = 0; s_upBack = 0; s_upScreenMade = 0;
     g_endTimedOut = false;
     g_ending = false;
     g_quietMs = 0;
@@ -727,7 +1264,7 @@ void GpuPoolSpareTestSetup(void* orig, const void* vtbl, void* origDtor)
 void* GpuPoolSpareTestCall(void* allocator, uint16_t index, uint32_t minSize, uint32_t type) { return Hook(allocator, index, minSize, type); }
 bool GpuPoolSpareTestWork(uint32_t* retryMs)
 {
-    DWORD r = 0;
+    DWORD r = 1000;  // as the thread's wait before its work (the work only shortens it)
     const bool more = Work(&r);
     if (retryMs) *retryMs = r;
     return more;
@@ -764,6 +1301,7 @@ int GpuPoolSpareTestReady(const void* allocator)
 }
 void GpuPoolSpareTestEnd()
 {
+    g_upOn = false;
     while (Work(nullptr)) {}
     g_testOrig = nullptr;
     g_testOrigDtor = nullptr;
@@ -774,5 +1312,6 @@ void GpuPoolSpareTestEnd()
     g_on = false;
     g_cap = 0;
 }
+
 
 }  // namespace opf

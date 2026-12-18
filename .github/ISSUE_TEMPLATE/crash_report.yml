@@ -5,10 +5,12 @@ body:
   - type: markdown
     attributes:
       value: |
-        Sorry about that. To make this easy to look into, please run **`OblivionPerfFix-CollectReport.bat`** (it is in the same
-        folder as `version.dll`; double-click it). It writes one zip file, copies a short summary to your clipboard and sends
-        nothing anywhere. Then fill in the boxes below: first say what you were doing, then paste the summary (Ctrl+V) and
-        drag the zip into the upload box. No zip file? A description and the summary are still useful.
+        Sorry about that. To make this easy to look into, please download the optional **report tool**
+        (`OblivionPerfFix-<version>-ReportTool.zip` on the Releases page or the mod's Nexus Files tab), extract it anywhere and
+        double-click **`OblivionPerfFix-CollectReport.bat`**. It writes one zip file, copies a short summary to your clipboard
+        and sends nothing anywhere. Then fill in the boxes below: first say what you were doing, then paste the summary (Ctrl+V)
+        and drag the zip into the upload box. No tool? Attach `OblivionPerfFix.log` (next to `version.dll`) and
+        `OblivionPerfFix-crash.txt` if it exists; a description is still useful.
   - type: textarea
     id: what
     attributes:

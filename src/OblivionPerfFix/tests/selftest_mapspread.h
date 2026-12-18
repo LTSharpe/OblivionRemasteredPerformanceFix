@@ -81,6 +81,20 @@ static void MapSpreadRun(const GameModule& game)
     const int fail = MapSpreadTestLogic();
     Check(fail == 0, "MapPopupSpread: keep / drop / flush / reuse logic with fakes (incl. M-S1 map kind; MS-S1: the filter's displayed-icon count is no guard)");
     if (fail) printf("    failed checks (bits): 0x%X\n", fail);
+    // MapOpenSplitIcons (mapzero): the split open's list waits for the replay
+    const int cfail = MapSpreadCarryTestLogic();
+    Check(cfail == 0, "MapOpenSplitIcons: only when the push is held, exactly one frame, built before every reader, let through only when no icon can matter, "
+                      "dropped by a clear, let go with its widget");
+    if (cfail) printf("    failed checks (bits): 0x%X\n", cfail);
+    uint32_t hit[3] = {};
+    const int rule = MapSpreadTestFinderRule(game);
+    Check(rule == 0, "MapOpenSplitIcons: the rule for the hover finder agrees with the game's own helper (its code, 200000 random cursors): never lets it pass near a marker");
+    if (rule) printf("    failed checks (bits): 0x%X\n", rule);
+    const bool hitOk = MapSpreadTestHitFns(game, hit);
+    Check(hitOk, "MapOpenSplitIcons: the hover finder's helper and the fields it compares are recognised");
+    if (hitOk && game.timeDateStamp == 0xF19077A4u)
+        Check(hit[0] == 0x2B9B550 && hit[1] == 0x2B303B0 && hit[2] == 0x4941310,
+              "MapOpenSplitIcons: build 19115871's helper calls (geometry exe+0x2B9B550, slot position exe+0x2B303B0, map space exe+0x4941310)");
     // MapIconKeep (maponce; public, default off)
     Check(MapIconKeepMode(0) == 0 && MapIconKeepMode(1) == 21 && MapIconKeepMode(2) == 21 && MapIconKeepMode(-1) == 21,
           "MapIconKeep: ini value -> mode (0 off, any other = 21: keep + Slate + rebuild after the canvas add)");
@@ -103,7 +117,29 @@ static void MapSpreadRun(const GameModule& game)
     Check(sadd != nullptr, "MapIconKeep canvas add: UpdateOrCreateMapIcon's AddChildToCanvas call found after the CreateWidget call");
     if (sadd && game.timeDateStamp == 0xF19077A4u)
         Check(sadd - game.base == 0x493F4F2 && sco == 0x4D0, "MapIconKeep canvas add: build 19115871's add call exe+0x493F4F2, canvas +0x4D0");
+    const int pcfail = MapIconKeepPropCacheTest();
+    Check(pcfail == 0, "MapIconKeep (mapbuild13 L2): property-offset cache = a plain list of the same entries (same name on two classes, colliding slots, not-found entries, full table, null keys, taken slots)");
+    if (pcfail) printf("    failed checks (bits): 0x%X\n", pcfail);
+    uint8_t *aMake = nullptr, *aTake = nullptr;
+    const char* const amiss = MapIconAheadTestFind(game, &aMake, &aTake);
+    Check(amiss == nullptr, "MapIconAhead: CreateInstanceInternal (by its tail) and TakeWidget found once");
+    if (!amiss && game.text.Contains(game.base + 0x493F4AF) && sadd && sadd - game.base == 0x493F4F2)
+        Check(aMake - game.base == 0x2BE2950 && aTake - game.base == 0x2BC1BE0,
+              "MapIconAhead: build 19115871's CreateInstanceInternal exe+0x2BE2950, TakeWidget exe+0x2BC1BE0");
+    MapMarkerSites ms;
+    const bool found = MapMarkerCountDiscover(game, &ms);
+    Check(found && ms.tes == game.base + 0x941F748 && ms.worlds == game.base + 0x9480018 && ms.world == 0xB0 && ms.parent == 0xF8 && ms.name == 0x50 &&
+              ms.cell == 0x68 && ms.head == 0x18 && ms.refs == 0xB8 && ms.extras == 0x88 && ms.type == 0x33 && ms.data == 0x18 && ms.fallback == 0x3C,
+          "map marker count (before the session's first map opening): the old engine's world, cell, list and marker data offsets by pattern");
+    const int countfail = MapMarkerCountTestSteps();
+    if (countfail) printf("    map marker count: steps %X failed\n", countfail);
+    Check(countfail == 0, "map marker count: known and enabled markers of the map's world and its cities; interiors show the main world; the title "
+                          "screen, an endless list and a bad pointer give no number or no fault");
+    const int coldfail = MapColdTestLogic();
+    Check(coldfail == 0, "mapcold (S-051): MapIconAhead makes / compares / hands out / lets go its spares, MapHiddenListLater sets aside and "
+                      "builds the hidden map's list in time, MapPlayerTurnReuse keeps the icons when only the player turned");
+    if (coldfail) printf("  first failed mapcold check: number %d\n", coldfail);
     const int kfail = MapIconKeepTestLogic();
-    Check(kfail == 0, "MapIconKeep: keep at close / hand-out by name and kind / leftovers and loads dropped / held Slate / S2-5 no canvas Slate / build after the add / no Slate without the add hook / key off only at the frame end, with fakes");
-    if (kfail) printf("    failed checks (bits): 0x%X\n", kfail);
+    Check(kfail == 0, "MapIconKeep: keep at close / hand-out by name and kind / MapIconKeepInOpen (clear and list in the open map, a second clear of the empty map, a closed map's address used again, a close before the list, key off in between, both kinds) / leftovers and loads dropped / held Slate / S2-5 no canvas Slate / build after the add / no Slate without the add hook / key off only at the frame end, templates dropped at off and re-noted after on (#84), with fakes");
+    if (kfail) printf("    first failed check: number %d\n", kfail);
 }

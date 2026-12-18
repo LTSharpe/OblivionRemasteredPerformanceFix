@@ -28,7 +28,10 @@ FORMAT = set('% f d s x u i g e ld lu llu zu'.split())
 def is_boring(t):
     # Names of one or two letters (x, dx, ay, bz) are the generic maths everyone writes the same way
     # ("dx * dx + dy * dy + dz * dz"), not authored text.
-    return t in BORING or t in FORMAT or t.isdigit() or (len(t) <= 2 and t[0].isalpha())
+    # All-zero hex literals (0x00, 0x0000) are as boring as decimal 0: zero runs in dumped game bytes (self-test fixtures)
+    # are not authored text (user 2026-12-13: "Add zero exception").
+    return (t in BORING or t in FORMAT or t.isdigit() or (len(t) <= 2 and t[0].isalpha())
+            or (len(t) > 2 and t[:2] in ('0x', '0X') and set(t[2:]) == {'0'}))
 
 
 def tokens(text):

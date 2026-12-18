@@ -9,6 +9,403 @@ Downloads, checksums and build attestations: https://github.com/LTSharpe/Oblivio
 Bug fixes say whose bug it was: **game bug** = also happens without OblivionPerfFix (in the game, its engine or a
 driver library); **our bug** = caused by an earlier version of OblivionPerfFix.
 
+## 2.0.2
+2026-12-18. For Oblivion Remastered, Steam build 19115871 (also Xbox / PC Game Pass; a few fixes switch themselves off there).
+
+**In short:** mostly about the map and menus: shorter pauses when you open the map, switch between the world map and the
+local map, and close a menu (some map openings still drop a frame or two, most with many discovered places). Fixes for
+game bugs: wading footsteps on the dry road beside Skingrad's pond, a wrong area name and date on the map, people
+animating unseen behind the open map, and a fix still being tested for clouds that jump in and out (reports welcome, most
+of all from NVIDIA players). Fixes for our own bugs: the local map could open on empty parchment after loading a save
+made indoors, and the map could lose its kept markers. The report tool is now a separate download. Each entry below names
+its key and says whether it is on; keys marked off are still being tested.
+
+### Performance
+- **The menu placeholder's upload memory block is made on our background thread** (`GpuMenuShotSpare`, our fix's
+  behaviour; default on in this build, as the key; hidden `GpuMenuShotSpareUploadAhead=0`: as before). When the menu's
+  placeholder was made ahead in an open map right after a door near the video memory budget, the render thread first had to
+  make a 32 MB upload memory block for it (the block had been given back at the door by `LoadPeakKeepsBack`): in our tests
+  a 35-40 ms frame half a second into 24 of 24 indoor first opens. Now, only when the game no longer holds such a block, it
+  is made ahead on our own background thread with the game's own function and handed to the game only for a block of
+  exactly that size: behind the loading screen of a door into a smaller place (mostly entering an interior), within 0.35 s
+  of the screen's streaming start and only once the video memory use has stopped falling well under that screen's highest
+  (an exit's new place arrives later, so exits are left out); if the use climbs back toward that highest before 1 s after
+  the fade-in, the block is given back. It is kept until a menu uses it or the next loading screen; otherwise it is made
+  while the menu prepares the placeholder, as before. It is given back when the PC runs short of memory, and 2 s after a
+  menu's make if unused. The picture is the same.
+- **Opening the map: the split's "short enough" test counts what comes after the main thread** (`MapOpenSplit`, our fix's
+  behaviour; default on in this build). An open is now left unsplit only when its predicted main-thread time plus about 7 ms (the
+  render thread, graphics card and frame generation after it; 3.4-8.7 ms in our 4K tests) stays under 28 ms; before, opens
+  of 21-28 ms counted as short although they reached the screen 26-29 ms apart. The per-open log line no longer repeats an
+  earlier split's "fades held" count on unsplit opens.
+- **Opening the map: no more occasional 200 ms frame right after it opens** (`MapPopupSpreadMouseQuiet`, our fix's
+  behaviour; on in this build; needs `MapPopupSpread`). While the map is open,
+  the game sends it a mouse-pointer event every frame, also when the mouse is not touched. When the first of these came
+  before the map's last marker rebuild of an opening (at random, up to about 5 of every 16 openings, varying by session, in our tests),
+  `MapPopupSpread` counted it as a possible change and every marker was built anew (a frame of about 170-220 ms instead
+  of about 35). These events change no marker (most do nothing at all; checked in the game's code), so they no longer
+  count; a pointer moving over a marker, dragging, zooming and filters still do. `MapPopupSpreadMouseQuiet=0`: as before.
+- **Opening the map: its markers made once instead of up to four times** (`MapIconBuildOnce`, game behaviour; default
+  on in this build). When the map opens, the old engine makes the world map's markers
+  (one small part per marker, quest target and your own marker) two or three times within the same moment (three the
+  first time in a session), each time throwing the previous set away and making the same set again. The later times now
+  keep the first set: every step that fills the markers in and every update sent to the map screen still runs as
+  before, so the map shows the same markers in the same places. A marker that does not match the first set (for example a different marker layout from
+  a map mod) makes that time run as before. The map screen's request one moment later (the fourth time, which made the
+  opening's next frame wait about 13 ms with a few hundred markers) keeps them too, but only when every marker part is still
+  exactly as the old engine left it and the old engine fills them in with the same steps; otherwise it runs as before.
+  `MapIconBuildOnce=0`: as before.
+- **Opening the map again: the markers from the last time kept** (`MapTileCarry`, needs `MapIconBuildOnce`; on in this build). Closing the map only hides it, and the old engine keeps its markers;
+  but the next time the map opens, it threw them away and made them all again first thing (about 27 ms of its work with
+  about 360 markers, against about 3.6 ms for a kept set), and again at each page switch to the world map. These now keep the markers already there, under
+  the same checks as the fourth time above: every marker part still exactly as the old engine left it, the same steps to
+  fill them in with today's values, nothing under the pointer; a marker added or removed, or any other difference, makes
+  that time run as before. Works with UI and map mods: it checks that the map's marker parts are exactly the ones it
+  kept, and otherwise lets the game make them as usual. `MapTileCarry=0`: as before.
+- **Opening the map: one long frame becomes two shorter ones** (`MapOpenSplit`, new; default on in this build;
+  measured, reviewed and played; needs `NpcCreationPacing`). Opening the map made the whole map screen in one game frame,
+  the menu and then its markers, and that frame was long enough to show as a sudden drop. The game already shows that
+  frame as the world without the HUD; the map itself only appears in the next one. With `MapOpenSplit=1` the markers are
+  attached at the start of the next frame instead, so the map page appears one frame later, behind one more frame of the
+  world without the HUD, and never half-built: the page stays fully transparent until its markers are attached, and its
+  fade-in then plays from the moment of the open as before. It only does this when the one long frame would be a sudden drop
+  (28 ms or more) and both shorter frames stay under that; with AMD's frame generation on, which hides slightly longer frames,
+  also when the first one gets at least 4 ms shorter than the long one (at most 44 ms for each). Otherwise the map
+  opens as before, also the first time after a loading screen unless its markers were already made behind that screen
+  (`MapIconAhead`, with `MapIconKeep`, `MapOpenSplitIcons` and `MapHiddenListLater`). `MapOpenSplitMarginMs` (2) is
+  how far under 28 ms both frames must stay. Works with UI and map mods: it checks the classes of the menu, the
+  map pages and the markers and otherwise opens the map as usual (a mod that only makes the menu appear without its fade can show
+  the map one frame before its markers); a mod that changes the menu state while the markers are
+  attached makes it put the usual state back and switch itself off until the next start. `MapOpenSplit=0`: as before.
+- **Opening the map in two frames: the markers really in the second one** (`MapOpenSplitIcons`, new; part of
+  `MapOpenSplit` above, also new in 2.0.2; on in this build; needs
+  `MapOpenSplit` and `MapPopupSpread`). The menu asks for markers once by itself while it is made; with the open split, that
+  first set was made in the first frame after all (about 10 ms with about 110 known places). It now waits for the second frame,
+  where the game replaces it anyway. It waits for one frame only, and whatever could look at a marker before that has them
+  made first. What you see is the same. Works with UI and map mods (a changed message or function has the markers made
+  first). `MapOpenSplitIcons=0`: as before.
+- **Markers cleared while the map is open are used again** (`MapIconKeepInOpen`, new; reviewed and measured, on in this build; a performance improvement, not a bug fix; needs `MapIconKeep`). On the local map page the game clears all
+  markers about 0.1 s after the opening and makes the same ones again, about 20 ms in one frame with some 30 markers. They are now
+  kept and set up again, as from one opening to the next; also when the game clears the markers of an open map for another
+  reason (world map filters). Maps and markers of UI mods keep working; a mod's marker with variables of its own may keep their
+  values from one list to the next. `MapIconKeepInOpen=0`: as before.
+- **The local map's pictures no longer cost the world its shadow texture** (`CaptureShadowPoolKeep`, new; reviewed and measured,
+  default on in this build; a performance improvement for an engine weakness (Unreal Engine 5.3), also without the
+  mod). For each set of local map pictures the engine destroyed the world's 256 MB shadow texture and made it again right after:
+  about 23 ms of the render thread, twice when the map opens on the local map page. It is now kept meanwhile and taken
+  back; shadows are worked out as before, and the peak of the video memory while the map opens is about 240 MB lower. With both
+  keys the longest wait between two pictures when the map opens on the local map page went from 69 to 37 ms (median of 20 opens each, 4K,
+  frame generation; our lab PC); the opening frame itself stays noticeable. Epic dropped the separate, smaller shadow size for such pictures in 5.4. `CaptureShadowPoolKeep=0`: as before.
+- **The local map's pictures make no copy for FSR 3 that nobody reads** (`CaptureFsrCopySkip`, new; default off until it has been
+  measured and played; a performance improvement for a weakness of AMD's FSR 3 plugin as the game uses it, also
+  without the mod). The plugin copies every rendered view into a texture of its own, also small extra renderings that FSR never upscales.
+  The pictures of the local map have another size than the screen, so that texture was destroyed and made again twice per
+  opening. Renderings the engine does not hand to FSR now make no copy; your own view and its picture are not touched. `CaptureFsrCopySkip=0`: as before.
+- **A spare block of video memory kept for the local map's pictures** (`TransientHeapKeepMB`, new; default 0 = off until it has
+  been measured and played; a performance improvement for an engine weakness (Unreal Engine 5.3), also without the mod). The
+  engine gives a 128 MB block of memory for short-lived textures back after 16 frames without use; the local map's pictures need one more than
+  the world. After a door or travel nearly every opening on that page made one anew and waited 4 to 5 ms for Windows (right after loading
+  a game, before the first door: none). With 128 one such block is kept: up to 128 MB
+  more video memory, given back while video memory is short. `TransientHeapKeepMB=0`: as before.
+- **Screenshots for menus and saves use the same memory again** (`ScreenshotReadbackKeep`, new; default off until it has been
+  measured and played; a performance improvement, not a bug fix; needs `SaveThumbnailAsync`). Opening a menu and saving each copy a picture of the
+  screen into a piece of memory made for it (32 MB at 4K), which held up the frame by 3 to 10 ms. It is now kept
+  for the next picture of the same size. The pictures are the same. `ScreenshotReadbackKeep=0`: as before.
+- **The character in the menu is dressed once when a page opens** (`MenuPreviewRefreshOnce`, new; default off until it has
+  been measured, reviewed and played; a performance improvement, not a bug fix; needs `NpcCreationPacing`). Opening a page
+  of the player menu, the map included, refreshed the character shown in it two to five times in one frame, each time making
+  all clothes anew; the last time sets everything again. Only the last one now runs (about 3 ms less in that frame,
+  estimated). The character looks the same. Works with UI mods: a changed menu or character script keeps the game's way, and so does a spell
+  effect shown on that character (only with a mod).
+  `MenuPreviewRefreshOnce=0`: as before.
+- **On pages without your character, that refresh comes after the picture** (`MenuPreviewRefreshLater`, new; default off until it
+  has been measured, reviewed and played; needs `MenuPreviewRefreshOnce`). Opening the map, quests or magic also refreshed the
+  hidden character, inside the long frame that opens the menu. It now runs right after that frame's picture is done, before the
+  next frame. The inventory and the character page are not changed, and nothing is moved when the menu already has its
+  background picture and could show its own camera at once. Estimated about 1.5 ms less in the opening frame (moved, not saved).
+  `MenuPreviewRefreshLater=0`: as before.
+- **The menu no longer builds button hints it throws away** (`MenuOldHintDrop`, new; on in this build). Every opening of the player menu built the hints the last menu had left at the bottom of the screen,
+  and threw them away in the same frame to make the right ones. They are now cleared out first, with the game's own function.
+  Estimated about 3 ms less in the opening frame. `MenuOldHintDrop=0`: as before.
+- **Map opens: the map page is already made** (`MapPageAhead`, `MapPageAheadIdle`, new; default on in this build; a performance improvement, not a
+  bug fix): the game makes the map and journal page anew at every map open, inside the open's long frame. A spare page is now
+  made the same way behind loading screens and in quiet frames of the open map, and handed to the game at the next map open;
+  the game sets it up as a new page, so the map opens fresh as before. The game's own map only: a UI mod that replaces it
+  gets the normal page. `MapPageAheadIdle` is the part in quiet frames and does
+  nothing alone. `MapPageAhead=0`: as before.
+- **Map opens: the spare map page's inner parts are already built** (`MapPageSlateAhead`, new; on in this build; a
+  performance improvement, not a bug fix; needs `MapPageAhead`): the spare page's on-screen building blocks are now made
+  ahead too, while each part's setup still runs at the open, in the game's order. In our tests about
+  2.3 ms less in the opening frame (4.4 against 6.6 ms for the page, 6 openings each). `MapPageSlateAhead=0`: as before.
+- **Smaller costs when the map opens** (`MapPageAhead`, `GpuMenuShotSpare`). The check that a map page made ahead is still untouched
+  is faster (the same check, about 0.7 ms less in the opening frame, estimated), and the screen-sized placeholder for the menu's
+  backdrop is made ahead after about half a second in a menu instead of one and a half, so a short look at the map no longer makes
+  the next opening slower (7-12 ms).
+- **The spare map page is also made on the menu's other pages** (`MapPageAhead`, `MapPageAheadIdle`). A look at the System page lets
+  the spare go, because settings can change there, and the next one was only made in an open map or behind a loading screen. It is now made on
+  any page but System. In long sessions it was also refused once a list of the game's was full; that list is now made
+  longer, as the game does for its own page. The spare is made after a frame's picture is handed over, in the frame-rate limit's wait,
+  no longer in front of the next picture. Closing the menu from the System page still leaves the next map opening without one.
+- **The spare map page is made again sooner after one slow time** (`MapPageAheadIdle`): making the next map page ahead while
+  the map is open was skipped at the next two openings after a single slow build, and each of those openings then
+  took about 12 ms longer. One slow build among normal ones no longer counts, as long as a repeat would stay under 28 ms.
+- **Menu opens: the footer key hints are already made** (`MenuHintAhead`, new; default on in this build; a performance
+  improvement, not a bug fix): the game makes the footer's key hints anew at every player menu open (map, inventory, magic,
+  character). Spare hint objects are now made the same way in quiet frames and handed to the game at the next open, which
+  builds and fills them as its own. The game's own hint only. In our tests about 2.5 ms less in each such open's slow
+  frame. `MenuHintAhead=0`: as before.
+- **The first menu open of a session no longer builds a page nobody sees** (`MenuUnusedPageDrop`, new; on in this build; a performance improvement, not a bug fix): the game leaves an unused character page in the player menu at the
+  title screen, and the first map, inventory or magic open built it along. It is now taken out first, with the menu's own
+  clean-up that runs at every close, so the first open builds the same pages as every later one; the character page is made
+  when you go to it, as in every later open. It does its work once per session; the gain
+  was not measured by itself. `MenuUnusedPageDrop=0`: as before.
+- **Closing a menu: a shorter drop when the world comes back** (`MenuCloseCapSkip`, new; default on in this build;
+  a performance improvement, not a bug fix; needs `NpcCreationPacing`).
+  With a Frame Rate Limit the game waits about 10 ms before every picture of a menu at 60 fps, also right before the first
+  picture of the world, which takes longest to make. The menu's last one or two waits are now left out when the map, inventory,
+  magic, quests, character, the pause menu, a container, barter or a book closes. The world is back about 10 ms earlier, and the
+  longest gap between two pictures at a close fell by about 20 ms: map 45 to 25 ms (12 closes each way), inventory 42 to 23
+  (10 each), measured outdoors at 4K with a 60 fps limit and AMD frame generation. A
+  wait that is left out is also left out of the real time: the step of the first world frame is the real time since the last
+  frame began, so the game's clock stays the real clock; every later step is as before. Only for the game's own Frame
+  Rate Limit (one set only in the driver or RTSS changes nothing); tested with AMD frame generation, not with NVIDIA Reflex.
+  `MenuCloseCapSkip=0`: as before.
+- **Closing a menu: the graphics card already at speed when the world comes back** (`MenuGpuWarm=3`; game and driver
+  behaviour, also without the mod; its code was already in 2.0.1, off and without a line in the ini or in these notes; it now
+  has its ini line; default on in this build; a performance improvement, not a bug fix; needs `MenuOpenFlashFix`). While a player menu is open the graphics card has little to draw, and its driver lowers the card's clock within
+  about two seconds; the world's first pictures were then drawn by a card that was still speeding up. From the moment you press the menu's
+  close key until the menu has faded out, about 0.3 s, the card now gets extra work that draws nothing (the engine's full rebuild
+  of a lighting cache with the same contents). Nothing runs while the menu sits open. Meant to go with `MenuCloseCapSkip`: the longest gap between two
+  pictures at a close was 20 ms for the map (25 with `MenuCloseCapSkip` alone, 45 with neither; 12 closes each) and 18 for the
+  inventory (23 and 42; 10 each), measured outdoors at 4K with a 60 fps limit and AMD frame generation on one graphics card
+  (RX 9070 XT). The picture is the same. The card works a little more in that 0.3 s; we did not measure its power draw. `MenuGpuWarm=0`: as before.
+- **Key hints in menus no longer look up the input files again and again** (`MenuInputContextCache`, new; on in this build; a performance improvement, not a bug fix; needs `MenuLoadKeep`). For every key
+  hint the game looked up the same 29 input-mapping files by name, about 5 ms in the frame the map opens. The list now
+  remembers what it found, as the engine does elsewhere; a file that has left memory is looked up and loaded as before.
+  `MenuInputContextCache=0`: as before.
+- **The map after another page of the menu: built as the map from the start** (`MapOpenPageFirst`, new; default on in this build;
+  a performance improvement, not a bug fix). After a look at the quest log and then at your character,
+  inventory or magic, the next map opening was built with the quest log in front and turned to the map in the same frame. The
+  first map opening after starting the game began on the local map in the same way. Parts of the menu were made twice, and
+  pictures of the local map were taken that nobody saw. The menu is now told which page it shows before it is built, as the
+  game does after the other pages, and the map is placed where the game puts it (centred on you or on the place it should
+  show). `MapOpenPageFirst=0`: as before.
+- **The first map opening after a door, fast travel or loaded game: markers prepared behind the loading screen**
+  (`MapIconAhead`, new; default on in this build; a performance improvement, not a bug fix;
+  needs `MapPopupSpread` and `MapIconKeep`). After every such travel the map made all its markers anew, about 0.4 ms each (42 ms
+  for 112 known places). Now as many empty ones as the last opening of the world map used are made behind that loading screen, in small steps,
+  and the map fills them in. The first marker of each opening is still made by the game and compared with them; any
+  difference (UI scale, a changed setting) lets them all go. `MapIconAhead=0`: as before.
+- **The first local map opening after a door: split like the others** (part of `MapIconAhead`: add 2 / add 4 to its value;
+  off in this build, not measured yet; a performance improvement, not a bug fix). Indoors, the first opening of the local map
+  after a door was never split into two shorter frames: the few markers of the local map took some of the markers prepared for
+  the world map, so the check found "too few" although the world map's markers are made later anyway on that page. With add 2
+  markers are prepared for both maps and the check looks at the map that is shown; with add 4 markers the loading screen had no
+  time for are made just after it (while it is still up, then only in quiet frames), and an opening may go ahead with up to four
+  not prepared yet, which the game makes itself as without the key. The same markers; only when they are made changes.
+  `MapIconAhead=1`: as before.
+- **The first map opening of a session: page and markers prepared too** (part of `MapPageAhead` and `MapIconAhead`; on in this
+  build; a performance improvement, not a bug fix). Both used to learn from a map opening what to prepare,
+  so the first one was always as slow as in the game. Now they read it behind the loading screen: the page's type from
+  the game's own menu, the number of markers from the places known in the loaded game. With a UI mod's menu, map or marker
+  nothing is prepared; opened no map for half an hour: they are let go until the next loading screen.
+- **The local map's pictures taken once when the map opens on it** (`MapLocalCaptureOnce`, new; default off until it has been
+  measured, reviewed and played; a performance improvement for a game cost). Opening the map on the local map page, the game takes
+  its two pictures of the place three times, the first time only to paint over them at once. That first set is left out, and the
+  one picture of the last set that the page does not look at again is taken a few frames later. The page shows the same pictures.
+  Where water near you is just being updated, all are taken as before.
+  `MapLocalCaptureOnce=0`: as before.
+- **Inside: the local map's pictures taken after the opening frame** (`MapLocalCaptureInsideLater`, new; default on in this build;
+  measured, reviewed and played; a performance improvement for a game cost). In houses, caves and ruins the game changes the material of
+  every piece of the place and back again to take the local map's pictures, twice in the frame that opens the map. Now one set is taken
+  right after that frame, before anything of the page can be seen. Outdoors, where water would be in the picture, and when you come to
+  the map from another page of an open menu, nothing changes. If a piece is missing in that set because its
+  shaders are still compiling, the set is taken again in the next frame.
+  `MapLocalCaptureInsideLater=0`: as before.
+- **Inside: the local map's shaders prepared behind the loading screen** (`MapLocalShadersAhead`, new; default on in this build;
+  measured, reviewed and played). The first time the map opens in a house, cave or ruin, the pieces of the place need the map's
+  plain material prepared, and the game starts that only when the map opens: pieces not ready yet are missing in the map's pictures
+  (in the game too). Now the game's own map step runs once during the loading screen into such a place, before the screen's fade to
+  the game and without taking a picture, so the preparing starts there. If the place was not settled before the fade began (the
+  usual case in our tests), the preparing is asked for after the fade-in instead, without touching any piece of the place: from
+  30 play frames in (half a second at 60 frames a second), a few pieces a frame, only in quiet frames and never while a menu or dialogue is open, the map's
+  material is asked directly for part of what each piece would ask when the map puts it on (the map's usual way of colouring;
+  pieces with Nanite geometry after the game's own Nanite checks for the map's material; the rest is left to the map's opening;
+  nothing the opening would not ask). Meant to leave fewer gaps in the first map of a place and to take the
+  repeated map pictures out of the session's first map opening; not measured yet. `MapLocalShadersAhead=0`: as before.
+- **The first menu's screenshot buffers made behind the loading screen** (`GpuMenuShotBuffersAhead`, new; default on). With `GpuMenuShot`, the session's first menu also made the two working buffers on the graphics card (about
+  63 MB at 4K) and their set-up, about 4 ms inside that opening. Now they can be made behind a loading screen before it. The same
+  pictures; the memory is held from the loading screen on instead of from the first menu. Made only on a loading screen into an
+  interior once the old place's video memory has gone (one check together with `GpuMenuShotSpare`'s upload memory), never in play;
+  given back if video memory climbs back up right after, early in the next loading screen if no menu used it, and when the mod
+  gives its other keeps back.
+  `GpuMenuShotBuffersAhead=0`: as before.
+- **The local map's markers made once when the map opens on it** (`MapLocalListOnce`, new; default off until it has been
+  measured, reviewed and played; a performance improvement for a game cost). The game makes them in the opening frame, throws them
+  away two frames later and makes the same ones again. Now they are made once, just before the page is first drawn, and the second
+  time only if one of them is different. `MapLocalListOnce=0`: as before.
+- **The markers of the map page you do not see are made a little later** (`MapHiddenListLater`, new; default on (5); a performance improvement, not a bug fix; needs `MapPopupSpread`). Once you had looked
+  at the local map, every later opening of the world map also made the local map's markers in its first frame (3 to 10 ms), and an
+  opening on the local map made the world map's (about 11 ms for 112 places). They now wait for frames with room, a long list in
+  parts, and the rest are made at once when that page comes up; a map closed before that makes none of them, or only some.
+  Add 4 (not measured yet): at the session's first opening on the local map, the game's zoom and position steps for the hidden
+  world map no longer make its markers (about 11 ms) just before the game removes them again in the same frame.
+  `MapHiddenListLater=0`: as before.
+- **The first map opening of a session, and some after a loading screen, made every marker twice** (`MapPlayerTurnReuse`, new; on in this build; a performance improvement, not a bug fix; needs `MapPopupSpread`). The game sends the list of markers
+  a second time, and only the direction of your own marker differs. The markers are now kept and only yours is turned.
+  `MapPlayerTurnReuse=0`: as before.
+- **First menu open after a loading screen: the menu is already built** (`MenuPrebuildLoad`, new; off, still being
+  tested; a performance improvement, not a bug fix): the inventory, magic and character pages used to build the menu's
+  whole screen in the frame you opened them. Behind each loading screen the menu is now built once ahead (on the page your
+  menu key opens) and the first open after the load uses it; it opens fresh as before. `MenuPrebuildLoad=0`: as before.
+- **The inventory, magic and character pages ready for their first open after a loading screen** (`MenuPageAhead`, new; off,
+  still being tested; a performance improvement, not a bug fix): the game throws the inventory, magic and character pages away
+  at every close and makes the open page anew at the next open. Behind each loading screen one spare of each page you have
+  opened is now made the same way and handed to the game at that page's next open; the game sets it up as a new page, so
+  it opens fresh as before. In our tests the inventory opened about 8 ms faster, but the work came back two frames
+  later, so it stays off for now. `MenuPageAhead=0`: as before.
+- **`MapIconKeep`: a mod's map marker could stay in memory for the rest of the session** (**our bug**, since 2.0.1; found by
+  reading the code, not seen in play). It cannot happen with the game's own markers, only with a map mod that brings its own
+  marker type: if the engine numbered such a marker only after we had noted it, we did not let it go. Memory only; the map
+  looked and worked as it should.
+- **The first menu of a session no longer waits for the graphics card** (`GpuMenuShotProbeAhead`; default off in this
+  build; a performance improvement, not a bug fix; needs `GpuMenuShot`): `GpuMenuShot` draws the menu's background
+  picture on the graphics card, but it learned the screen's format only at the first menu of each session, so that one
+  menu's picture was left to the game, which waits for the card (about 60 ms longer than the next openings at 4K). The
+  format is now learned during play by the same small check (it reads the screen's description and copies nothing), so
+  the first menu is drawn on the card too. The same pictures. `GpuMenuShotProbeAhead=0`: as before.
+- **The menu backdrop's placeholder made ahead** (`GpuMenuShotSpare`; default on in this build; a performance improvement,
+  not a bug fix; needs `GpuMenuShot`): each time a menu opens, the game first makes a screen-sized picture of zeros for the
+  backdrop and copies it twice on the main thread (about 7 ms of the open frame at 4K) before the real picture is drawn over
+  it a frame later. It is now made ahead and handed out at the next opening: the same zeros, the same game call, only made
+  earlier. It is made behind a loading screen, or in a calm moment while a player menu (inventory, magic, character, pause)
+  has been open for 90 frames (1.5 seconds at 60 fps), only when the graphics card has room for it and only when the frame
+  has room for the extra work (judged from the last frames and from the current frame's time so far). Costs one more
+  screen-sized picture in memory (about 32 MB of video and of system memory at 4K). In our tests the inventory opened about
+  6 ms faster (4K), and no frame of 28 ms or more came from making it. An opening with no
+  loading screen and no calm menu before it, and containers, dialogues and books opened before a player menu, are as
+  before. `GpuMenuShotSpare=0`: as before.
+- **`MapIconKeep` finds the map markers' fields faster** (no new setting; our own code): the kept markers' fields were found
+  by name through a list that every look-up searched from the start, a few milliseconds of each map opening and closing with
+  a few hundred markers. It now uses a hash table with the same entries, so the results are the same.
+- **Opening the map on the world page: the local map's pictures taken only when the local map page needs them**
+  (`MapLocalCaptureLazy`, game behaviour; default on in this build). Each time
+  the map opens, the map screen has the game photograph the area around you from above (a depth and a colour picture)
+  for the local map page three times, all of the same place: twice in the opening frame and once about 0.4 s later,
+  which made those frames slow. While the world map page is shown, the game still places its map cameras over you as
+  before (the local map's markers are laid out against them), but the pictures are not taken; they are taken once when
+  you switch to the local map page, and the map screen's own set at that switch is then not taken again. That first
+  switch after such an opening has one more short slow frame than before (in our test 27-35 ms, 3 switches) unless
+  `MapCaptureAnimWakeFix` (game bug fixes, below) is on too, which removes it (preliminary, 3 switches); the opening
+  and the switch together still have fewer slow frames (2-3 of 28 ms or more against 4). The old game stands still while
+  the map is open (wind, flames and light effects keep moving), so the local map shows the same place in the same state.
+  Openings on the local map page are as before. A map mod that reads the pictures through the map's own functions gets
+  them taken first; a mod that shows them some other way (for example through the local map's material on the world map
+  page or outside the map) shows the last pictures taken until the next set, possibly of another place.
+  `MapLocalCaptureLazy=0`: as before.
+
+- **Opening any menu: about 6 ms less main-thread work at 4K, two or three frames after the key** (`GpuMenuShot`, no new
+  setting; our own code since 1.3.0). The game keeps a copy of the menu's background picture for pages that ask for it later
+  (33 MB at 4K). Our fix made that copy, and gave the memory it came from back to Windows, on the main thread (median 5.9 ms
+  at 4K, 88 openings); with the map opened in two frames that often fell into the second one. Both are now done in the
+  background and the main thread only takes the finished copy over (0.00 ms in 39 of 39). We have not shown yet that a frame
+  gets shorter by it. The picture you see is made by the graphics card in the first frame, as before.
+
+### Game bug fixes
+- **People behind the open map rest instead of animating** (`MapCaptureAnimWakeFix`; **game bug**, also without the mod;
+  default on in this build). The game stops animating characters about a second after they were
+  last drawn, and the world is not drawn while the map is open. But each picture the map takes of the area around you for
+  its local map page (when it opens, and at each page switch) counted as drawing the people in it, so they went on
+  animating fully, unseen, for one more second each time: several milliseconds of work per frame for most of a second
+  (in our test about 3-5 ms more on the main thread and 5-18 ms more on helper threads). Those pictures no longer count:
+  the people rest behind the map as the game meant, the local map pictures look the same (one taken at a page switch may
+  show people in the pose of about the map's opening instead of a moment later), and the world looks the same when you
+  close the map. With `MapLocalCaptureLazy` on, this also removes the one extra slow frame that key adds to the first
+  switch to the local map (preliminary: 0 of 3 switches instead of 2 of 3). A map mod that uses the game's map screen or
+  takes its pictures in a paused menu keeps the fix; a minimap mod that takes them during play, and a mod's own
+  pictures, are not changed. `MapCaptureAnimWakeFix=0`: as before.
+- **The map's title line names your area and date every time** (`MapTitleFix`; **game bug**, very likely also without the mod: seen
+  with all of this mod's menu settings off; default on in this build). After you had walked forward through the
+  menu's tabs from the map past the quest log to another page and closed the menu there, the next map opening showed "The Colovian Highlands"
+  and a made-up date. The map page is now told its title again when it turns from the quest log to a map. `MapTitleFix=0`: as before.
+- **Clouds that jump in and out: a fix being tested** (`CloudEmptyLayerFix`, new; the division it deals with is in
+  **the game's own shaders**; another mod author reports the flicker on a clean install too; default on; **not yet
+  tested on a PC that has the problem**). The game's clouds have two layers, and in most weathers the second one is
+  empty. The cloud shaders then divide by zero, and depending on the graphics driver, or on a value a hair below zero, the
+  empty layer could come out as a full one: a veil over the whole sky, reported mostly with NVIDIA cards and DLSS frame
+  generation. With `CloudEmptyLayerFix=1` the empty layer reaches the graphics card with harmless numbers; no shader is
+  changed, and weathers with a second layer are left as they are. Not covered: storm weathers (thunderstorms and
+  the Shivering Isles' storms): the fix does not help there. To try it, start the game with the key at
+  1: switched on from 0 it needs a restart. The division was found and corrected first by viktor2097 (kernel0010 on Nexus) with the ReShade add-on [CloudCoverageFix](https://github.com/viktor2097/CloudCoverageFix), thank you;
+  our fix works in another way, needs no ReShade and contains none of its code. It does not explain sunlight on the ground
+  that switches on and off. The log (lines with `[clouds]`) says which values the game used: please send it with a
+  report. `CloudEmptyLayerFix=0`: as before.
+- **Wading footsteps on the dry road beside Skingrad's pond: fixed** (`WaterVolumeDryGroundFix`, extended; **game bug**,
+  also without the mod; reported by Hexaae in the thread of pull request #75 after 2.0.1, thank you). 2.0.1's fix of
+  this key stopped the swimming and the splashes on dry ground inside the game's water boxes but missed the footsteps:
+  the game picks a footstep's sound partly from a second water reading, how far the feet are above the nearest water
+  box, which says "in water" when the feet are inside a box. So on the dips of that road your own steps still sounded
+  like wading (in our test 17 of about 45 steps of a walk along the road, with and without 2.0.1). A footstep now takes
+  the ground's sound and foot effect when every water box around the feet is dry ground by the same two rules as 2.0.1's
+  fix (2-3 of those steps remain, where the box's top lies within 2 units over the road). Wading into the pond, swimming
+  and splashes are as before, and a ridden horse's steps are unchanged in our test. Only the footstep's surface changes:
+  its sound and the small effect at the foot follow the ground. `[drywater]` in the log.
+  `WaterVolumeDryGroundFix=0`: as before.
+
+### Fixes of our own bugs
+- **The local map could open on empty parchment** (**our bug**, shown for 2.0.1; `MapPopupSpread`). After loading a save
+  made inside a building, the first opening of the map did not move to where you are: the name and the date were there, the
+  map was not, until you pressed "Center On Player" or opened it again. `MapPopupSpread` kept the map's markers aside
+  at the moment the game looks for yours to centre the map. The markers are now made at once in that case, as in the game.
+- **The map kept no markers after an opening without any mouse event** (**our bug**, since 2.0.1; `MapIconKeep` with
+  `MapPopupSpread`). When the map was opened and closed with no mouse movement reaching it before closing (we have not
+  tested whether a gamepad session does this), the marker clear at the close could be put off and then run without `MapIconKeep`'s
+  keep, so the next opening built every marker anew (an opening frame of about 190-220 ms instead of about 110 in our
+  tests). The clear at the close now always runs at once, as in the game itself.
+- **`MenuFilePrefetch` could read a little past its 64 MB limit** (**our bug**, since 2.0.1; issue #84, reported by
+  MikalaiKryvusha, thank you). When less than one read buffer (256 KB) of the limit was left, the last read still asked
+  for a whole buffer, so up to 256 KB more could be read in a folder of very large menu files. The game's own menu
+  folder is about 1 MB, so nothing changed in practice. The last read now asks only for what is left.
+- **`MonitorNativeCache`: a monitor whose device ID cannot be read is asked for afresh every time** (**our bug**, since
+  2.0.1, latent; issue #84, reported by MikalaiKryvusha, thank you). The key keeps Windows' preferred screen mode while
+  the monitor's registry data stays the same. When Windows failed to give a monitor's device ID, the rest of that data
+  was still used as the key, so a kept answer could be reused although the monitor could not be identified. Such a
+  monitor now counts as unreadable: Windows is asked, as for any data that cannot be read.
+- **`MapIconKeep` switched off while the game runs no longer keeps the marker templates** (**our bug**, since 2.0.1;
+  issue #84, reported by MikalaiKryvusha, thank you). With the key switched from 1 to 0 in game, the fix still noted the
+  state of every new map marker. It now drops what it noted at the switch and notes nothing while off; switched on
+  again, the first marker of each kind the game makes notes it anew. No change while the key stays on.
+- **`SaveDataBulk` no longer counts statistics nobody reads** (**our bug**, since 2.0.1; issue #84, reported by
+  MikalaiKryvusha, thank you). The fix counted every reused name and written object although the public build never
+  reports these numbers; the public build now counts nothing. Same save bytes.
+
+### Benchmark kit
+- **The benchmark report shows the game's window size and refuses to compare different sizes** (**our bug** in the kit, since the report's first version;
+  issue #84, reported by MikalaiKryvusha, thank you). A stock run at 1920x1080 against a fix run at 3840x2160 gave
+  `REPORT-RESULT ok` and a 16 % change between two different window sizes. `report.md` now lists each window size
+  with its runs; when the sizes differ (between the sides or within one side) it says **Not comparable**, and
+  `Bench-Report.ps1` ends with `REPORT-RESULT not-comparable`. The kit then says so instead of offering the report for
+  sharing. `tools\Test-BenchReportWindow.ps1` tests it with made-up runs, without the game.
+
+### Install
+- **The report tool is now a separate, optional download** (`OblivionPerfFix-<version>-ReportTool.zip`). Some antivirus
+  programs flagged its PowerShell script (`OblivionPerfFix-CollectReport.ps1`, started by the `.bat`) as a false
+  positive and blocked the whole download. The main zips now hold only `version.dll` (`OblivionPerfFix.dll` on the OBSE64
+  route) and `OblivionPerfFix.ini`. The report tool is only needed when we ask for a crash or hang report: extract its zip
+  anywhere and double-click the `.bat`; it finds the game itself. The guide also lists the three files to attach by hand.
+  Nothing else changed: the tool collects the same things as before. If you still have the old `.bat` and `.ps1` next to
+  the DLL, you may delete them.
+- **Xbox / PC Game Pass: no longer marked experimental, and the folder named right.** Players confirm the fix works on
+  Game Pass. The guide named the game folder `C:\XboxGames\The Elder Scrolls IV - Oblivion Remastered\`; the Xbox app
+  makes `C:\XboxGames\The Elder Scrolls IV- Oblivion Remastered\Content\` (the files go into
+  `OblivionRemastered\Binaries\WinGDK\` under it, next to `OblivionRemastered-WinGDK-Shipping.exe`). A few fixes cannot
+  find their code in the Xbox build and switch themselves off; the log lists them. Thanks to Thorinas and PoshMrTeatime
+  on Nexus.
+- **NVIDIA DLSS ghosting: a tip in the README and the guide's FAQ.** Trails behind moving things with DLSS (most in rain,
+  by water, in the dark, and with newer DLSS models put in by the NVIDIA app or an override tool) come from DLSS, with or
+  without the fix. Adding `r.NGX.DLSS.AutoExposure=1` under `[ConsoleVariables]` in the game's `Engine.ini` lets DLSS
+  measure the brightness itself and cures it for players. Thanks to deadman666zx3 and XxDeexX on Nexus.
+
 ## 2.0.1
 2026-12-12. For Oblivion Remastered, Steam build 19115871 (Game Pass experimental).
 

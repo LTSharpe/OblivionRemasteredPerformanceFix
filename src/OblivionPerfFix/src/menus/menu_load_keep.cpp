@@ -182,11 +182,92 @@ int ClassVerdict(const void* cls, int* kind)
 
 bool IsGt();
 // the loop's LoadSynchronous call, redirected here: marks the game thread while it runs (the loads it makes may be kept)
-void* LoopLoadHook(void* softPtr)
+// MenuInputContextCache (worker mapzero, 2026-12-15; S-051). The loop copies every soft pointer of the settings' list to its stack
+// and resolves the copy. The engine keeps the object it found in the pointer itself (UE 5.3 TPersistentObjectPtr::Get: the
+// mutable WeakPtr), but here that is the copy, which is thrown away: the list's own pointers never learn it, so all 29 paths are
+// looked up by name again at every call (once per key hint: about 5 ms in a map open's frame). With the key on, the weak pointer
+// the engine just stored in the copy is also stored in the list's entry: what Get on the entry itself would have done. The next
+// copy then starts with it and LoadSynchronous returns at once. An object that was collected (or is garbage) makes the weak
+// pointer resolve to null and the engine looks the path up again, as without the key.
+// [Fixes] MenuInputContextCache 0 = off, 1 = on, lab 2 = on + compare every cached answer with a fresh look-up. Live; needs the
+// loop mark (MenuLoadKeep on at the game's start). Switched off live, the pointers this key stored are taken out of the list again
+// as each entry is next read (review mapzerorev S2-1: they would have kept working), so every path is looked up as in the game.
+constexpr size_t kSoftPath = 8, kSoftSub = 0x18, kSoftSubNum = 0x20;  // FSoftObjectPtr: weak pointer, then FSoftObjectPath
+std::atomic<int> g_imcCache{0};
+struct ImcStats {
+    uint64_t calls, cached, stored, notStored, verified, mismatch;  // key on
+    uint64_t offCalls, offLooked, removed;                           // key off: entries read, of these looked up by path
+} g_imc{};
+struct ImcMade {  // what this key stored, and where (game thread)
+    const uint8_t* entry;
+    uint64_t weak;
+};
+constexpr int kImcMade = 256;
+ImcMade g_imcMade[kImcMade];
+int g_imcNumMade = 0;
+int ImcFind(const uint8_t* entry)
+{
+    for (int i = 0; i < g_imcNumMade; ++i)
+        if (g_imcMade[i].entry == entry) return i;
+    return -1;
+}
+bool SameSoftPath(const uint8_t* a, const uint8_t* b)
+{
+    int32_t na = 0, nb = 0;
+    memcpy(&na, a + kSoftSubNum, 4);
+    memcpy(&nb, b + kSoftSubNum, 4);
+    return memcmp(a + kSoftPath, b + kSoftPath, kSoftSub - kSoftPath) == 0 && na == 0 && nb == 0;  // an asset path has no sub-path
+}
+// The key is off: the game's plain call, on a copy without what this key stored earlier (the entry as it was: no object known).
+void* ImcOff(uint8_t* copy, uint8_t* entry)
+{
+    uint64_t before = 0, after = 0;
+    if (const int i = entry && g_imcNumMade ? ImcFind(entry) : -1; i >= 0) {
+        const uint64_t none = 0, made = g_imcMade[i].weak;
+        memcpy(&before, entry, 8);
+        if (before == made) memcpy(entry, &none, 8), ++g_imc.removed;
+        memcpy(&before, copy, 8);
+        if (before == made) memcpy(copy, &none, 8);
+        g_imcMade[i] = g_imcMade[--g_imcNumMade];
+    }
+    memcpy(&before, copy, 8);
+    void* const r = g_loadSync(copy);
+    memcpy(&after, copy, 8);
+    ++g_imc.offCalls;
+    if (!r || after != before) ++g_imc.offLooked;
+    return r;
+}
+// copy = the loop's stack copy, entry = the settings list's own pointer it was made from
+void* ImcLoad(uint8_t* copy, uint8_t* entry, int mode)
+{
+    uint64_t before = 0, after = 0;
+    memcpy(&before, copy, 8);
+    void* r = g_loadSync(copy);
+    ++g_imc.calls;
+    memcpy(&after, copy, 8);
+    if (r && after == before) {  // the entry's weak pointer was still good: no look-up
+        ++g_imc.cached;
+        return r;
+    }
+    (void)mode;
+    const int slot = r && after && SameSoftPath(copy, entry) ? ImcFind(entry) : -2;
+    if (slot == -2 || (slot < 0 && g_imcNumMade == kImcMade)) {
+        ++g_imc.notStored;
+        return r;
+    }
+    g_imcMade[slot >= 0 ? slot : g_imcNumMade++] = {entry, after};
+    memcpy(entry, &after, 8);
+    ++g_imc.stored;
+    return r;
+}
+
+void* LoopLoadHook(void* softPtr, void* entry)
 {
     if (!IsGt()) return g_loadSync(softPtr);
+    const int cache = g_imcCache.load(std::memory_order_relaxed);
     ++g_inLoop;
-    void* const r = g_loadSync(softPtr);
+    uint8_t *const copy = static_cast<uint8_t*>(softPtr), *const own = static_cast<uint8_t*>(entry);
+    void* const r = cache && own ? ImcLoad(copy, own, cache) : ImcOff(copy, own);
     --g_inLoop;
     return r;
 }
@@ -376,20 +457,24 @@ uint8_t* MenuLoadKeepFindLoopCall(const GameModule& game)
     return game.text.Contains(RipTarget(call, 1, 5)) ? call : nullptr;
 }
 
-// Points the loop's call at a near stub (jmp [rip] -> LoopLoadHook); false (nothing changed) on any failure.
+void WriteLoopStub(uint8_t* stub, void* hook)
+{
+    const uint8_t head[9] = {0x48, 0x8B, 0xD7, 0xFF, 0x25, 0, 0, 0, 0};
+    memcpy(stub, head, 9);
+    memcpy(stub + 9, &hook, 8);
+}
+// Points the loop's call at a near stub (mov rdx,rdi: the list entry the loop copied, see kLoopBlock / kLoopStep; jmp [rip] ->
+// LoopLoadHook; LoadSynchronous takes one argument, rdx is free); false (nothing changed) on any failure.
 bool InstallLoopMark(const GameModule& game)
 {
     uint8_t* const call = MenuLoadKeepFindLoopCall(game);
     if (!call) return false;
-    uint8_t* const stub = AllocNearGame(16);
+    uint8_t* const stub = AllocNearGame(32);
     if (!stub) return false;
-    const uint8_t jmpAbs[6] = {0xFF, 0x25, 0, 0, 0, 0};
-    void* const hook = reinterpret_cast<void*>(&LoopLoadHook);
-    memcpy(stub, jmpAbs, 6);
-    memcpy(stub + 6, &hook, 8);
+    WriteLoopStub(stub, reinterpret_cast<void*>(&LoopLoadHook));
     DWORD old;
-    if (!VirtualProtect(stub, 16, PAGE_EXECUTE_READ, &old)) return false;
-    FlushInstructionCache(GetCurrentProcess(), stub, 16);
+    if (!VirtualProtect(stub, 32, PAGE_EXECUTE_READ, &old)) return false;
+    FlushInstructionCache(GetCurrentProcess(), stub, 32);
     g_loadSync = reinterpret_cast<LoadSyncFn>(RipTarget(call, 1, 5));
     const int64_t rel = stub - (call + 5);
     if (rel != static_cast<int32_t>(rel)) return false;
@@ -675,6 +760,23 @@ void SetMenuLoadPreload(int on)
     if (g_preload.exchange(v) != v) Log("[menuloadkeep] MenuLoadPreload %d%s", v, v && !g_orig ? " (no effect: MenuLoadKeep not installed)" : "");
 }
 
+static void LogImc()
+{
+    const ImcStats& c = g_imc;
+    Log("[menuloadkeep] MenuInputContextCache %d: on: %llu list entries read, %llu without a look-up, %llu stored, %llu not stored; off: %llu read, "
+        "%llu looked up, %llu stored pointers taken out; verified %llu, mismatches %llu", g_imcCache.load(), static_cast<unsigned long long>(c.calls),
+        static_cast<unsigned long long>(c.cached), static_cast<unsigned long long>(c.stored), static_cast<unsigned long long>(c.notStored),
+        static_cast<unsigned long long>(c.offCalls), static_cast<unsigned long long>(c.offLooked), static_cast<unsigned long long>(c.removed),
+        static_cast<unsigned long long>(c.verified), static_cast<unsigned long long>(c.mismatch));
+}
+void SetMenuInputContextCache(int mode)
+{
+    if (mode > 1) mode = 1;
+    if (mode < 0 || mode > 2) mode = 0;
+    if (g_imcCache.exchange(mode) == mode) return;
+    Log("[menuloadkeep] MenuInputContextCache %d%s", mode, mode && !g_loopCall ? " (no effect: MenuLoadKeep's loop mark is not installed)" : "");
+}
+
 // Monitor thread, about once a second: find the FName pool (once) while the key is on.
 void MenuLoadKeepTick()
 {
@@ -690,6 +792,7 @@ void MenuLoadKeepTick()
 
 void LogMenuLoadKeepStats()
 {
+    if (g_imc.calls) LogImc();
     if (!g_orig || !g_s.loads) return;
     Log("[menuloadkeep] mode %d: %llu game-thread loads (%.1f ms), kept classes %llu (not in a menu %llu, class unknown %llu), rooted %llu "
         "(%llu of them cluster members), already rooted %llu, skipped %llu, capped %llu, unrooted %llu; kept now %d objects (%d of them the menus' input mapping contexts), ~%llu KB (estimated)",
@@ -708,6 +811,122 @@ void* FakeLoadSync(void* softPtr)
     return softPtr;
 }
 
+// MenuInputContextCache with a fake LoadSynchronous that works as the engine's: the weak pointer resolves while its object lives,
+// else the path is looked up (counted) and the weak pointer stored in the pointer it was called with. 0 = all checks passed.
+namespace {
+struct FakeSoft {
+    uint64_t weak, path[2];
+    void* sub;
+    int32_t num, max;
+};
+static_assert(sizeof(FakeSoft) == 0x28 && offsetof(FakeSoft, path) == kSoftPath && offsetof(FakeSoft, sub) == kSoftSub && offsetof(FakeSoft, num) == kSoftSubNum);
+int g_fkObj[3], g_fkLook = 0;
+uint64_t g_fkWeak[3];  // the object's current weak value; 0 = not in memory
+void* FakeLoadSync2(void* p)
+{
+    FakeSoft* const s = static_cast<FakeSoft*>(p);
+    for (int i = 0; i < 3; ++i)
+        if (s->weak && s->weak == g_fkWeak[i]) return &g_fkObj[i];
+    ++g_fkLook;
+    const size_t i = static_cast<size_t>(s->path[0]);
+    s->weak = i < 3 ? g_fkWeak[i] : 0;
+    return s->weak ? &g_fkObj[i] : nullptr;
+}
+}  // namespace
+int MenuInputContextCacheTestLogic()
+{
+    const LoadSyncFn savedFn = g_loadSync;
+    const DWORD savedGt = g_gt;
+    const int savedMode = g_imcCache.load();
+    const ImcStats savedStats = g_imc;
+    int fail = 0;
+    g_loadSync = &FakeLoadSync2;
+    g_gt = GetCurrentThreadId();
+    FakeSoft list[3] = {{0, {0, 7}, nullptr, 0, 0}, {0, {1, 7}, nullptr, 0, 0}, {0, {2, 7}, nullptr, 0, 0}};
+    const FakeSoft fresh[3] = {list[0], list[1], list[2]};
+    for (int i = 0; i < 3; ++i) g_fkWeak[i] = 0x100000001ull * (i + 5);
+    // the game's loop: copy the entry, resolve the copy
+    auto run = [&](void* const want[3]) {
+        bool ok = true;
+        for (int i = 0; i < 3; ++i) {
+            FakeSoft copy = list[i];
+            if (LoopLoadHook(&copy, &list[i]) != want[i]) ok = false;
+        }
+        return ok;
+    };
+    void* all[3] = {&g_fkObj[0], &g_fkObj[1], &g_fkObj[2]};
+    g_imcCache.store(0);
+    g_fkLook = 0;
+    if (!run(all) || !run(all) || g_fkLook != 6 || memcmp(list, fresh, sizeof list)) fail |= 1;  // off: every call looks up, list untouched
+    g_imcCache.store(1);
+    g_fkLook = 0;
+    if (!run(all) || g_fkLook != 3) fail |= 2;                // first call with the key: looked up and stored
+    if (!run(all) || !run(all) || g_fkLook != 3) fail |= 4;   // then no look-up
+    for (int i = 0; i < 3; ++i)
+        if (list[i].weak != g_fkWeak[i] || memcmp(&list[i].path, &fresh[i].path, sizeof(FakeSoft) - 8)) fail |= 8;  // only the weak pointer
+    g_fkWeak[1] = 0;  // collected, not in memory: null as in the game, nothing stored
+    void* gone[3] = {&g_fkObj[0], nullptr, &g_fkObj[2]};
+    g_fkLook = 0;
+    if (!run(gone) || g_fkLook != 1) fail |= 16;
+    g_fkWeak[1] = 0x900000001ull;  // loaded again (a new object with a new serial number): found by its path, stored
+    g_fkLook = 0;
+    if (!run(all) || !run(all) || g_fkLook != 1 || list[1].weak != g_fkWeak[1]) fail |= 32;
+    list[0] = fresh[0];
+    {   // the entry is not the one the copy was made from, or has a sub-path: nothing stored
+        FakeSoft copy = list[0], other = fresh[2];
+        if (LoopLoadHook(&copy, &other) != &g_fkObj[0] || other.weak) fail |= 64;
+        copy = list[0];
+        FakeSoft sub = list[0];
+        sub.num = copy.num = 4;
+        if (LoopLoadHook(&copy, &sub) != &g_fkObj[0] || sub.weak) fail |= 128;
+    }
+    g_gt = GetCurrentThreadId() + 1;  // another thread: as in the game
+    {
+        FakeSoft copy = list[0];
+        if (LoopLoadHook(&copy, &list[0]) != &g_fkObj[0] || list[0].weak) fail |= 256;
+    }
+    // switched off live (review mapzerorev S2-1): every call looks up again, at once, and the list is the game's again; a pointer the
+    // key did not store stays; on again works as the first time
+    g_gt = GetCurrentThreadId();
+    g_imcNumMade = 0;
+    for (int i = 0; i < 3; ++i) list[i] = fresh[i];
+    g_imcCache.store(1);
+    bool onOff = run(all) && run(all);
+    g_imcCache.store(0);
+    g_fkLook = 0;
+    onOff = onOff && run(all) && g_fkLook == 3 && memcmp(list, fresh, sizeof list) == 0 && g_imcNumMade == 0;
+    onOff = onOff && run(all) && g_fkLook == 6 && memcmp(list, fresh, sizeof list) == 0;
+    g_imcCache.store(1);
+    g_fkLook = 0;
+    onOff = onOff && run(all) && run(all) && g_fkLook == 3 && g_imcNumMade == 3;
+    list[2].weak = 0x777;  // somebody else wrote this one since: not ours to take out
+    g_imcCache.store(0);
+    onOff = onOff && run(all) && list[0].weak == 0 && list[1].weak == 0 && list[2].weak == 0x777;
+    if (!onOff) fail |= 512;
+    {   // the stub: LoadSynchronous' argument kept, rdi (the list entry) as the second one
+        uint8_t* const code = static_cast<uint8_t*>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        static void* seen[2];
+        auto probe = +[](void* a, void* b) -> void* { seen[0] = a, seen[1] = b; return b; };
+        bool stub = code != nullptr;
+        if (code) {  // push rdi; mov rdi, rdx; xor edx, edx; sub rsp, 20h; call r8; add rsp, 20h; pop rdi; ret
+            static const uint8_t caller[] = {0x57, 0x48, 0x8B, 0xFA, 0x31, 0xD2, 0x48, 0x83, 0xEC, 0x20, 0x41, 0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x20, 0x5F, 0xC3};
+            memcpy(code, caller, sizeof caller);
+            WriteLoopStub(code + 32, reinterpret_cast<void*>(probe));
+            FlushInstructionCache(GetCurrentProcess(), code, 64);
+            int a = 0, b = 0;
+            stub = reinterpret_cast<void* (*)(void*, void*, void*)>(code)(&a, &b, code + 32) == &b && seen[0] == &a && seen[1] == &b;
+            VirtualFree(code, 0, MEM_RELEASE);
+        }
+        if (!stub) fail |= 1024;
+    }
+    g_imcNumMade = 0;
+    g_gt = savedGt;
+    g_loadSync = savedFn;
+    g_imcCache.store(savedMode);
+    g_imc = savedStats;
+    return fail;
+}
+
 int MenuLoadKeepTestLogic()
 {
     int fail = 0;
@@ -716,11 +935,11 @@ int MenuLoadKeepTestLogic()
         const DWORD savedGt = g_gt;
         g_loadSync = &FakeLoadSync;
         g_gt = GetCurrentThreadId();
-        int token = 0;
-        if (LoopLoadHook(&token) != &token || g_testInLoopSeen != &token || g_inLoop != 0) fail |= 1 << 21;
+        uint64_t token = 0;
+        if (LoopLoadHook(&token, nullptr) != &token || g_testInLoopSeen != &token || g_inLoop != 0) fail |= 1 << 21;
         g_gt = GetCurrentThreadId() + 1;  // another thread: no mark
         g_testInLoopSeen = &token;
-        if (LoopLoadHook(&token) != &token || g_testInLoopSeen != nullptr || g_inLoop != 0) fail |= 1 << 22;
+        if (LoopLoadHook(&token, nullptr) != &token || g_testInLoopSeen != nullptr || g_inLoop != 0) fail |= 1 << 22;
         g_gt = savedGt;
         g_loadSync = saved;
     }

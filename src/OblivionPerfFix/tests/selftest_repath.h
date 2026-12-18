@@ -110,4 +110,22 @@ static void RepathRun(const GameModule& game)
     Check(CapSleepSkipTest(5) == 1, "CapSleepSkip: nothing due, no cut");
     Check(CapSleepSkipTest(6) == 1, "CapSleepSkip: a frame that left under 1 ms of wait is not cut");
     Check(CapSleepSkipTest(7) == 1, "CapSleepSkip: lab CapSleepSkipAddBack=0 cuts the wait and gives nothing back to the delta time, counted");
+    // MenuCloseCapSkip (menuclosecap, S-039): which waits are left out, and that the steps stay the engine's.
+    static const char* const menuCap[] = {
+        "no close message: no wait is touched, the menu state is not asked",
+        "a close message in the last menu frame: that wait is left out, the world's waits are not",
+        "the menu still up a frame later: a second wait, then no more (closed into a conversation, fast travel)",
+        "a message first seen in the world: nothing left out, also not at the next menu",
+        "closed, opened and closed again: one wait per close",
+        "a message that came while the key was off is not used later",
+        "no frame-rate limit or under 1 ms of wait: the game's way",
+        "a door, fast travel or load pending: nothing left out",
+        "nothing is given back to the step, also not through CapSleepSkip's way; the next wait is the game's",
+        "a message in every frame: at most two waits left out in any 250 ms",
+        "200 closes in the engine's clock: the steps add up to the real time, the first one short, every later one as before"};
+    for (int i = 0; i < 11; ++i) {
+        char what[200];
+        snprintf(what, sizeof what, "MenuCloseCapSkip: %s", menuCap[i]);
+        Check(MenuCloseCapSkipTest(i) == 1, what);
+    }
 }

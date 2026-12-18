@@ -47,6 +47,16 @@
 // read the game's way on the render thread and the helper runs the game's ToFColorSRGB on each pixel (the game thread
 // does not wait). The self-test runs the game's converter and quantiser on the mapped exe and compares.
 //
+// ScreenshotReadbackKeep (maplocal3 2026-12-16, S-051): the read-back object (with its copy of the picture in system memory, 32 MB at
+// 4K) is kept for the next picture of the same size instead of being made for every one (a new one waits 3-10 ms for Windows on the
+// render thread, in the frame that opens a menu). The engine's object is built for this: EnqueueCopy (UE 5.3 RHIGPUReadback.cpp) first
+// clears the fence, then uses the staging texture it has (checked in its code at start-up: kReuse), and puts the copy into the command
+// stream. It only checks that the texture has the same dimension, so we compare the size (the format is always R10G10B10A2 here). One picture
+// is in flight at a time; the object is put away by the helper after it unmapped the texture, and taken by the render thread for the next
+// copy, so nobody reads or writes it in between. The copy covers the whole picture and the helper reads nothing else, after
+// the fence of the new copy: the same picture. After a copy that did not finish in 10 s nothing is kept. Another size,
+// memory short (MemoryRelief) or key off: the helper destroys the old one, as it does with every one without the key.
+//
 // Installed at start-up (from save_bytes.cpp) only when SaveThumbnailAsync is on; then live (0 = the game's read-back).
 #include "common.h"
 
@@ -139,6 +149,11 @@ constexpr size_t kDescExtent = 0x24, kDescSamples = 0x31, kDescDimension = 0x32,
 constexpr uint8_t kPfA2B10G10R10 = 18;
 // FRHIGPUTextureReadback: vtable [0] scalar deleting destructor, [1] EnqueueCopy(texture); +0x08 fence, +0x18 staging.
 constexpr size_t kReadbackSize = 0x58, kReadbackFence = 0x08, kReadbackStaging = 0x18;
+// EnqueueCopy's use of the staging texture it has: mov rcx,[r12] (DestinationStagingTextures[i]); test; je (make one); its GetDesc; the
+// source's GetDesc; the two dimensions (+32h) compared; jne (make one)
+constexpr char kReuse[] =
+    "49 8B 0C 24 48 85 C9 74 ?? 48 8B 01 FF 50 08 48 8B F0 48 8B 44 24 ?? 48 8B C8 48 8B 10 FF 52 08 0F B6 48 32 38 4E 32 75 ??";
+constexpr size_t kReuseSpan = 0x200;
 // FRHIGPUFence: Poll() at vtable +0x18, NumPendingWriteCommands at +0x10. FDynamicRHI: +0x250 RHIMapStagingSurface,
 // +0x258 RHIUnmapStagingSurface (checked through the default render-thread wrappers at +0x498 / +0x4A0).
 constexpr size_t kFencePoll = 0x18, kFencePending = 0x10;
@@ -215,6 +230,8 @@ struct Job {
     int listenerCount = 0;
     std::atomic<int> state{0};           // 0 enqueued, 1 copy recorded (readback), 2 fallback read done, 3 failed
     void* readback = nullptr;
+    void* oldReadback = nullptr;         // ScreenshotReadbackKeep: a kept one of another size, for the helper to destroy
+    bool reused = false;                 // ... the read-back is the kept one
     uint64_t tEnqueue = 0, tRender = 0;
     bool gpuShot = false;                  // GpuMenuShot: the picture also goes to Altar's screenshot service (game thread)
     uint32_t gpuShotGen = 0;               // ... for this service capture (GpuMenuShotServiceArm's generation)
@@ -224,6 +241,37 @@ HANDLE g_wake = nullptr;
 HANDLE g_thread = nullptr;
 std::atomic<uint64_t> s_deferred{0}, s_async{0}, s_fallback{0}, s_skipped{0}, s_verified{0}, s_mismatch{0};
 std::atomic<bool> g_timers{false};
+
+// ScreenshotReadbackKeep. The size is written before the object is put there and read after it was taken.
+bool g_reuseFound = false;
+std::atomic<bool> g_keepReadback{false};
+std::atomic<void*> g_keptReadback{nullptr};
+int32_t g_keptW = 0, g_keptH = 0;
+std::atomic<uint64_t> s_rbMade{0}, s_rbReused{0};
+
+void DestroyReadback(void* rb)
+{
+    if (!rb) return;
+    reinterpret_cast<DtorFn>((*reinterpret_cast<void***>(rb))[0])(rb, 0);
+    _aligned_free(rb);
+}
+
+// helper thread, after the unmap: kept for the next picture, or destroyed as without the key
+void PutReadback(void* rb, int32_t w, int32_t h, bool usable)
+{
+    if (!usable || !g_keepReadback.load(std::memory_order_relaxed)) { DestroyReadback(rb); return; }
+    void* const old = g_keptReadback.exchange(nullptr, std::memory_order_acquire);  // (the render thread took it already; not seen otherwise)
+    g_keptW = w;
+    g_keptH = h;
+    g_keptReadback.store(rb, std::memory_order_release);
+    DestroyReadback(old);
+}
+
+// helper thread: the key is off (or memory is short): the kept one goes
+void DropKeptReadback()
+{
+    if (!g_keepReadback.load(std::memory_order_relaxed)) DestroyReadback(g_keptReadback.exchange(nullptr, std::memory_order_acquire));
+}
 
 uint64_t Ticks()
 {
@@ -388,7 +436,7 @@ DWORD WINAPI Worker(void*)
     for (;;) {
         WaitForSingleObject(g_wake, INFINITE);
         Job* const j = g_job.load(std::memory_order_acquire);
-        if (!j) continue;
+        if (!j) { DropKeptReadback(); continue; }  // ScreenshotReadbackKeep switched off wakes this thread
         int st;
         while ((st = j->state.load(std::memory_order_acquire)) == 0) WaitForSingleObject(g_wake, 50);
         const uint64_t t0 = Ticks();
@@ -448,8 +496,7 @@ DWORD WINAPI Worker(void*)
                 FillBlack(pixels, count);
             }
             if (data) VSlot<UnmapFn>(rhi, kRhiUnmap)(rhi, staging, 0);
-            reinterpret_cast<DtorFn>((*reinterpret_cast<void***>(rb))[0])(rb, 0);
-            _aligned_free(rb);
+            PutReadback(rb, j->w, j->h, data != nullptr);  // kept (ScreenshotReadbackKeep) or destroyed
             j->readback = nullptr;
             }
             convertMs = Ms(Ticks() - t1);
@@ -477,19 +524,22 @@ DWORD WINAPI Worker(void*)
         const ScriptArray arr{pixels, static_cast<int32_t>(count), static_cast<int32_t>(count)};
         Deliver(j->listeners, j->listenerCount, j->w, j->h, &arr);
         const double deliverMs = Ms(Ticks() - t2);
-        if (j->gpuShot && !gpuTimedOut) {  // GpuMenuShot: the service's copy is made on the game thread (it hands it to the menus)
-            uint32_t* keep = own;
-            if (!keep || pixels != own) {
-                keep = AllocPixels(count * 4);
-                memcpy(keep, pixels, count * 4);
-            }
-            GpuMenuShotServicePixels(j->gpuShotGen, keep, j->w, j->h);
-            if (keep == own) own = nullptr;
+        // GpuMenuShot: the service's copy is made here too, with the same function; the game thread takes it over (it hands it to the menus)
+        double menuCopyMs = -1.0;
+        if (j->gpuShot && !gpuTimedOut) {
+            const uint64_t t3 = Ticks();
+            GpuMenuShotServicePixels(j->gpuShotGen, pixels, j->w, j->h);
+            menuCopyMs = Ms(Ticks() - t3);
         }
+        char menuCopy[48] = "";
+        if (menuCopyMs >= 0.0) snprintf(menuCopy, sizeof menuCopy, ", the menus' copy %.1f ms", menuCopyMs);
         if (own) FreeOwnCode(own);
+        if (!gpuTimedOut) DestroyReadback(j->oldReadback);
+        DropKeptReadback();
         Log("[savethumb] the save's %dx%d picture (%s route, %s) delivered off the game thread: GPU copy wait %.1f ms, "
-            "conversion %.1f ms, the save's callbacks %.1f ms", j->w, j->h, j->hdr ? "HDR" : "SDR",
-            st == 1 ? "async copy" : "read on the render thread", waitMs, convertMs, deliverMs);
+            "conversion %.1f ms, the save's callbacks %.1f ms%s%s", j->w, j->h, j->hdr ? "HDR" : "SDR",
+            st == 1 ? "async copy" : "read on the render thread", waitMs, convertMs, deliverMs, menuCopy,
+            j->reused ? "; kept read-back used" : "");
         FinishJob(j);
     }
 }
@@ -506,20 +556,27 @@ bool RecordCopy(Job* j, void** ctx, void* cmdList)
     const int32_t ex = *reinterpret_cast<const int32_t*>(desc + kDescExtent), ey = *reinterpret_cast<const int32_t*>(desc + kDescExtent + 4);
     if (desc[kDescSamples] != 1 || desc[kDescDimension] != 0 || desc[kDescFormat] != kPfA2B10G10R10) return false;
     if (rect[0] < 0 || rect[1] < 0 || rect[2] > ex || rect[3] > ey || rect[2] - rect[0] != j->w || rect[3] - rect[1] != j->h) return false;
-    void* const rb = _aligned_malloc(kReadbackSize, 16);
-    if (!rb) return false;
-    memset(rb, 0, kReadbackSize);
-    g_readbackCtor(rb, 0);  // NAME_None
-    if (*reinterpret_cast<void**>(rb) != g_readbackVtable || !*reinterpret_cast<void**>(static_cast<uint8_t*>(rb) + kReadbackFence)) {
-        reinterpret_cast<DtorFn>((*reinterpret_cast<void***>(rb))[0])(rb, 0);
-        _aligned_free(rb);
-        return false;
+    void* rb = g_keepReadback.load(std::memory_order_relaxed) ? g_keptReadback.exchange(nullptr, std::memory_order_acquire) : nullptr;
+    if (rb && (g_keptW != j->w || g_keptH != j->h)) {  // ScreenshotReadbackKeep: another size now
+        j->oldReadback = rb;
+        rb = nullptr;
     }
+    j->reused = rb != nullptr;
+    if (!rb) {
+        rb = _aligned_malloc(kReadbackSize, 16);
+        if (!rb) return false;
+        memset(rb, 0, kReadbackSize);
+        g_readbackCtor(rb, 0);  // NAME_None
+        if (*reinterpret_cast<void**>(rb) != g_readbackVtable || !*reinterpret_cast<void**>(static_cast<uint8_t*>(rb) + kReadbackFence)) {
+            DestroyReadback(rb);
+            return false;
+        }
+    }
+    (j->reused ? s_rbReused : s_rbMade).fetch_add(1, std::memory_order_relaxed);
     const IntVec pos{rect[0], rect[1], 0}, size{j->w, j->h, 1};
     reinterpret_cast<EnqueueCopyFn>((*reinterpret_cast<void***>(rb))[1])(rb, cmdList, tex, &pos, 0, &size);
     if (!*reinterpret_cast<void**>(static_cast<uint8_t*>(rb) + kReadbackStaging)) {
-        reinterpret_cast<DtorFn>((*reinterpret_cast<void***>(rb))[0])(rb, 0);
-        _aligned_free(rb);
+        DestroyReadback(rb);
         return false;
     }
     // ImmediateFlush(DispatchToRHIThread): the copy goes to the RHI thread and the GPU now, without waiting for it.
@@ -976,6 +1033,7 @@ bool InstallSaveThumbAsync(uint8_t* readBackCall, void* getViewportScreenShot)
     g_free = reinterpret_cast<FreeFn>(RipTarget(freeSite + kFreeCall, 1, 5));
     g_readbackCtor = reinterpret_cast<CtorFn>(ctor);
     g_readbackVtable = vtable;
+    g_reuseFound = SaveThumbTestReuse(static_cast<uint8_t**>(vtable)[1]);
     g_rhiGlobal = rhiGlobal;
     if (!RedirectCall(broadcastCall, broadcastThunk) || !RedirectCall(chain.directCall, lambdaThunk) ||
         !RedirectCall(doTaskCall, lambdaThunk) || !RedirectCall(flush, flushThunk))
@@ -999,6 +1057,29 @@ void SetSaveThumbAsync(int mode, bool timers)
         Log("[savethumb] %s", mode == 2 ? "SaveThumbnailAsync 2: the thumbnail read back asynchronously and compared with the game's read-back"
                               : mode ? "SaveThumbnailAsync on: the save's thumbnail is read back without stopping the game"
                                      : "SaveThumbnailAsync off: the save's thumbnail is read back the game's way");
+}
+
+// ScreenshotReadbackKeep: monitor thread, live (off under MemoryRelief); needs the read-back above to be installed.
+void SetScreenshotReadbackKeep(bool on, bool relief)
+{
+    static bool logged = false, said = false;
+    if (!g_installed) {
+        if (on && !said) Log("[savethumb] ScreenshotReadbackKeep needs SaveThumbnailAsync's read-back, which is not installed: no effect");
+        said = said || on;
+        return;
+    }
+    if (on && !g_reuseFound) {
+        if (!said) Log("[savethumb] ScreenshotReadbackKeep: the engine's copy function is not as expected: no effect");
+        said = true;
+        return;
+    }
+    if (on != logged) {
+        logged = on;
+        Log(on ? "[savethumb] ScreenshotReadbackKeep=1: the memory a screenshot is copied into is kept for the next one"
+               : "[savethumb] ScreenshotReadbackKeep=0: every screenshot makes its own memory for the copy");
+    }
+    const bool now = on && !relief;
+    if (g_keepReadback.exchange(now) != now && !now && g_wake) SetEvent(g_wake);  // the helper destroys the kept one
 }
 
 // Game thread, in place of GetViewportScreenShot in ProcessScreenShots. true = taken over (the caller returns "no
@@ -1046,6 +1127,19 @@ bool SaveThumbTakeOver(void* viewport, const void* rect, bool hdr)
     return true;
 }
 
+// GpuMenuShotProbeAhead (mapbuild13): the same call the takeover's probe makes (GetViewportScreenShot with GpuMenuShot's probe
+// marker as the picture, no flush): the game thread only enqueues the read command; our render-thread step in its place records
+// the back buffer's description (LambdaFor). The rectangle is not read by that step (1x1: no viewport size needed).
+bool SaveThumbProbe(void* viewport, void* marker)
+{
+    if (!g_installed || !g_getShot || !viewport || !marker) return false;
+    const int32_t rect[4] = {0, 0, 1, 1};
+    t_skipFlush = true;
+    g_getShot(viewport, marker, rect);
+    t_skipFlush = false;
+    return true;
+}
+
 bool SaveThumbInternals(SaveThumbRhi* out)
 {
     if (!g_installed) return false;
@@ -1055,6 +1149,7 @@ bool SaveThumbInternals(SaveThumbRhi* out)
     out->initContexts = reinterpret_cast<void*>(g_initContexts);
     out->rhiGlobal = g_rhiGlobal;
     out->hdrRoute = g_hdrCall != nullptr;
+    out->engineFree = reinterpret_cast<void*>(g_free);
     return true;
 }
 
@@ -1068,6 +1163,115 @@ bool SaveThumbHdrInfo(uint8_t** readCall, void** toFColorSrgb)
 void SaveThumbTestHdrConvert(const uint32_t* r10, uint32_t n, uint32_t* out)
 {
     ConvertR10ToSrgb(n, 1, reinterpret_cast<const uint8_t*>(r10), n * 4, out);
+}
+
+// EnqueueCopy (the read-back's vtable slot 1) uses the staging texture it has: start-up check, and the self-test
+bool SaveThumbTestReuse(const uint8_t* enqueueCopy)
+{
+    const Pattern p = ParsePattern(kReuse);
+    int n = 0;
+    for (const uint8_t* q = enqueueCopy; q < enqueueCopy + kReuseSpan; ++q) n += MatchesAt(q, p) ? 1 : 0;
+    return n == 1;
+}
+
+// Self-test of ScreenshotReadbackKeep: RecordCopy and the helper's put-away with a fake render target, texture and read-back class.
+// 0 = all passed, else a bit per failed case.
+namespace {
+int t_rbMade = 0, t_rbGone = 0, t_rbCopies = 0;
+void* t_rbLast = nullptr;
+void* t_rbVt[2];
+uint8_t t_rbDesc[0x40];
+void* t_texVt[2];
+void* t_tex[1] = {t_texVt};
+void* t_texRef = t_tex;
+void* t_rtVt[3];
+void* t_rt[1] = {t_rtVt};
+void* TestRbCtor(void* self, uint64_t)
+{
+    ++t_rbMade;
+    *static_cast<void**>(self) = t_rbVt;
+    *reinterpret_cast<void**>(static_cast<uint8_t*>(self) + kReadbackFence) = self;
+    return self;
+}
+void* TestRbDtor(void* self, uint32_t) { ++t_rbGone; return self; }
+void TestRbCopy(void* self, void*, void*, const IntVec*, uint32_t, const IntVec*)
+{
+    ++t_rbCopies;
+    t_rbLast = self;
+    *reinterpret_cast<void**>(static_cast<uint8_t*>(self) + kReadbackStaging) = self;
+}
+void** TestRtTex(void*) { return &t_texRef; }
+const uint8_t* TestDesc(void*) { return t_rbDesc; }
+void TestCmd(void*, int) {}
+void TestCmd1(void*) {}
+}  // namespace
+int SaveThumbTestReadbackKeep()
+{
+    const CtorFn ctor = g_readbackCtor;
+    void* const vt = g_readbackVtable;
+    const CmdFn exec = g_executeAndReset;
+    const CmdFn1 init = g_initContexts;
+    const bool keep = g_keepReadback.load();
+    g_readbackCtor = &TestRbCtor;
+    g_readbackVtable = t_rbVt;
+    g_executeAndReset = &TestCmd;
+    g_initContexts = &TestCmd1;
+    t_rbVt[0] = reinterpret_cast<void*>(&TestRbDtor);
+    t_rbVt[1] = reinterpret_cast<void*>(&TestRbCopy);
+    t_rtVt[2] = reinterpret_cast<void*>(&TestRtTex);
+    t_texVt[1] = reinterpret_cast<void*>(&TestDesc);
+    t_rbDesc[kDescSamples] = 1;
+    t_rbDesc[kDescDimension] = 0;
+    t_rbDesc[kDescFormat] = kPfA2B10G10R10;
+    t_rbMade = t_rbGone = t_rbCopies = 0;
+    int bad = 0;
+    const auto want = [&](int bit, bool ok) { if (!ok) bad |= 1 << bit; };
+    void* const before = g_keptReadback.exchange(nullptr);
+    // one picture: the render thread's step, then the helper's end of it; returns the read-back it used
+    const auto shot = [&](int32_t w, int32_t h, bool usable) -> void* {
+        Job j;
+        j.w = w;
+        j.h = h;
+        memcpy(t_rbDesc + kDescExtent, &w, 4);
+        memcpy(t_rbDesc + kDescExtent + 4, &h, 4);
+        void* ctx[4] = {t_rt, &j.marker, nullptr, nullptr};
+        const int32_t rect[4] = {0, 0, w, h};
+        memcpy(ctx + 2, rect, sizeof rect);
+        if (!RecordCopy(&j, ctx, nullptr)) return nullptr;
+        want(0, j.readback == t_rbLast && !g_keptReadback.load());  // in flight: not up for the taking
+        PutReadback(j.readback, w, h, usable);
+        DestroyReadback(j.oldReadback);
+        DropKeptReadback();
+        return t_rbLast;
+    };
+    g_keepReadback = false;
+    shot(64, 32, true);
+    shot(64, 32, true);
+    want(1, t_rbMade == 2 && t_rbGone == 2 && t_rbCopies == 2 && !g_keptReadback.load());  // off: one per picture, as before
+    g_keepReadback = true;
+    void* const a = shot(64, 32, true);
+    want(2, a && t_rbMade == 3 && t_rbGone == 2 && g_keptReadback.load() == a);
+    want(3, shot(64, 32, true) == a && t_rbMade == 3 && t_rbCopies == 4);  // on: the same one, copied into again
+    shot(32, 64, true);                                                     // as many pixels, another shape
+    want(4, t_rbMade == 4 && t_rbGone == 3 && g_keptReadback.load());
+    shot(32, 64, false);  // could not be mapped: not kept
+    want(5, t_rbMade == 4 && t_rbGone == 4 && !g_keptReadback.load());
+    shot(32, 64, true);
+    t_rbDesc[kDescFormat] = 10;  // another format: the game's way, the kept one stays
+    want(6, shot(32, 64, true) == nullptr);
+    want(7, t_rbMade == 5 && g_keptReadback.load());
+    g_keepReadback = false;
+    DropKeptReadback();
+    want(8, t_rbMade == 5 && t_rbGone == 5 && !g_keptReadback.load());  // switched off: nothing left, every one destroyed once
+    g_keptReadback = before;
+    g_keepReadback = keep;
+    g_readbackCtor = ctor;
+    g_readbackVtable = vt;
+    g_executeAndReset = exec;
+    g_initContexts = init;
+    s_rbMade = 0;
+    s_rbReused = 0;
+    return bad;
 }
 
 // Self-test: the delivery order of listeners marked save callback / cache (order[k] = the index of the k-th call).
@@ -1091,7 +1295,10 @@ int SaveThumbTestDeliverOrder(const bool* save, int n, int* order)
 void LogSaveThumbStats()
 {
     const uint64_t d = s_deferred.exchange(0), a = s_async.exchange(0), f = s_fallback.exchange(0), s = s_skipped.exchange(0),
-                   v = s_verified.exchange(0), m = s_mismatch.exchange(0);
+                   v = s_verified.exchange(0), m = s_mismatch.exchange(0), made = s_rbMade.exchange(0), reused = s_rbReused.exchange(0);
+    if (reused)
+        Log("[savethumb] since last report: %llu screenshots copied into kept memory, %llu made their own",
+            static_cast<unsigned long long>(reused), static_cast<unsigned long long>(made));
     if (d || s || v || m)
         Log("[savethumb] since last report: %llu thumbnails taken over (%llu copied asynchronously, %llu read the game's way on the "
             "render thread), %llu left to the game; verify: %llu identical, %llu different",

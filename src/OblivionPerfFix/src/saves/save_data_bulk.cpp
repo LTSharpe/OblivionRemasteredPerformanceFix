@@ -89,8 +89,11 @@ std::unordered_map<void*, LastSize> g_lastSize;  // save-data object -> its byte
 constexpr size_t kMaxObjects = 1024;             // bound: more distinct objects than this in two saves -> start again
 uint32_t g_save = 0;
 uint64_t g_lastCall = 0;
-// per-save counters (game thread), reported by the stats tick
+// per-save counters (game thread), reported by the stats tick; counted only with the timers on (Counting(), #84: the public
+// build never reports them), except verify's (lab, mode 2)
 std::atomic<uint64_t> s_objects{0}, s_bytes{0}, s_ticks{0}, s_reserved{0}, s_hits{0}, s_misses{0}, s_verified{0}, s_different{0};
+
+bool Counting() { return g_timers.load(std::memory_order_relaxed); }
 
 uint64_t Ticks()
 {
@@ -124,7 +127,7 @@ void* NameWriterHook(void* ar, const uint64_t* name)
     if (it != g_names.end()) {
         const auto ser = reinterpret_cast<ArSerializeFn>((*reinterpret_cast<void***>(w))[kSerializeSlot]);
         ser(w, g_pool.data() + it->second.at, it->second.len);
-        s_hits.fetch_add(1, std::memory_order_relaxed);
+        if (Counting()) s_hits.fetch_add(1, std::memory_order_relaxed);
         return ar;
     }
     const int64_t off0 = WriterOffset(w);
@@ -137,7 +140,7 @@ void* NameWriterHook(void* ar, const uint64_t* name)
         g_pool.insert(g_pool.end(), a->data + off0, a->data + off1);
         g_names.emplace(*name, NameBytes{at, static_cast<uint32_t>(off1 - off0)});
     }
-    s_misses.fetch_add(1, std::memory_order_relaxed);
+    if (Counting()) s_misses.fetch_add(1, std::memory_order_relaxed);
     return r;
 }
 
@@ -147,7 +150,7 @@ void RunFix(void* obj, void* proxy, uint8_t* w)
     const auto last = g_lastSize.find(obj);
     if (last != g_lastSize.end() && a->max < last->second.bytes && last->second.bytes > 0) {
         g_resizeTo(a, last->second.bytes, a->max);
-        s_reserved.fetch_add(1, std::memory_order_relaxed);
+        if (Counting()) s_reserved.fetch_add(1, std::memory_order_relaxed);
     }
     t_proxy = proxy;
     t_memo = 1;
@@ -184,10 +187,12 @@ void SerializeThunk(void* obj, void* proxy)
     }
         RunFix(obj, proxy, w);
     g_lastSize[obj] = LastSize{a->num, g_save};
-    g_lastCall = Ticks();
-    s_objects.fetch_add(1, std::memory_order_relaxed);
-    s_bytes.fetch_add(static_cast<uint64_t>(a->num), std::memory_order_relaxed);
-    s_ticks.fetch_add(g_lastCall - t0, std::memory_order_relaxed);
+    g_lastCall = Ticks();  // the save boundary (a new save after a second without a call): always
+    if (Counting()) {
+        s_objects.fetch_add(1, std::memory_order_relaxed);
+        s_bytes.fetch_add(static_cast<uint64_t>(a->num), std::memory_order_relaxed);
+        s_ticks.fetch_add(g_lastCall - t0, std::memory_order_relaxed);
+    }
 }
 
 bool Fail(const char* why)
@@ -275,7 +280,7 @@ void LogSaveDataBulkStats()
 {
     const uint64_t n = s_objects.exchange(0), b = s_bytes.exchange(0), t = s_ticks.exchange(0), r = s_reserved.exchange(0),
                    h = s_hits.exchange(0), m = s_misses.exchange(0), v = s_verified.exchange(0), d = s_different.exchange(0);
-    if (!n) return;
+    if (!n && !v && !d) return;  // timers off: only verify counts (lab)
     if (g_timers.load(std::memory_order_relaxed) || d)
         Log("[savedata] since last report: %llu save-data objects written (%llu bytes, %.1f ms on the game thread), %llu arrays reserved, "
             "FNames %llu reused / %llu converted; verify %llu identical, %llu different; SaveDataBulk %d",
@@ -298,7 +303,9 @@ void SaveDataBulkTestSetup(void* writerVtable, void* nameOrig, void* resizeTo)
     g_broken = false;
     g_thread = 0;
     g_lastCall = 0;
+    g_timers = writerVtable != nullptr;  // counting on for the checks that read the counters (SaveDataBulkTestPeek)
 }
+void SaveDataBulkTestTimers(bool on) { g_timers = on; }
 void SaveDataBulkTestCall(void* obj, void* proxy, int mode)
 {
     g_mode = mode;

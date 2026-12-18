@@ -26,10 +26,11 @@ static bool FakeOrig(const void*, const void*)
     return g_origAnswer;
 }
 static void* FakeWeakGet(const void* weak) { return *static_cast<void* const*>(weak); }
+static bool FakeNear(const void*) { return true; }
 
 struct Fakes {
     uint64_t next = 2;
-    uint64_t blockWords[64] = {}, poolWords[8] = {}, clsWords[10][9] = {}, objWords[8][0x80] = {}, listWords[3 * 0x1E] = {};
+    uint64_t blockWords[64] = {}, poolWords[8] = {}, clsWords[10][9] = {}, objWords[12][0x80] = {}, listWords[3 * 0x1E] = {};
     uint64_t ownerWords[0x70] = {}, moverWords[0x92] = {}, compWords[0xC0] = {};
     uint8_t* const block = reinterpret_cast<uint8_t*>(blockWords);
     uint8_t* const pool = reinterpret_cast<uint8_t*>(poolWords);
@@ -72,6 +73,24 @@ inline void Run(const opf::GameModule& game)
         Check(d.gravity == game.base + 0x357B490 && d.bounds && game.text.Contains(d.bounds),
               "drywater: discovery: GetGravityZ exe+0x357B490 0x18 bytes before every slot, UpdateBounds' store at +0x108 found");
         Check(d.walkable == game.base + 0x2FD4051, "drywater: discovery: the walkable-floor test on +0x428 at exe+0x2FD4051");
+        Check(d.nearFn == game.base + 0x47F4C90 && d.deepFn == game.base + 0x47F4DF0 && d.surfaceRet == game.base + 0x497F0A6 &&
+                  d.numFootSlots == 2 && *d.firstFootSlot == d.nearFn,
+              "drywater: discovery: footsteps: +0xC80 exe+0x47F4C90 in 2 vtable slots, +0xC70 exe+0x47F4DF0 two before, the "
+              "surface picker's call returns to exe+0x497F0A6");
+        // one changed byte in +0xC80 (`cmp byte [rbx+113Ch],0` -> 113Dh): the footsteps part is not found, the rest is
+        {
+            uint8_t* const at = d.nearFn + 0x18;
+            const uint8_t orig[1] = {at[0]}, changed[1] = {0x3D};
+            if (at[0] == 0x3C && WriteCode(at, changed)) {
+                WaterVolumeDryGroundInfo y{};
+                const bool found = WaterVolumeDryGroundDiscover(game, &y);
+                WriteCode(at, orig);
+                Check(found && y.fn == d.fn && y.numFootSlots == 0 && !y.footHook,
+                      "drywater: footsteps: a changed byte in +0xC80: the footsteps part is not found, the volume part is");
+            } else {
+                Check(false, "drywater: test set-up, one byte of +0xC80 changed");
+            }
+        }
         // a stray .rdata qword with the inside test, not in a physics volume's block: refused, nothing written
         void** stray = nullptr;
         for (auto** p = reinterpret_cast<void**>(game.rdata.begin) + 8; reinterpret_cast<uint8_t*>(p + 1) <= game.rdata.end; ++p) {
@@ -127,8 +146,29 @@ inline void Run(const opf::GameModule& game)
                   "drywater: a changed byte in the inside test: not installed, nothing written, one log line");
         }
     }
+    // a stray .rdata copy of +0xC80 without +0xC70 two slots before it: the volume part installs, the footsteps part does not
+    void** strayFoot = nullptr;
+    if (discovered) {
+        for (auto** p = reinterpret_cast<void**>(game.rdata.begin) + 8; reinterpret_cast<uint8_t*>(p + 1) <= game.rdata.end; ++p) {
+            if (*p == nullptr && p[-2] == nullptr) { strayFoot = p; break; }
+        }
+        if (!strayFoot || !WritePointer(strayFoot, d.nearFn)) {
+            strayFoot = nullptr;
+            Check(false, "drywater: test set-up, a free .rdata qword for the stray +0xC80 slot");
+        }
+    }
     const bool installed = InstallWaterVolumeDryGroundFix();
     if (!Installed(installed, "WaterVolumeDryGroundFix (dry ground inside a water volume)")) return;
+    if (strayFoot) {
+        WaterVolumeDryGroundInfo y{};
+        WaterVolumeDryGroundState(&y, nullptr);
+        Check(y.numFootSlots == 0 && *d.firstFootSlot == d.nearFn &&
+                  LogContains("[drywater] a vtable slot that holds +0xC80 does not have +0xC70 two slots before it: the footstep "
+                              "part of WaterVolumeDryGroundFix not installed"),
+              "drywater: footsteps: a stray .rdata copy of +0xC80: the volume part installed, the footsteps part not, one log line");
+        WritePointer(strayFoot, nullptr);
+        Check(InstallWaterVolumeDryGroundFix(), "drywater: footsteps: the install again once the stray copy is gone");
+    }
     uint64_t dry = 0, dryLow = 0;
     Check(WaterVolumeDryGroundState(&x, &dry, &dryLow) && x.numSlots == d.numSlots && x.fn == d.fn && x.walkable == d.walkable &&
               dry == 0 && dryLow == 0,
@@ -140,6 +180,13 @@ inline void Run(const opf::GameModule& game)
             if (*p == d.fn) ++left;
         }
         Check(hooked == d.numSlots && left == 0, "drywater: every slot that held the inside test holds the hook");
+        int footHooked = 0, footLeft = 0;
+        for (auto** p = reinterpret_cast<void**>(game.rdata.begin); reinterpret_cast<uint8_t*>(p + 1) <= game.rdata.end; ++p) {
+            if (*p == x.footHook) ++footHooked;
+            if (*p == d.nearFn) ++footLeft;
+        }
+        Check(x.numFootSlots == 2 && footHooked == 2 && footLeft == 0 && x.surfaceRet == d.surfaceRet,
+              "drywater: footsteps: both +0xC80 slots hold the footsteps hook");
     }
     Check(InstallWaterVolumeDryGroundFix(), "drywater: second installation finds the fix in place");
 
@@ -365,6 +412,96 @@ inline void Run(const opf::GameModule& game)
     capsule(-1.0);
     Check(call(), "drywater: band: switched off: the game's answer");
     SetWaterVolumeDryGroundFix(true);
+
+    // footsteps (s122step): +0xC80's "yes" for the surface picker; the volume's class is PhysicsVolume, its root the brush
+    uint8_t* const cVolume = f.Class(9, "PhysicsVolume", cActor);
+    Fakes::Set(volume, 0x10, cVolume);
+    Fakes::Set(brush, 0xA8, volume);
+    call();  // the fakes (weak getter, name pool) in place
+    const auto foot = [&](bool in = true, const void* ret = nullptr) { return WaterVolumeDryGroundFootTestCall(mover, in, ret); };
+    const auto footCount = [] {
+        WaterVolumeDryGroundInfo i{};
+        WaterVolumeDryGroundState(&i, nullptr);
+        return i.dryFoot;
+    };
+    top(5000.0, 4000.0);  // inland top 9000, the feet in it, the centre out of it
+    walk(1, 3, 8950.0);
+    capsule(8950.0);
+    list({brush, other});
+    mover[0x122C] = 0;
+    volume[0x2DC] = 3;  // water, acts on contact (as the Skingrad road's box and the sea)
+    const uint64_t foot0 = footCount();
+    Check(!foot() && footCount() == foot0 + 1,
+          "drywater: footsteps: feet in a dry box (in its overlap list, no water body), not in water for the game: the ground's surface, counted");
+    Check(!foot(false) && footCount() == foot0 + 1, "drywater: footsteps: +0xC80 says no: passed on, not counted");
+    Check(foot(true, reinterpret_cast<const void*>(&FakeNear)) && footCount() == foot0 + 1,
+          "drywater: footsteps: another caller of +0xC80 (the jump test, Blueprint): the game's answer");
+    Check(WaterVolumeDryGroundFootHookCall(reinterpret_cast<void*>(&FakeNear), mover) && footCount() == foot0 + 1,
+          "drywater: footsteps: the hook called from elsewhere than the surface picker: the game's answer");
+    mover[0x122C] = 1;
+    Check(foot(), "drywater: footsteps: in a water volume for the game (+0x122C): the game's answer");
+    mover[0x122C] = 0;
+    list({brush, lakeComp});
+    Check(foot(), "drywater: footsteps: a water body's component in the overlap list (wading at a lake's edge): the game's answer");
+    list({other});
+    Check(foot(), "drywater: footsteps: no water volume in the overlap list (above water): the game's answer");
+    list({});
+    Check(foot(), "drywater: footsteps: empty overlap list: the game's answer");
+    list({brush});
+    volume[0x2DC] = 2;
+    Check(foot(), "drywater: footsteps: the volume is not water: the game's answer");
+    volume[0x2DC] = 1;
+    Check(foot(), "drywater: footsteps: a dry water volume that does not act on contact (feet-only overlap never judged by 2.0.1): "
+                  "the game's answer");
+    volume[0x2DC] = 3;
+    Fakes::Set(volume, 0x10, cActor);
+    Check(foot(), "drywater: footsteps: the overlapped component's owner is not a physics volume: the game's answer");
+    Fakes::Set(volume, 0x10, cVolume);
+    Fakes::Set(volume, 0x1A0, other);
+    Check(foot(), "drywater: footsteps: the overlapped component is not the volume's root: the game's answer");
+    Fakes::Set(volume, 0x1A0, brush);
+    memcpy(world + 0x18, &town, 4);
+    Check(foot(), "drywater: footsteps: a water volume of another world: the game's answer");
+    memcpy(world + 0x18, &tamriel, 4);
+    Fakes::Set(mover, 0xB8, other);
+    Check(foot(), "drywater: footsteps: the movement component updates another component: the game's answer");
+    Fakes::Set(mover, 0xB8, comp);
+    Fakes::Set(owner, 0x10, cActor);
+    Check(foot(), "drywater: footsteps: the owner is not a Character: the game's answer");
+    Fakes::Set(owner, 0x10, cHorse);
+    SetWaterVolumeDryGroundFix(false);
+    Check(foot(), "drywater: footsteps: switched off: the game's answer");
+    SetWaterVolumeDryGroundFix(true);
+    Check(!foot() && footCount() == foot0 + 2, "drywater: footsteps: dry box again: the ground's surface");
+    // two water volumes, one of them water for the character (here: of another world): the game's answer (s122stepfix)
+    {
+        uint8_t *volume2 = f.Obj(8), *brush2 = f.Obj(9), *level2 = f.Obj(10), *world2 = f.Obj(11);
+        memcpy(world2 + 0x18, &town, 4);
+        Fakes::Set(level2, 0x20, world2);
+        Fakes::Set(volume2, 0x20, level2);
+        Fakes::Set(volume2, 0x10, cVolume);
+        Fakes::Set(volume2, 0x1A0, brush2);
+        Fakes::Set(brush2, 0xA8, volume2);
+        volume2[0x2DC] = 3;
+        list({brush, brush2});
+        Check(foot() && footCount() == foot0 + 2,
+              "drywater: footsteps: one of two water volumes is water for the capsule: the game's answer");
+        list({brush2, brush});
+        Check(foot() && footCount() == foot0 + 2,
+              "drywater: footsteps: one of two water volumes is water for the capsule (listed first): the game's answer");
+        list({brush});
+    }
+    // the sea's volume: walking with the feet less than 2 uu in it is dry; deeper is water
+    top(-5850.0, 5850.0);
+    walk(1, 3, -3.0);
+    capsule(-1.0);
+    Check(!foot() && footCount() == foot0 + 3, "drywater: footsteps: 1 uu of the feet in the sea's volume, walking: the ground's surface");
+    walk(1, 3, -6.0);
+    capsule(-5.0);
+    Check(foot() && footCount() == foot0 + 3, "drywater: footsteps: 5 uu in the sea's volume (shallow water): the game's answer");
+    walk(3, 0, 0.0);
+    capsule(-1.0);
+    Check(foot(), "drywater: footsteps: falling with 1 uu in the sea's volume: the game's answer");
 }
 
 }  // namespace drywater

@@ -166,6 +166,116 @@ static void GpuShotRun(const GameModule& game)
         if (!why && game.timeDateStamp == 0xF19077A4u)
             Check(s.copyTexture - game.base == 0x254BF50 && s.handler - game.base == 0x4924EF0 && s.service - game.base == 0x48C2AF0,
                   "GpuMenuShot: build 19115871's RHICopyTexture exe+0x254BF50, handler exe+0x4924EF0, service exe+0x48C2AF0");
+        // GpuMenuShotSpare (menushotspare): the handler builds the image view it passes to CreateTexture2DFromImage as the spare's
+        // call assumes (SizeX = w, SizeY = h, 1 slice, BGRA8, sRGB, RawData at +0x10), and the spare's logic works on a fake GUObjectArray.
+        if (!why) Check(GpuMenuShotViewBuildFound(s.handler), "GpuMenuShotSpare: the handler's image view is built as the spare's call assumes");
+        {
+            const int bad = GpuMenuShotSpareTestLogic();
+            Check(bad == 0, "GpuMenuShotSpare: rooting, liveness, hand-out and make rules (estimate ageing included) on a fake GUObjectArray");
+            if (bad) printf("    spare logic failed bits: 0x%X\n", bad);
+        }
+        {   // spareup2 review S3-4: the upload pool behind the loading screen, decided frame by frame (UpScreenStep)
+            const int bad = GpuMenuShotUpScreenTest();
+            Check(bad == 0, "GpuMenuShotSpareUploadAhead (spareup2): behind the loading screen, an interior entry requests once its use fell "
+                            "and settled, an exit (rising, or under 1.5 GB below its highest) never does, nothing after the 350 ms window "
+                            "or the fade-in, the watch gives it back when the use climbs back, a new screen starts over; firstbuild2: one check for the "
+                            "spare's pool and GpuMenuShotBuffersAhead's pair together, the watch ends 5 s after the request with the area flag stuck (11 cases)");
+            if (bad) printf("    behind-the-screen decision failed bits: 0x%X\n", bad);
+        }
+        {   // maptouch3: the service's picture, made on the helper and taken over on the game thread
+            const int bad = GpuMenuShotDeliveryTest();
+            Check(bad == 0, "GpuMenuShot: the service's picture is copied off the game thread, taken over or given back (15 cases)");
+            if (bad) printf("    delivery failed bits: 0x%X\n", bad);
+        }
+        {   // GpuMenuShotProbeAhead (mapbuild13, L1): the probe-ahead rule
+            GpuMenuShotProbeAheadView v;
+            v.keyOn = v.installed = true;
+            v.mode = 1;
+            v.setup = 0;
+            v.svcIdle = v.jobsIdle = true;
+            v.sinceLastMs = 1e9;
+            v.playSeen = true;
+            int bad = 0;
+            if (GpuMenuShotProbeAheadRule(v) != nullptr) bad |= 1;           // unknown format, never probed: go
+            GpuMenuShotProbeAheadView w = v;
+            w.keyOn = false;
+            if (!GpuMenuShotProbeAheadRule(w)) bad |= 2;                      // key off
+            w = v; w.mode = 0;
+            if (!GpuMenuShotProbeAheadRule(w)) bad |= 4;                      // GpuMenuShot 0
+            w = v; w.setup = -1;
+            if (!GpuMenuShotProbeAheadRule(w)) bad |= 8;                      // gh54 setup not decided
+            w = v; w.setup = 1;
+            if (!GpuMenuShotProbeAheadRule(w)) bad |= 16;                     // gh54: not on this setup (Intel, layer)
+            w = v; w.inTakeover = true;
+            if (!GpuMenuShotProbeAheadRule(w)) bad |= 32;                     // inside a takeover
+            w = v; w.svcIdle = false;
+            if (!GpuMenuShotProbeAheadRule(w)) bad |= 64;                     // service picture in flight
+            w = v; w.jobsIdle = false;
+            if (!GpuMenuShotProbeAheadRule(w)) bad |= 128;                    // job in flight
+            w = v; w.sinceLastMs = 100;
+            if (!GpuMenuShotProbeAheadRule(w)) bad |= 256;                    // under 250 ms since the last probe
+            w = v; w.formatKnown = true; w.sinceLastMs = 1000;
+            if (!GpuMenuShotProbeAheadRule(w)) bad |= 512;                    // known: every 2 s only
+            w.wanted = true;
+            if (GpuMenuShotProbeAheadRule(w)) bad |= 1024;                    // known but a decline asked for a probe: go
+            w = v; w.formatKnown = true; w.sinceLastMs = 2500;
+            if (GpuMenuShotProbeAheadRule(w)) bad |= 2048;                    // known, 2.5 s: the periodic re-probe
+            w = v; w.playSeen = false;
+            if (!GpuMenuShotProbeAheadRule(w)) bad |= 4096;                   // before the first loading screen ended (review S2-1)
+            Check(bad == 0, "GpuMenuShotProbeAhead: probe rule (key, GpuMenuShot mode, first loading screen ended, gh54 setup gate, nothing in flight, 250 ms / 2 s rate)");
+            if (bad) printf("    probe-ahead rule failed bits: 0x%X\n", bad);
+        }
+        {  // GpuMenuShotBuffersAhead (firstbuild 2026-12-17): the rule
+            GpuMenuShotBuffersAheadView v;
+            v.keyOn = v.installed = v.loading = true;
+            v.mode = 1, v.setup = -1, v.format = 18, v.w = 3840, v.h = 2160, v.vram = 1;
+            int bad = 0, act = -1;
+            if (GpuMenuShotBuffersAheadRule(v, &act) || act != 4) bad |= 1;                    // all fine, setup undecided: make
+            GpuMenuShotBuffersAheadView w = v; w.keyOn = false;
+            if (!GpuMenuShotBuffersAheadRule(w, &act) || act != 0) bad |= 2;                   // key off
+            w = v; w.loading = false;
+            if (!GpuMenuShotBuffersAheadRule(w, &act) || act != 0) bad |= 4;                   // not behind a loading screen
+            w = v; w.relief = true;
+            if (!GpuMenuShotBuffersAheadRule(w, &act) || act != 0) bad |= 8;                   // relief: none made
+            w = v; w.setup = 1;
+            if (!GpuMenuShotBuffersAheadRule(w, &act) || act != 0) bad |= 16;                  // gh54: not on this setup
+            w = v; w.inFlight = true;
+            if (!GpuMenuShotBuffersAheadRule(w, &act) || act != 0) bad |= 32;                  // ours in flight
+            w = v; w.format = -1;
+            if (GpuMenuShotBuffersAheadRule(w, &act) || act != 2) bad |= 64;                   // not seen: probe
+            w = v; w.format = 2;
+            if (!GpuMenuShotBuffersAheadRule(w, &act) || act != 0) bad |= 128;                 // another format
+            w = v; w.vram = -1;
+            if (GpuMenuShotBuffersAheadRule(w, &act) || act != 3) bad |= 256;                  // memory not read yet
+            w = v; w.vram = 0;
+            if (!GpuMenuShotBuffersAheadRule(w, &act) || act != 0) bad |= 512;                 // near the budget
+            w = v; w.haveBuffers = true;
+            if (!GpuMenuShotBuffersAheadRule(w, &act) || act != 0) bad |= 1024;                // made already (by a menu)
+            w = v; w.made = true;
+            if (!GpuMenuShotBuffersAheadRule(w, &act) || act != 0) bad |= 2048;                // made ahead, all fine: kept
+            w.relief = true;
+            if (!GpuMenuShotBuffersAheadRule(w, &act) || act != 1) bad |= 4096;                // ... relief: given back
+            w.relief = false, w.setup = 1;
+            if (!GpuMenuShotBuffersAheadRule(w, &act) || act != 1) bad |= 8192;                // ... not on this setup: given back
+            w.setup = 0, w.keyOn = false;
+            if (!GpuMenuShotBuffersAheadRule(w, &act) || act != 1) bad |= 16384;               // ... key off: given back
+            w.keyOn = true, w.mode = 0;
+            if (!GpuMenuShotBuffersAheadRule(w, &act) || act != 1) bad |= 65536;               // ... GpuMenuShot off: given back (review3 S3-2)
+            w = v; w.sinceTryMs = 100;
+            if (!GpuMenuShotBuffersAheadRule(w, &act) || act != 0) bad |= 32768;               // 250 ms between tries
+            w = v; w.loadPeak = true;
+            if (GpuMenuShotBuffersAheadRule(w, &act) || act != 4) bad |= 0x20000;              // T5: LoadPeakKeepsBack's episode: still made
+            w = v; w.made = true, w.loadPeak = true;
+            if (!GpuMenuShotBuffersAheadRule(w, &act) || act != 0) bad |= 0x40000;             // ... made on this screen: kept
+            w.laterScreen = true;
+            if (!GpuMenuShotBuffersAheadRule(w, &act) || act != 1) bad |= 0x80000;             // ... behind a later screen: given back
+            w = v; w.made = true, w.laterScreen = true, w.laterScreenMs = 100;
+            if (!GpuMenuShotBuffersAheadRule(w, &act) || act != 0) bad |= 0x100000;            // review4 S3-7: a later screen 100 ms up: kept
+            w.laterScreenMs = 250;
+            if (!GpuMenuShotBuffersAheadRule(w, &act) || act != 1) bad |= 0x200000;            // ... 200 ms up: given back before its arrival peak
+            Check(bad == 0, "GpuMenuShotBuffersAhead: rule (behind a loading screen only, probe first, the arrival rule's allowance, LoadPeakKeepsBack's episode no block, relief / later screen's LoadPeakKeepsBack / any later screen 200 ms up (review4 S3-7) / setup / key / GpuMenuShot off give back)");
+            if (bad) printf("    buffers-ahead rule failed bits: 0x%X\n", bad);
+        }
         // Leftover save-thumbnail bindings (shot130q): the save's callback (removes itself from the engine delegate the
         // service binds to) and the save function's idle check, by pattern.
         if (!why) {

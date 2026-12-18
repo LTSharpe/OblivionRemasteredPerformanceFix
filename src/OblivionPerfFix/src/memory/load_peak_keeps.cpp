@@ -42,6 +42,7 @@
 namespace opf {
 namespace {
 std::atomic<int> g_loadingNow{-1};
+std::atomic<uint64_t> g_loadingSince{0};  // spareup2: QPC of the game-thread frame the loading state turned 1 (0 = not 1 now)
 std::atomic<bool> g_loadingWanted{false};
 std::atomic<bool> g_handBackGate{false};
 std::atomic<bool> g_near{false};     // the last tick: video memory (now or the 60-s peak) within the margin of the budget
@@ -73,12 +74,21 @@ void LoadingStateFrame(bool travelPending)
 {
     if (!g_loadingWanted.load(std::memory_order_relaxed)) {
         if (g_loadingNow.load(std::memory_order_relaxed) != -1) g_loadingNow.store(-1, std::memory_order_relaxed);
+        g_loadingSince.store(0, std::memory_order_relaxed);  // spareup2 review S3-2: not tracked = no screen known to be up
         return;
     }
     int32_t named = -1, mode = -1;
     const bool known = ReadMenuFreeze(&named, &mode);
-    g_loadingNow.store(LoadingStateOf(named, mode, travelPending, known), std::memory_order_relaxed);
+    const int now = LoadingStateOf(named, mode, travelPending, known);
+    if (now == 1 && g_loadingNow.load(std::memory_order_relaxed) != 1) {
+        LARGE_INTEGER q;
+        QueryPerformanceCounter(&q);
+        g_loadingSince.store(static_cast<uint64_t>(q.QuadPart), std::memory_order_relaxed);
+    } else if (now != 1) g_loadingSince.store(0, std::memory_order_relaxed);
+    g_loadingNow.store(now, std::memory_order_relaxed);
 }
+
+uint64_t LoadingScreenSince() { return g_loadingSince.load(std::memory_order_relaxed); }
 
 int LoadingScreenNow() { return g_loadingNow.load(std::memory_order_relaxed); }
 

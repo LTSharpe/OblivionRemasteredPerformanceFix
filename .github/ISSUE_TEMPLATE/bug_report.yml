@@ -80,4 +80,4 @@ body:
     id: crash
     attributes:
       label: Crash details (if it crashed)
-      description: The error message. For crashes and hangs please use the "Crash or hang" form (run `OblivionPerfFix-CollectReport.bat`; it makes the zip to attach).
+      description: The error message. For crashes and hangs please use the "Crash or hang" form (the optional report tool, `OblivionPerfFix-<version>-ReportTool.zip`, makes the zip to attach).

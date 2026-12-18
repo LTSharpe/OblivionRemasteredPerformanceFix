@@ -430,6 +430,7 @@ struct State {
     uint64_t S = 0, E = 0;   // RunSession(-1) calls, end commands executed
     bool allowDefer = false; // this frame: enabled, guards passed
     bool inMainRun = false;  // inside our RunSession(-1)
+    bool inFrameLoop = false;  // inside FrameRun's RunSession(-1) loop (a deferral there is counted, not taken for an end)
     bool inFrame = false;    // between our pre-tick run and the post-tick end
     bool deferredNow = false;
     bool aheadDeferred = false;  // CreateAhead: a command was deferred since the last frame end
@@ -2497,6 +2498,9 @@ void EndFrameStats()
             static_cast<unsigned long long>(PairLag()), static_cast<unsigned long long>(FifoAge()),
             g.frameFlags & 1 ? ", drained" : "", g.frameFlags & 2 ? ", lag bound" : "", g.frameFlags & 4 ? ", near/seen units" : "",
             g.frameFlags & 8 ? ", a level flow waits" : "");
+    MenuPrebuildFrameEnd();           // MenuPrebuildLoad (S-051 P2): builds behind loading screens, lets go of handed-out trees
+    MenuPageAheadFrameEnd();          // MenuPageAhead (S-051 stage 2): spare pages made behind loading screens
+    CaptureShadowPoolFrameEnd();      // CaptureShadowPoolKeep (S-051): a kept shadow texture no world view came back for
     MapPopupSpreadFrameEnd(g.frame);  // MapPopupSpread (public 1.3.0): safety flush at the next frame start (counted late)
     s.frames.fetch_add(1, std::memory_order_relaxed);
     AtomicMax(s.maxUnitsPerFrame, static_cast<uint64_t>(g.units));
@@ -2548,6 +2552,8 @@ std::atomic<int> g_capSkipBits{0};    // live: 1 GC pass due, 2 cell removal goi
 std::atomic<int> g_capSkipMaxUs{8000};
 std::atomic<int> g_capSkipAddBack{1};  // lab CapSleepSkipAddBack (public: always 1): 1 the cut goes back into the delta, 0 not
 bool g_capSkipInstalled = false;
+std::atomic<uint64_t> g_lastCapSleepUs{0};  // the cap's last wait (MaxTickRateHook), for NpcPacingLastSleepUs
+std::atomic<uint64_t> g_lastCapEndUs{0};    // when it ended (NowUs), for NpcPacingSinceCapEndUs (mapbuild13fix, review S2-2)
 double g_capSkipCutS = 0;             // game thread: > 0 for the next GetMaxTickRate call inside the cap's function only
 double g_capDeltaAddS = 0;            // game thread: the wait that call cut (the engine's WaitTime minus the shortened one)
 uint64_t g_capSkipLastFrame = 0;
@@ -2568,13 +2574,21 @@ struct CapSkipStats {
 int g_capSkipLines = 0;
 double g_capLabAdded = 0, g_capLabDelta = 0;  // lab line: the last cut frame's restored part and its delta time
 
+bool g_capNoWait = false;             // game thread: MenuCloseCapSkip, the next GetMaxTickRate call inside the cap's function answers "no limit"
+
 // UpdateTimeAndHandleMaxTickRate's GetMaxTickRate call (game thread; the patched call site).
 float CapRateHook(void* engine, float delta, bool allowSmoothing)
 {
     void* const* const vt = *static_cast<void* const* const*>(engine);
     const float rate = reinterpret_cast<GetMaxTickRateFn>(vt[g.getMaxTickRateSlot / 8])(engine, delta, allowSmoothing);
     const double cut = g_capSkipCutS;
+    const bool noWait = g_capNoWait;
     g_capSkipCutS = 0;
+    g_capNoWait = false;
+    if (noWait && rate > 1.0f && rate < 1000.0f) {  // no wait, and nothing for CapSkipRestoreDelta: the engine's own step is right
+        g_capDeltaAddS = 0;
+        return 0.0f;
+    }
     if (cut <= 0 || !(rate > 1.0f && rate < 1000.0f)) return rate;
     cs.calls.fetch_add(1, std::memory_order_relaxed);
     const double period = 1.0 / static_cast<double>(rate) - cut;
@@ -2658,19 +2672,137 @@ void CapSkipDecide(uint64_t entryUs)
     cs.cutUs.fetch_add(static_cast<uint64_t>(cut), std::memory_order_relaxed);
 }
 
-void MaxTickRateHook(void* engine)
+// MenuCloseCapSkip (worker menuclosecap 2026-12-16; S-039, S-108; findings mapclosecause, mapclosecause2): the cap's last wait
+// before a closing menu gives the world back is left out. At a menu's close the picture shown steps from ~11 ms old (a menu
+// frame, quickly drawn) to 30-47 ms old (the world), all between two presents; right before that step the game still waits out
+// the cap (10-11 ms at 60 fps). Without that one wait the world's first frame starts, and is shown, that much earlier.
+// Trigger: the old engine's close message (its four handlers, counted by menu_gpu_warm.cpp's entry stubs: the player menu with
+// all its pages, the pause menu, a container / barter, a book). It comes at the end of the fade-out, whatever key or button
+// closed the menu. Seen at this point in the last menu frame in over 90 % of the recorded closes, one frame earlier in the
+// others: so at most kMenuCapCuts waits per message, the second only if the menu is still up one frame later; and never more
+// than kMenuCapCuts in kMenuCapWindowUs, whatever sends messages.
+// Time: nothing is given back (unlike CapSleepSkip). The engine's step is the real time since the last frame's start
+// (UE 5.3, UpdateTimeAndHandleMaxTickRate: DeltaTime = CurrentTime - LastRealTime, LastRealTime = the frame's real start), so the
+// wait left out is also left out of the real time: the first world step is shorter by it, every later step is as before, and the
+// steps add up to the real time, with or without the wait. The world can be up to ~10 ms further than in the stock game, never
+// beyond real time. The old engine takes its own step from GetTickCount and sees the same real time. If the old engine has the world not ready yet, the pairing waits for it as ever. A message
+// not followed by the world (the map closing into fast travel, a load from the pause menu, a barter closing back into its
+// conversation, a menu opened again at once) costs up to two menu frames their wait, no more.
+constexpr int kMenuCapCuts = 2;
+constexpr uint64_t kMenuCapWindowUs = 250000;
+struct MenuCap {  // game thread
+    uint64_t seen = 0;
+    int left = 0;         // waits that may still be left out for the last message
+    bool check = false;   // the frame running now started without its wait: did it bring the world?
+    bool cut = false;     // the wait below is ours (MaxTickRateHook -> CapAfterEngine)
+    double waitUs = 0;
+    int trace = 0;        // lab: frames still to log
+    uint64_t cutAt[kMenuCapCuts] = {};  // when the last waits were left out, oldest first (us; 0 = none)
+} mc;
+struct MenuCapStats {
+    std::atomic<uint64_t> messages{}, inPlay{}, cuts{}, second{}, world{}, still{}, shortWait{}, noCap{}, travel{}, cutUs{}, limited{};
+} mcStats;
+std::atomic<int> g_menuCapOn{0};
+bool g_menuCapInstalled = false;
+
+// The rules, without the game: `messages` the close messages so far, `menu` a menu holds the world now (asked only when needed),
+// `waitUs` what is left of the cap's wait (<= 0: none or no cap), `travel` a door / fast travel / load is pending, `nowUs` the clock.
+// -> the wait to leave out (us; 0 = the game's wait).
+double MenuCapStep(uint64_t messages, bool on, bool (*menu)(), double waitUs, bool capped, bool travel, uint64_t nowUs)
 {
-    LedgerSleepBegin();  // HitchLedger: the cap's sleep starts (no-op unless recording, game thread only)
-    const uint64_t t0 = NowUs();
-    if (g_capSkipInstalled && OnGameThread()) CapSkipDecide(t0);  // CapSleepSkip: the wait below may be shortened (one call)
-    g.origMaxTick(engine);
-    g_capSkipCutS = 0;  // used by the engine's GetMaxTickRate call or not: never carried to another call
+    const bool fresh = messages != mc.seen;
+    mc.seen = messages;  // also while off, uncapped or in play: an old message never cuts a later wait
+    if (!fresh && !mc.left && !mc.check) return 0;
+    const bool up = menu();
+    if (mc.check) {
+        mc.check = false;
+        (up ? mcStats.still : mcStats.world).fetch_add(1, std::memory_order_relaxed);
+    }
+    if (fresh) {
+        mcStats.messages.fetch_add(1, std::memory_order_relaxed);
+        if (!up) mcStats.inPlay.fetch_add(1, std::memory_order_relaxed);
+        mc.left = kMenuCapCuts;
+    }
+    if (!up || !on) mc.left = 0;  // the world (or a loading screen) is back: its waits are the game's
+    if (!mc.left) return 0;
+    const bool second = mc.left < kMenuCapCuts;
+    --mc.left;
+    if (travel) { mcStats.travel.fetch_add(1, std::memory_order_relaxed); mc.left = 0; return 0; }
+    if (!capped) { mcStats.noCap.fetch_add(1, std::memory_order_relaxed); return 0; }
+    if (waitUs < 1000.0) { mcStats.shortWait.fetch_add(1, std::memory_order_relaxed); return 0; }
+    if (mc.cutAt[0] && nowUs - mc.cutAt[0] < kMenuCapWindowUs) { mcStats.limited.fetch_add(1, std::memory_order_relaxed); return 0; }
+    for (int i = 1; i < kMenuCapCuts; ++i) mc.cutAt[i - 1] = mc.cutAt[i];
+    mc.cutAt[kMenuCapCuts - 1] = nowUs;
+    mcStats.cuts.fetch_add(1, std::memory_order_relaxed);
+    if (second) mcStats.second.fetch_add(1, std::memory_order_relaxed);
+    mcStats.cutUs.fetch_add(static_cast<uint64_t>(waitUs), std::memory_order_relaxed);
+    mc.check = true;
+    return waitUs;
+}
+
+bool MenuHoldsWorld()
+{
+    int32_t named = 0, mode = 0;
+    return ReadMenuFreeze(&named, &mode) && named > 0 && mode == 0;
+}
+
+// MaxTickRateHook, game thread, before the engine's wait
+void MenuCapDecide(uint64_t entryUs)
+{
+    const bool capped = g.capPeriodUs > 0 && g.lastPaceEnd && entryUs > g.lastPaceEnd;
+    const double wait = capped ? g.capPeriodUs - static_cast<double>(entryUs - g.lastPaceEnd) : 0;
+    const uint8_t* const tes = g.tes ? *g.tes : nullptr;
+    const double cut = MenuCapStep(MenuCloseMessages(), g_menuCapOn.load(std::memory_order_relaxed) != 0, &MenuHoldsWorld, wait, capped,
+                                   !tes || tes[kTesTravelPending] != 0, entryUs);
+    if (cut <= 0) return;
+    g_capNoWait = true;
+    mc.cut = true;
+    mc.waitUs = cut;
+}
+
+// After the engine's function (MaxTickRateHook): nothing of this call is carried to another one. A wait MenuCloseCapSkip left out is
+// not given back (above), also not through CapSleepSkip's way: the step stays the engine's. -> true: that was the case.
+bool CapAfterEngine()
+{
+    g_capSkipCutS = 0;  // used by the engine's GetMaxTickRate call or not
+    g_capNoWait = false;
+    if (mc.cut) {
+        mc.cut = false;
+        g_capDeltaAddS = 0;
+        return true;
+    }
     if (g_capDeltaAddS > 0) {  // CapSleepSkip: the cut frame's delta as the game's
         double* const dt = GcPassAfterBusyDeltaTime();
         g_capLabAdded = CapSkipRestoreDelta(dt);
         g_capLabDelta = dt ? *dt : 0;
     }
+    return false;
+}
+
+void MaxTickRateHook(void* engine)
+{
+    if (OnGameThread()) MapOpenSplitFrameEdge();  // MapOpenSplit: frame 1 is handed over (its bookkeeping, before the slot)
+    LedgerSleepBegin();  // HitchLedger: the cap's sleep starts (no-op unless recording, game thread only)
+    // MapOpenSplit: frame 1's held marker attach runs now, before the cap's wait (which absorbs it), the message pump, the pad
+    // poll and the world tick; after the ledger's and the gate's frame-1 samples, so they do not take its time (review S3-5)
+    if (OnGameThread()) {
+        const uint64_t pictures = MapLocalCaptureEdge(true);  // MapLocalCaptureInsideLater: the set-up's pictures, first as in the open
+        if (pictures) LedgerSleepWork(pictures);
+        MapOpenSplitEdgeReplay(PreviewRefreshFrameEdge(), pictures);  // (MenuPreviewRefreshLater: the menu character's, as the open had it, first)
+    }
+    // MapPageAheadIdle: the spare map page of an open menu, where the wait absorbs it; HitchLedger books a build as work
+    if (OnGameThread())
+        if (const uint64_t built = MenuPageAheadFrameEdge()) LedgerSleepWork(built);
+    const uint64_t t0 = NowUs();
+    if (g_capSkipInstalled && OnGameThread()) CapSkipDecide(t0);  // CapSleepSkip: the wait below may be shortened (one call)
+    if (g_menuCapInstalled && OnGameThread()) MenuCapDecide(t0);  // MenuCloseCapSkip: no wait before a closing menu's last step
+    g.origMaxTick(engine);
+    if (OnGameThread()) {
+        [[maybe_unused]] const bool menuCut = CapAfterEngine();
+    }
     const uint64_t t1 = NowUs();
+    g_lastCapSleepUs.store(t1 - t0, std::memory_order_relaxed);  // GpuMenuShotSpare (mapbuild13): a menu frame's room
+    g_lastCapEndUs.store(t1, std::memory_order_relaxed);
     if (!OnGameThread()) return;
     HdrMenuFrameEnd();   // HdrMenuRows / HudAspectRow / DlssRayReconstruction (no-op unless installed)
     HdrGammaFrameEnd();  // HdrGamma22 (no-op unless installed; writes only while on)
@@ -2679,6 +2811,7 @@ void MaxTickRateHook(void* engine)
     WeaponCameraStateFrameEnd();  // WeaponCameraStateFix: the camera's weapon state after a load (no-op unless installed and on)
     PersuasionSubtitleFrameEnd();  // PersuasionSubtitleFix: the HUD layer's subtitle function, set when persuasion opens (no-op unless installed and on)
     MenuLoadKeepFrame();   // MenuLoadPreload: behind the first loading screen (no-op unless on)
+    MapLocalShadersAheadFrame();  // MapLocalShadersAhead: behind a loading screen into an interior (no-op unless installed and on)
     CmdMemPregrowFrame();  // CmdMemPregrow: its pass waits for the first loading screen (reads the freeze state only while it waits)
     {
         LedgerPacing lp;
@@ -2748,6 +2881,9 @@ void Drain(void* manager, bool delegates = true)
 uint8_t FrameRun(void* manager)
 {
     LedgerPreActorTick();  // HitchLedger: OnWorldPreActorTick (no-op unless recording)
+    MapLocalCaptureEdge(false);  // MapLocalCaptureInsideLater: the same fallback
+    PreviewRefreshFrameEdge();  // MenuPreviewRefreshLater: the same fallback
+    MapOpenSplitFrameStart();  // MapOpenSplit: a held marker attach the cap hook did not run (fallback), before anything else
     if (g.frame) EndFrameStats();  // the previous frame, including the delegate units after its post-tick
     for (int& n : g.frameTypes) n = 0;
     g.frameFlags = 0;
@@ -2781,6 +2917,7 @@ uint8_t FrameRun(void* manager)
     uint8_t r = 4;
     bool first = true;
     const uint64_t pair0 = NowUs(), pairUnits0 = g.unitCumUs;
+    g.inFrameLoop = true;  // MapOpenSplit may end the run at its open command (as a deferral: no end counted)
     for (;;) {
         g.deferredNow = false;
         const uint64_t t0 = NowUs(), u0 = g.unitUs;
@@ -2801,6 +2938,7 @@ uint8_t FrameRun(void* manager)
         const uint64_t all = NowUs() - pair0, units = g.unitCumUs - pairUnits0;
         g.pairCumUs += all > units ? all - units : 0;
     }
+    g.inFrameLoop = false;
     g.inMainRun = false;
     MapPopupSpreadPairing(false);  // MapPopupSpread: kept map icon lists run now
     if (g.deferredNow || g.E < g.S) s.deferFrames.fetch_add(1, std::memory_order_relaxed);
@@ -2876,6 +3014,7 @@ uint8_t RunSessionHook(void* manager, int32_t key)
         return FrameRun(manager);
     }
     if (OnGameThread() && g.depth == 0 && !g.inMainRun) {
+        MapOpenSplitBeforeSession();  // MapOpenSplit: a held marker attach runs before any other session (stock order)
         if (key != -1 && FlowWaits(ret, key)) return kFlowNotFinished;
         // (c) a flow with the main queue complete runs now: the delegates waiting in our queue are Unreal-side load
         // completions, which the main queue's commands overtake every frame as well; they keep their own order.
@@ -2954,6 +3093,9 @@ ExecFn const kExecuteHooks[kNumDelegates] = {&ExecuteHook<kAppearance>, &Execute
 
 // CmdMemPregrow self-test: MaxTickRateHook must call CmdMemPregrowFrame (its code is searched for the call).
 const void* NpcPacingMaxTickHookCode() { return reinterpret_cast<const void*>(&MaxTickRateHook); }
+const void* NpcPacingRunHookCode() { return reinterpret_cast<const void*>(&RunSessionHook); }  // MapOpenSplit's self-test
+const void* NpcPacingFrameRunCode() { return reinterpret_cast<const void*>(&FrameRun); }       // ... (FrameRun may be inlined)
+bool NpcPacingCapHooked() { return g.origMaxTick && g.numMaxTickSlots > 0; }  // MapOpenSplit: the frame-rate cap hook is in
 
 
 bool FindNpcPacing()
@@ -3528,6 +3670,12 @@ bool NpcPacingStillDistant(uint64_t ownerWeak)
 }
 
 bool NpcPacingOnGameThread() { return OnGameThread(); }  // MapPopupSpread (port130k): the pairing hooks' game thread
+uint32_t NpcPacingTestGameThread(uint32_t id)  // self-test: the game thread's id; returns the one it replaces
+{
+    const uint32_t was = g.gtId;
+    g.gtId = id;
+    return was;
+}
 
 bool NpcPacingPlayerPos(double* x, double* y, double* z)
 {
@@ -3540,6 +3688,14 @@ bool NpcPacingPlayerPos(double* x, double* y, double* z)
 
 // CreateAheadDueMs: the engine's frame-rate cap period (0 = uncapped or not known)
 double NpcPacingCapPeriodUs() { return g.installed ? g.capPeriodUs : 0.0; }
+uint64_t NpcPacingLastSleepUs() { return g.installed ? g_lastCapSleepUs.load(std::memory_order_relaxed) : 0; }
+// the time since the cap's last wait ended = this frame's game-thread time so far (-1: not known: pacing off or no wait seen)
+int64_t NpcPacingSinceCapEndUs()
+{
+    if (!g.installed) return -1;
+    const uint64_t e = g_lastCapEndUs.load(std::memory_order_relaxed), now = NowUs();
+    return e && now >= e ? static_cast<int64_t>(now - e) : -1;
+}
 
 // WeaponCameraStateFix: the play world's first player controller (the same engine getters as ReadPlayer), or null
 void* NpcPacingPlayerController()
@@ -3655,6 +3811,20 @@ void NpcPacingTestGameValue(float (*value)(const void* actor)) { g.testGameValue
 float NpcPacingTestGatePeriodS() { return GatePeriodS(); }
 
 uint64_t NpcPacingFrame() { return g.frame; }  // RigTraceReuse's stats line
+// MapOpenSplit (menus/map_open_split.cpp), game thread: the map open command `cmd` runs in FrameRun's own run loop at the
+// main session's read position (a drain or another session: false); NpcPacingEndRunAfter then ends the run at its boundary
+// as a deferral does (run flag cleared, "deferred now": the step adds the command's size as always, RunSession returns, no
+// semaphore count is taken for the next command; FrameRun's loop breaks without counting an end, so S / E owe it)
+bool NpcPacingMayEndRunAfter(void* cmd) { return cmd && g.inFrameLoop && IsMainCommand(cmd); }
+bool NpcPacingEndRunAfter(void* cmd)
+{
+    if (!NpcPacingMayEndRunAfter(cmd)) return false;
+    static_cast<uint8_t*>(g.session)[kSessRun] = 0;
+    g.deferredNow = true;
+    return true;
+}
+bool NpcPacingInMainRun() { return g.inMainRun; }
+uint64_t NpcPacingNowUs() { return NowUs(); }
 // GcPassAfterBusy (memory/gc_pass_after_busy.cpp), game thread: the frame's own time so far (since the frame-rate cap's
 // sleep point) and the time of the character steps run in this frame so far; false until the first frame edge
 bool NpcPacingFrameState(uint64_t* elapsedUs, uint64_t* unitUs)
@@ -3692,6 +3862,85 @@ NpcPacingTestState NpcPacingTestRead()
 }
 
 
+// The engine's one GetMaxTickRate call through CapRateHook (CapSleepSkip and MenuCloseCapSkip share it; written once).
+bool PatchCapCall(const char* key)
+{
+    static bool done = false;
+    if (done) return true;
+    uint8_t* const site = g_capCallSite;
+    if (site[0] != 0xFF || site[1] != 0x90 || Disp32(site + 2) != g.getMaxTickRateSlot) {
+        Log("%s: the engine's GetMaxTickRate call does not match: not installed", key);
+        return false;
+    }
+    uint8_t* const mem = AllocNearGame(16);
+    if (!mem) { Log("%s: no memory near the game's code: not installed", key); return false; }
+    void* const hook = reinterpret_cast<void*>(&CapRateHook);
+    memcpy(mem, &hook, sizeof hook);
+    DWORD old;
+    VirtualProtect(mem, 16, PAGE_READONLY, &old);
+    const int64_t d = mem - (site + 6);
+    if (d != static_cast<int32_t>(d)) { Log("%s: slot out of reach: not installed", key); return false; }
+    uint8_t insn[6] = {0xFF, 0x15};
+    const int32_t rel = static_cast<int32_t>(d);
+    memcpy(insn + 2, &rel, 4);
+    if (!WriteCode(site, std::span<const uint8_t>(insn, 6))) { Log("%s: could not patch the call: not installed", key); return false; }
+    done = true;
+    return true;
+}
+
+// ---- MenuCloseCapSkip ----
+// Start-up only (the call above and the four message counters); needs NpcCreationPacing's cap hook, so it is installed after it.
+bool InstallMenuCloseCapSkip(bool beforeGameCode)
+{
+    if (!beforeGameCode) {
+        Log("[menucap] MenuCloseCapSkip: only installed when the game starts (version.dll route), not installed");
+        return false;
+    }
+    if (!g.installed || !g.origMaxTick || !g_capCallSite) {
+        Log("[menucap] MenuCloseCapSkip needs NpcCreationPacing's frame-rate cap hook: not installed");
+        return false;
+    }
+    if (!FindFreezeSubsystem()) {
+        Log("[menucap] MenuCloseCapSkip: the freeze subsystem was not found: not installed");
+        return false;
+    }
+    if (!InstallMenuCloseMessages(beforeGameCode)) {
+        Log("[menucap] MenuCloseCapSkip: the menus' close messages were not found: not installed");
+        return false;
+    }
+    if (!PatchCapCall("[menucap] MenuCloseCapSkip")) return false;
+    mc.seen = MenuCloseMessages();
+    g_menuCapInstalled = true;
+    const int sites = MenuCloseMessageSites();
+    Log("[menucap] MenuCloseCapSkip installed: close messages of the player menu, the pause menu%s%s; live", sites & 4 ? ", containers" : "",
+        sites & 8 ? ", books" : "");
+    return true;
+}
+
+// Monitor thread, every second (live once installed)
+void SetMenuCloseCapSkip(bool on)
+{
+    if (!g_menuCapInstalled || (g_menuCapOn.load() != 0) == on) return;
+    g_menuCapOn = on ? 1 : 0;
+    Log("[menucap] MenuCloseCapSkip %d", on ? 1 : 0);
+}
+
+void LogMenuCloseCapSkipStats()
+{
+    static uint64_t logged = 0;
+    const uint64_t n = mcStats.messages.load();
+    if (!g_menuCapInstalled || n == logged) return;
+    logged = n;
+    using U = unsigned long long;
+    Log("[menucap] since start: close messages %llu (%llu first seen with no menu holding the world), waits left out %llu (%llu of them a second "
+        "one; %.1f ms), then the world %llu, still a menu %llu; not left out: wait under 1 ms %llu, no limit %llu, travel or load %llu, "
+        "two in the last 0.25 s %llu",
+        static_cast<U>(n), static_cast<U>(mcStats.inPlay.load()), static_cast<U>(mcStats.cuts.load()), static_cast<U>(mcStats.second.load()),
+        mcStats.cutUs.load() / 1000.0, static_cast<U>(mcStats.world.load()), static_cast<U>(mcStats.still.load()),
+        static_cast<U>(mcStats.shortWait.load()), static_cast<U>(mcStats.noCap.load()), static_cast<U>(mcStats.travel.load()),
+        static_cast<U>(mcStats.limited.load()));
+}
+
 // ---- CapSleepSkip ----
 // Start-up only (a 6-byte code patch of the engine's GetMaxTickRate call inside UpdateTimeAndHandleMaxTickRate); needs
 // NpcCreationPacing's cap hook (MaxTickRateHook decides) and GcPassAfterBusy's readings (its predictor).
@@ -3707,23 +3956,8 @@ bool InstallCapSleepSkip(bool beforeGameCode, int key)
         Log("[capskip] CapSleepSkip needs GcPassAfterBusy's readings (the GC timer, FApp::DeltaTime): not installed");
         return false;
     }
-    uint8_t* const site = g_capCallSite;
-    if (site[0] != 0xFF || site[1] != 0x90 || Disp32(site + 2) != g.getMaxTickRateSlot) {
-        Log("[capskip] CapSleepSkip: the engine's GetMaxTickRate call does not match: not installed");
-        return false;
-    }
-    uint8_t* const mem = AllocNearGame(16);
-    if (!mem) { Log("[capskip] CapSleepSkip: no memory near the game's code: not installed"); return false; }
-    void* const hook = reinterpret_cast<void*>(&CapRateHook);
-    memcpy(mem, &hook, sizeof hook);
-    DWORD old;
-    VirtualProtect(mem, 16, PAGE_READONLY, &old);
-    const int64_t d = mem - (site + 6);
-    if (d != static_cast<int32_t>(d)) { Log("[capskip] CapSleepSkip: slot out of reach: not installed"); return false; }
-    uint8_t insn[6] = {0xFF, 0x15};
-    const int32_t rel = static_cast<int32_t>(d);
-    memcpy(insn + 2, &rel, 4);
-    if (!WriteCode(site, std::span<const uint8_t>(insn, 6))) { Log("[capskip] CapSleepSkip: could not patch the call: not installed"); return false; }
+    if (!PatchCapCall("[capskip] CapSleepSkip")) return false;
+    const uint8_t* const site = g_capCallSite;
     g_capSkipInstalled = true;
     const GameModule& game = Game();
     Log("[capskip] CapSleepSkip installed: GetMaxTickRate call exe+0x%X (vtable +0x%X) goes through our hook; live",
@@ -3786,6 +4020,129 @@ uint64_t g_fakeUnitsArg = 0;
 int FakeUnits(uint64_t us) { g_fakeUnitsArg = us; return g_fakeUnits; }
 bool FakeMenu(int32_t* n, int32_t* m) { *n = 0; *m = 0; return true; }
 }  // namespace
+
+// MenuCloseCapSkip: the rules (MenuCapStep) and the engine's clock on fakes; each case is a list of frames. 1 = as expected.
+namespace {
+bool g_fakeMenuUp = false;
+int g_fakeMenuAsked = 0;
+uint64_t g_fakeMenuNow = 0;
+bool FakeMenuUp()
+{
+    ++g_fakeMenuAsked;
+    return g_fakeMenuUp;
+}
+double MenuCapFrame(uint64_t msgs, bool menu, double wait = 10000, bool on = true, bool capped = true, bool travel = false)
+{
+    g_fakeMenuUp = menu;
+    g_fakeMenuNow += 130000;  // the cases below are not about kMenuCapWindowUs (case 9 is)
+    return MenuCapStep(msgs, on, &FakeMenuUp, wait, capped, travel, g_fakeMenuNow);
+}
+}  // namespace
+int MenuCloseCapSkipTest(int which)
+{
+    const MenuCap saved = mc;
+    mc = MenuCap{};
+    mc.seen = 7;
+    g_fakeMenuAsked = 0;
+    g_fakeMenuNow = 1000000;
+    const uint64_t cuts = mcStats.cuts.load(), world = mcStats.world.load(), still = mcStats.still.load(), inPlay = mcStats.inPlay.load();
+    const auto n = [&] { return mcStats.cuts.load() - cuts; };
+    bool ok = false;
+    switch (which) {
+    case 0:  // no message: never a cut, and the menu state is not even asked
+        ok = MenuCapFrame(7, true) == 0 && MenuCapFrame(7, false) == 0 && g_fakeMenuAsked == 0 && n() == 0;
+        break;
+    case 1:  // the usual close: message in the last menu frame, then the world
+        ok = MenuCapFrame(7, true) == 0 && MenuCapFrame(8, true) == 10000 && MenuCapFrame(8, false) == 0 && MenuCapFrame(8, false) == 0 &&
+             n() == 1 && mcStats.world.load() == world + 1 && mcStats.still.load() == still;
+        break;
+    case 2:  // the menu stays (a conversation below, fast travel): a second cut, then none
+        ok = MenuCapFrame(8, true) == 10000 && MenuCapFrame(8, true) == 10000 && MenuCapFrame(8, true) == 0 && MenuCapFrame(8, true) == 0 &&
+             n() == 2 && mcStats.still.load() == still + 2;
+        break;
+    case 3:  // the message seen only when the world is back: no cut, also not at the next menu
+        ok = MenuCapFrame(8, false) == 0 && MenuCapFrame(8, false) == 0 && MenuCapFrame(8, true) == 0 && n() == 0 &&
+             mcStats.inPlay.load() == inPlay + 1;
+        break;
+    case 4:  // closed and opened again: the world between them ends the first message; the second close has its own cut
+        ok = MenuCapFrame(8, true) == 10000 && MenuCapFrame(8, false) == 0 && MenuCapFrame(8, true) == 0 && MenuCapFrame(9, true) == 10000 && n() == 2;
+        break;
+    case 5:  // off, then on: a message that came while off is gone
+        ok = MenuCapFrame(8, true, 10000, false) == 0 && MenuCapFrame(8, true) == 0 && n() == 0;
+        break;
+    case 6:  // no limit, or nothing left to wait: the game's way
+        ok = MenuCapFrame(8, true, 0, true, false) == 0 && MenuCapFrame(9, true, 900) == 0 && n() == 0;
+        break;
+    case 7:  // a door, fast travel or load is pending: none, and none after it
+        ok = MenuCapFrame(8, true, 10000, true, true, true) == 0 && MenuCapFrame(8, true) == 0 && n() == 0;
+        break;
+    case 8:    // nothing is given back, whatever the hook finds: the engine's step stays; nor is anything left for the next call
+    case 10: {  // 200 closes in the engine's clock (UE 5.3, UpdateTimeAndHandleMaxTickRate): the steps add up to the real time
+        static void* fakeVt[0x400 / 8] = {};
+        void* engine[1] = {fakeVt};
+        const uint32_t savedSlot = g.getMaxTickRateSlot;
+        if (!g.getMaxTickRateSlot) g.getMaxTickRateSlot = 0x310;
+        fakeVt[g.getMaxTickRateSlot / 8] = reinterpret_cast<void*>(&FakeGetMaxTickRate);
+        g_fakeRate = 60.0f;
+        const double savedAdded = g_capLabAdded;
+        g_capLabAdded = -1.0;
+        if (which == 8) {
+            g_capSkipCutS = 0.005;   // CapSleepSkip's request beside ours: ours wins, and its give-back does not run
+            g_capDeltaAddS = 0.010;  // a left-over of another call
+            g_capNoWait = mc.cut = true;
+            ok = CapRateHook(engine, 0.0064f, true) == 0.0f && g_capSkipCutS == 0 && g_capDeltaAddS == 0 && !g_capNoWait;
+            g_capDeltaAddS = 0.010;  // the trap: CapSkipRestoreDelta must not see it
+            ok = ok && CapAfterEngine() && g_capDeltaAddS == 0 && !mc.cut && g_capLabAdded == -1.0;
+            ok = ok && !CapAfterEngine() && CapRateHook(engine, 0.0064f, true) == 60.0f;  // the next call is the game's
+        } else {
+            double now = 100.0, last = 100.0, sum = 0, ours = 0, shortest = 1, worstRest = 0;
+            int left = 0;
+            const auto frame = [&](double work, bool cut) {
+                now += work;
+                if (cut) g_capNoWait = mc.cut = true;
+                const float rate = CapRateHook(engine, static_cast<float>(now - last), true);
+                if (rate > 0.0f) now += std::max(1.0 / static_cast<double>(rate) - (now - last), 0.0);  // the engine's wait
+                else ++left;
+                double step = now - last;  // SetDeltaTime(CurrentTime - LastRealTime); LastRealTime = the start
+                last = now;
+                if (CapAfterEngine() != cut) left = -100000;
+                step += std::max(g_capLabAdded, 0.0) + g_capDeltaAddS;  // what a give-back would add
+                sum += step;
+                return step;
+            };
+            for (int i = 0; i < 200; ++i) {
+                for (int k = 0; k < 5; ++k) frame(0.0064, false);
+                shortest = std::min(shortest, ours = frame(0.0064, true));
+                const double next = frame(0.0220, false);
+                worstRest = std::max(worstRest, std::fabs(ours + next - 0.0284));  // the two steps are the two frames' real time
+                for (int k = 0; k < 5; ++k) frame(0.0090, false);
+            }
+            ok = left == 200 && std::fabs(sum - (now - 100.0)) < 1e-9 && shortest > 0.0063 && worstRest < 1e-9;
+        }
+        g_capLabAdded = savedAdded;
+        g_capSkipCutS = g_capDeltaAddS = 0;
+        g_capNoWait = false;
+        g.getMaxTickRateSlot = savedSlot;
+        break;
+    }
+    case 9: {  // a message in every frame of a menu that stays (1 s at 60 fps): at most two waits in any 250 ms
+        uint64_t at[64] = {};
+        int k = 0;
+        bool never3 = true;
+        g_fakeMenuUp = true;
+        for (uint64_t i = 0; i < 60; ++i) {
+            const uint64_t now = 5000000 + i * 16667;
+            if (MenuCapStep(8 + i, true, &FakeMenuUp, 10000, true, false, now) <= 0) continue;
+            at[k++] = now;
+            if (k > 2 && now - at[k - 3] < 250000) never3 = false;
+        }
+        ok = never3 && k == 8 && n() == 8;
+        break;
+    }
+    }
+    mc = saved;
+    return ok ? 1 : 0;
+}
 
 // The rate hook and the decision on fakes. `which`: 0 no cut: the rate passes through; 1 a cut of 8 ms on 60 fps: the rate of a
 // 8.67 ms period, once (the next call passes through); 2 a cut longer than the period: 0 (no wait); 3 decision: a GC pass due

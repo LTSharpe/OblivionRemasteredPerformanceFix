@@ -10,6 +10,7 @@ static int g_destroyCalls = 0, g_deleteCalls = 0, g_createCalls = 0, g_live = 0,
 static void* g_lastMade = nullptr;      // the last pool FakeCreate built
 static void* g_dtorDuringCreate = nullptr;  // FakeCreate deletes this allocator while it makes a pool (the game ending mid-make)
 static HANDLE g_createEntered = nullptr, g_createRelease = nullptr;  // FakeCreate signals the first, then waits for the second
+static void (*g_duringCreate)() = nullptr;  // spareup: called once while FakeCreate makes a pool (a switch flipped mid-make)
 static void* FakeAllocDtor(void* allocator, uint32_t) { ++g_allocDtorCalls; return allocator; }
 
 static void FakeDestroy(void*) { ++g_destroyCalls; }
@@ -66,6 +67,11 @@ static void* FakeCreate(void* allocator, uint16_t index, uint32_t minSize, uint3
         g_createRelease = nullptr;
         SetEvent(g_createEntered);
         WaitForSingleObject(rel, 5000);
+    }
+    if (g_duringCreate) {
+        void (*const f)() = g_duringCreate;
+        g_duringCreate = nullptr;
+        f();
     }
     if (g_dtorDuringCreate) {
         void* const d = g_dtorDuringCreate;
@@ -126,7 +132,7 @@ inline void PoolSpareSelfTest(const opf::GameModule& game)
     uint64_t taken, made, under, back, noRoom;
     bool broken;
     FakeAlloc a(32 * M, 1), b(32 * M, 1), up(4 * M, 2);
-    void* got[24] = {};
+    void* got[48] = {};
     int n = 0;
     GpuPoolSpareTestSetup(reinterpret_cast<void*>(&FakeCreate), g_vtbl, reinterpret_cast<void*>(&FakeAllocDtor));
     SetGpuPoolSpare(true, 256, 0);  // cap 128 MB
@@ -312,14 +318,17 @@ inline void PoolSpareSelfTest(const opf::GameModule& game)
         g_createRelease = release;
         HANDLE worker = CreateThread(nullptr, 0, &DrainThread, nullptr, 0, nullptr);
         const bool entered = worker && WaitForSingleObject(g_createEntered, 2000) == WAIT_OBJECT_0;
+        LARGE_INTEGER qf, q0, q1;  // the tick count moves in steps of up to 16 ms: too coarse for a 10 ms wait
+        QueryPerformanceFrequency(&qf);
+        QueryPerformanceCounter(&q0);  // before the releasing thread starts: time lost in between must not shorten the wait
         HANDLE releaser = entered ? CreateThread(nullptr, 0, &ReleaseAfter10ms, release, 0, nullptr) : nullptr;
-        const uint64_t t0 = GetTickCount64();
         void* const r = entered && releaser ? GpuPoolSpareTestDtor(e.b, 1) : nullptr;
-        const uint64_t waitedMs = GetTickCount64() - t0;
+        QueryPerformanceCounter(&q1);
+        const double waitedMs = static_cast<double>(q1.QuadPart - q0.QuadPart) * 1000.0 / static_cast<double>(qf.QuadPart);
         if (!releaser) SetEvent(release);
         if (worker) WaitForSingleObject(worker, 5000);
         if (releaser) WaitForSingleObject(releaser, 5000);
-        Check(entered && r == e.b && waitedMs >= 5 && waitedMs < 1000 && !GpuPoolSpareTestEndTimedOut() &&
+        Check(entered && r == e.b && waitedMs >= 5.0 && waitedMs < 1000.0 && !GpuPoolSpareTestEndTimedOut() &&
                   g_destroyCalls == destroyBefore4 + 1 && g_allocDtorCalls == dtorBefore4 + 1 && GpuPoolSpareTestReady(nullptr) == 0 &&
                   GpuPoolSpareBytes() == 0 && GpuPoolSpareTestEnding(),
               "poolspare: the end while our thread makes a spare: the deletion waits until it leaves the call (no time-out), then "
@@ -330,6 +339,358 @@ inline void PoolSpareSelfTest(const opf::GameModule& game)
         CloseHandle(g_createEntered);
         g_createEntered = nullptr;
         g_createRelease = nullptr;
+    }
+
+    // spareup (S-051): the menu spare's big upload pool made ahead on our thread, sized as the game's own call, taken only by a call
+    // of the same allocator, type and pool size; requested only when the game may not hold that pool (review S2-1); held until 2 s
+    // after the make or the menu run's end, 20 s at most (S3-4); given back with our keeps (S2-4); the switches mid-make (S3-8)
+    GpuPoolSpareTestSetup(reinterpret_cast<void*>(&FakeCreate), g_vtbl, reinterpret_cast<void*>(&FakeAllocDtor));
+    SetGpuPoolSpare(true, 256, 0);
+    SetGpuPoolSpareUploadAhead(true, false, false);
+    GpuPoolSpareTestUpKeep(0, 0);  // UploadMemoryKeep's clean-up as not hooked (the game's 20 frames: always requested)
+    {
+        FakeAlloc ub(8 * M, 2);
+        *reinterpret_cast<uint32_t*>(ub.b + 0x18) = 64 * M;  // MaxAllocationSize
+        const uint32_t bytes = 3840u * 2160u * 4u;           // a 4K BGRA8 placeholder: 33,177,600 bytes -> a 32 MB pool
+        uint64_t ut = 0, uu = 0, um = 0, ubk = 0;
+        const int r0 = GpuPoolSpareUploadAhead(bytes);       // no call of that size seen yet
+        got[n++] = GpuPoolSpareTestCall(ub.b, 5, bytes, 1);  // the game's own call (learned)
+        GpuPoolSpareTestUpCounts(&ut, &uu, &um, &ubk);
+        Check(r0 == 2 && got[n - 1] && SizeOf(got[n - 1]) == 32 * M && uu == 1 && ut == 0 && GpuPoolSpareUploadState() == 0,
+              "spareup: before a big upload call was seen nothing is requested; the game's call makes its 32 MB pool and is learned");
+        // (UploadMemoryKeep's clean-up not hooked here: the game's 20 frames, so the pool may be gone at any menu: requested)
+        const int r1 = GpuPoolSpareUploadAhead(bytes), st1 = GpuPoolSpareUploadState();
+        const int r1b = GpuPoolSpareUploadAhead(bytes);
+        Drain();
+        GpuPoolSpareTestUpCounts(&ut, &uu, &um, &ubk);
+        Check(r1 == 0 && st1 == 1 && r1b == 1 && GpuPoolSpareUploadState() == 2 && um == 1 && GpuPoolSpareBytes() == 0 &&
+                  GpuPoolSpareTestUntouched(g_lastMade, 32 * M, 1),
+              "spareup: a request is made by the thread's work with the game's minimum size (32 MB, untouched; not in the video spares' bytes)");
+        const int cb = g_createCalls;
+        got[n++] = GpuPoolSpareTestCall(ub.b, 9, 40u * M, 1);  // another pool size (64 MB): the game's call, ours stays
+        got[n++] = GpuPoolSpareTestCall(ub.b, 10, bytes, 4);   // another resource type: the game's call
+        GpuPoolSpareTestUpCounts(&ut, &uu, &um, &ubk);
+        Check(g_createCalls == cb + 2 && ut == 0 && uu == 3 && SizeOf(got[n - 2]) == 64 * M && GpuPoolSpareUploadState() == 2,
+              "spareup: a call of another pool size or resource type is the game's own; ours stays");
+        GpuPoolSpareTestUpKeep(1, 7);  // from here UploadMemoryKeep's clean-up is hooked: 7 freeing clean-ups so far
+        const int cb2 = g_createCalls;
+        got[n++] = GpuPoolSpareTestCall(ub.b, 6, bytes + 512, 1);  // the same pool size (a slightly different minimum): ours
+        GpuPoolSpareTestUpCounts(&ut, &uu, &um, &ubk);
+        Check(g_createCalls == cb2 && ut == 1 && got[n - 1] && Indexed(got[n - 1], 6) && SizeOf(got[n - 1]) == 32 * M &&
+                  GpuPoolSpareUploadState() == 0,
+              "spareup: the next call of that pool size takes ours (no create under the lock), the game's index in pool, head and free block");
+        Drain();  // logs the take
+        // review S2-1: the game holds that pool now (kept for the session): not requested until a freeing clean-up
+        const int r4 = GpuPoolSpareUploadAhead(bytes);
+        GpuPoolSpareTestUpKeep(1, 8);  // one clean-up with another lag (a hand-back at a door)
+        const int r5 = GpuPoolSpareUploadAhead(bytes);
+        Drain();
+        Check(r4 == 4 && r5 == 0 && GpuPoolSpareUploadState() == 2,
+              "spareup (review S2-1): after the game made or took that pool nothing is requested; after a freeing clean-up it is again");
+        // review S3-4: the menu's make issued: held 2 s more, then given back; a pending one is dropped at once
+        GpuPoolSpareUploadDone();
+        GpuPoolSpareTestUpAge(1500);
+        Drain();
+        const int stHeld = GpuPoolSpareUploadState();
+        const int dBefore = g_destroyCalls;
+        GpuPoolSpareTestUpAge(600);
+        Drain();
+        GpuPoolSpareTestUpCounts(&ut, &uu, &um, &ubk);
+        Check(stHeld == 2 && GpuPoolSpareUploadState() == 0 && ubk == 1 && g_destroyCalls == dBefore + 1 && um == 2,
+              "spareup (review S3-4): after the menu's make a ready one stays 2 s (the render thread's upload), then it is given back");
+        GpuPoolSpareUploadAhead(bytes);
+        GpuPoolSpareUploadDone();
+        const int stDrop = GpuPoolSpareUploadState();
+        Drain();
+        GpuPoolSpareTestUpCounts(&ut, &uu, &um, &ubk);
+        Check(stDrop == 0 && um == 2, "spareup (review S3-4): a menu run that ends before ours is made drops the request (nothing made)");
+        // no make and no end seen: 20 s at most
+        GpuPoolSpareUploadAhead(bytes);
+        Drain();
+        GpuPoolSpareTestUpAge(19000);
+        Drain();
+        const int st19 = GpuPoolSpareUploadState();
+        GpuPoolSpareTestUpAge(1100);
+        Drain();
+        GpuPoolSpareTestUpCounts(&ut, &uu, &um, &ubk);
+        Check(st19 == 2 && GpuPoolSpareUploadState() == 0 && ubk == 2 && um == 3,
+              "spareup: a ready upload pool is never held longer than 20 s after its request");
+        // review S2-4: our keeps given back (MemoryRelief / LoadPeakKeepsBack): a ready one goes, none is requested
+        GpuPoolSpareUploadAhead(bytes);
+        Drain();
+        SetGpuPoolSpareUploadAhead(true, true, false);
+        const int rRelief = GpuPoolSpareUploadAhead(bytes);
+        Drain();
+        GpuPoolSpareTestUpCounts(&ut, &uu, &um, &ubk);
+        Check(rRelief == 3 && GpuPoolSpareUploadState() == 0 && ubk == 3,
+              "spareup (review S2-4): while our keeps are given back a ready upload pool is given back and none is requested");
+        SetGpuPoolSpareUploadAhead(true, false, false);
+        // switched off: no request, a ready one given back
+        GpuPoolSpareUploadAhead(bytes);
+        Drain();
+        SetGpuPoolSpareUploadAhead(false, false, false);
+        const int r3 = GpuPoolSpareUploadAhead(bytes);
+        Drain();
+        GpuPoolSpareTestUpCounts(&ut, &uu, &um, &ubk);
+        Check(r3 == 3 && GpuPoolSpareUploadState() == 0 && ubk == 4,
+              "spareup: GpuMenuShotSpareUploadAhead off: nothing requested, a ready one given back");
+        // review S3-3: with the switch off the game's big upload pools are neither logged nor wake our thread (no event)
+        got[n++] = GpuPoolSpareTestCall(ub.b, 11, bytes, 7);
+        Check(!GpuPoolSpareTestWork() && got[n - 1], "spareup (review S3-3): the switch off: the game's big upload call leaves our thread nothing to do");
+        // review S3-8: switched off (and our keeps given back) while ours is being made: made, then given back at once
+        SetGpuPoolSpareUploadAhead(true, false, false);
+        GpuPoolSpareTestUpKeep(0, 0);
+        for (int k = 0; k < 2; ++k) {
+            const uint64_t back0 = ubk, made0 = um;
+            GpuPoolSpareUploadAhead(bytes);
+            g_duringCreate = k == 0 ? +[] { SetGpuPoolSpareUploadAhead(false, false, false); } : +[] { SetGpuPoolSpareUploadAhead(true, true, false); };
+            Drain();
+            GpuPoolSpareTestUpCounts(&ut, &uu, &um, &ubk);
+            Check(GpuPoolSpareUploadState() == 0 && ubk == back0 + 1 && um == made0,
+                  k == 0 ? "spareup (review S3-8): switched off while being made: given back after the make, never ready"
+                         : "spareup (review S3-8): keeps given back while being made: given back after the make, never ready");
+            SetGpuPoolSpareUploadAhead(true, false, false);
+        }
+        // spareup2 (S-051): the pool made behind the door's loading screen. Only while UploadMemoryKeep keeps pools for the session;
+        // LoadPeakKeepsBack's episode of that screen neither refuses nor gives it back (it gives back a pool made before the screen);
+        // no time cap; given back by MemoryRelief, 2 s after a menu make that did not take it, or the next loading screen once 1 s up
+        {
+            uint64_t back0 = 0, made0 = 0;
+            GpuPoolSpareTestUpCounts(&ut, &uu, &made0, &back0);
+            GpuPoolSpareTestUpScreen(0, 0);
+            const int rNoKeep = GpuPoolSpareUploadBehindScreen(bytes);
+            GpuPoolSpareTestUpScreen(0, 1);
+            SetGpuPoolSpareUploadAhead(true, false, true);  // LoadPeakKeepsBack's episode (this screen near the budget)
+            const int rMenuEp = GpuPoolSpareUploadAhead(bytes);
+            const int rScr = GpuPoolSpareUploadBehindScreen(bytes);
+            Drain();
+            const int stScr = GpuPoolSpareUploadState();
+            const uint64_t scrMade = GpuPoolSpareTestUpScreenMade();
+            GpuPoolSpareTestUpAge(600000);  // ten minutes later, still in play
+            Drain();
+            SetGpuPoolSpareUploadAhead(true, false, false);  // the episode over (the screen ended)
+            const int rHeld = GpuPoolSpareUploadAhead(bytes);
+            Check(rNoKeep == 5 && rMenuEp == 3 && rScr == 0 && stScr == 2 && scrMade == 1 && GpuPoolSpareUploadState() == 2 && rHeld == 1,
+                  "spareup2: behind the screen: refused (5) unless UploadMemoryKeep keeps pools for the session; made during the same "
+                  "screen's LoadPeakKeepsBack episode (a menu request is refused there); held with no time cap; a menu request finds it held");
+            SetGpuPoolSpareUploadAhead(true, false, false);
+            GpuPoolSpareTestUpScreen(100, 1);  // the next loading screen, up for 0.1 s
+            Drain();
+            const int stNext01 = GpuPoolSpareUploadState();
+            GpuPoolSpareTestUpScreen(300, 1);
+            Drain();
+            GpuPoolSpareTestUpCounts(&ut, &uu, &um, &ubk);
+            Check(stNext01 == 2 && GpuPoolSpareUploadState() == 0 && ubk == back0 + 1,
+                  "spareup2 (review S2-2): the next loading screen gives it back once it has been up for 200 ms (not at a flicker)");
+            // review S3-4 / S2-2: a request DURING a screen that has been up for 5 s: that screen's LoadPeakKeepsBack episode and drain
+            // keep it (it is that screen's own); a later screen in its episode gives it back at once (not after 200 ms)
+            {
+                GpuPoolSpareTestUpScreen(5000, 1);
+                SetGpuPoolSpareUploadAhead(true, false, true);
+                const int rIn = GpuPoolSpareUploadBehindScreen(bytes);
+                Drain();
+                Drain();
+                const int stOwn = GpuPoolSpareUploadState();
+                GpuPoolSpareTestUpAge(6000);       // the request 6 s ago
+                GpuPoolSpareTestUpScreen(50, 1);   // a later screen, up for 50 ms, in its own episode
+                Drain();
+                const int stLater = GpuPoolSpareUploadState();
+                SetGpuPoolSpareUploadAhead(true, false, false);
+                GpuPoolSpareTestUpScreen(0, 1);
+                Check(rIn == 0 && stOwn == 2 && stLater == 0,
+                      "spareup2 (review S2-2 / S3-4): requested during a screen up for 5 s, its own LoadPeakKeepsBack episode keeps it; a "
+                      "later screen's episode gives it back at once");
+            }
+            // review S2-1: a pending screen request is dropped at the fade-in or after 150 ms, never made in play
+            {
+                uint64_t m0 = 0, m1 = 0;
+                GpuPoolSpareTestUpCounts(&ut, &uu, &m0, &ubk);
+                GpuPoolSpareUploadBehindScreen(bytes);
+                const int sFade = GpuPoolSpareUploadScreenFade(nullptr);
+                Drain();
+                const int stFade = GpuPoolSpareUploadState();
+                GpuPoolSpareUploadBehindScreen(bytes);
+                GpuPoolSpareTestUpAge(200);
+                Drain();
+                const int stLate = GpuPoolSpareUploadState();
+                GpuPoolSpareTestUpCounts(&ut, &uu, &m1, &ubk);
+                GpuPoolSpareUploadBehindScreen(bytes);
+                Drain();
+                double before = -1;
+                const int sReady = GpuPoolSpareUploadScreenFade(&before);
+                const int stAfterFade = GpuPoolSpareUploadState();
+                Check(sFade == 1 && stFade == 0 && stLate == 0 && m1 == m0 && sReady == 3 && before >= 0 && stAfterFade == 2,
+                      "spareup2 (review S2-1): a screen request still pending at the fade-in, or not made within 150 ms, is dropped "
+                      "(never made); a ready one stays through the fade-in");
+            }
+            // review S1-1: the game thread's watch asks it back; review S3-1: UploadMemoryKeep no longer keeping for the session
+            {
+                GpuPoolSpareUploadScreenBack();
+                Drain();
+                const int stBack = GpuPoolSpareUploadState();
+                GpuPoolSpareUploadBehindScreen(bytes);
+                Drain();
+                const int stHeld2 = GpuPoolSpareUploadState();
+                GpuPoolSpareTestUpScreen(0, 0);
+                Drain();
+                const int stNoKeep = GpuPoolSpareUploadState();
+                GpuPoolSpareTestUpScreen(0, 1);
+                Check(stBack == 0 && stHeld2 == 2 && stNoKeep == 0,
+                      "spareup2 (review S1-1 / S3-1): given back when the watch sees the use climb back, and when UploadMemoryKeep "
+                      "stops keeping for the session");
+            }
+            // the game's call of that pool size takes it (no create under the lock)
+            GpuPoolSpareTestUpScreen(0, 1);
+            GpuPoolSpareUploadBehindScreen(bytes);
+            Drain();
+            const int cbS = g_createCalls;
+            const uint64_t takenS = ut;
+            got[n++] = GpuPoolSpareTestCall(ub.b, 12, bytes, 1);  // review4 S3-6: the kind that took ours before (type 1) is asked first, not the newer type 7
+            GpuPoolSpareTestUpCounts(&ut, &uu, &um, &ubk);
+            Check(g_createCalls == cbS && ut == takenS + 1 && SizeOf(got[n - 1]) == 32 * M && GpuPoolSpareUploadState() == 0,
+                  "spareup2: the menu make's upload takes the pool made behind the screen (no pool made under the game's lock)");
+            Drain();
+            // a menu make that did not take it: given back 2 s after
+            GpuPoolSpareUploadBehindScreen(bytes);
+            Drain();
+            GpuPoolSpareUploadDone();
+            GpuPoolSpareTestUpAge(1900);
+            Drain();
+            const int stDone19 = GpuPoolSpareUploadState();
+            GpuPoolSpareTestUpAge(200);
+            Drain();
+            Check(stDone19 == 2 && GpuPoolSpareUploadState() == 0, "spareup2: 2 s after a menu make that did not take it, it is given back");
+            // MemoryRelief (RAM short): refused, and a held one goes back
+            GpuPoolSpareUploadBehindScreen(bytes);
+            Drain();
+            SetGpuPoolSpareUploadAhead(true, true, false);
+            const int rRel = GpuPoolSpareUploadBehindScreen(bytes);
+            Drain();
+            const int stRel = GpuPoolSpareUploadState();
+            SetGpuPoolSpareUploadAhead(true, false, false);
+            // review S2-4 kept: a pool made in a menu goes back at LoadPeakKeepsBack's episode
+            GpuPoolSpareUploadAhead(bytes);
+            Drain();
+            const int stMenu = GpuPoolSpareUploadState();
+            SetGpuPoolSpareUploadAhead(true, false, true);
+            Drain();
+            const int stMenuEp = GpuPoolSpareUploadState();
+            SetGpuPoolSpareUploadAhead(true, false, false);
+            Check(rRel == 3 && stRel == 0 && stMenu == 2 && stMenuEp == 0,
+                  "spareup2: MemoryRelief refuses a screen request and gives a held one back; a pool made in a menu still goes back at "
+                  "LoadPeakKeepsBack's episode (review S2-4)");
+            // LoadPeakKeepsBack's episode while the screen pool is being made: kept (it belongs to the screen); MemoryRelief: given back
+            for (int k = 0; k < 2; ++k) {
+                GpuPoolSpareTestUpCounts(&ut, &uu, &um, &ubk);
+                const uint64_t bk0 = ubk;
+                GpuPoolSpareUploadBehindScreen(bytes);
+                g_duringCreate = k == 0 ? +[] { SetGpuPoolSpareUploadAhead(true, false, true); } : +[] { SetGpuPoolSpareUploadAhead(true, true, false); };
+                Drain();
+                GpuPoolSpareTestUpCounts(&ut, &uu, &um, &ubk);
+                Check(k == 0 ? GpuPoolSpareUploadState() == 2 : (GpuPoolSpareUploadState() == 0 && ubk == bk0 + 1),
+                      k == 0 ? "spareup2: LoadPeakKeepsBack's episode starting while the screen pool is made: kept"
+                             : "spareup2: MemoryRelief starting while the screen pool is made: given back after the make");
+                SetGpuPoolSpareUploadAhead(true, false, false);
+                GpuPoolSpareTestUpAge(5000);
+                GpuPoolSpareTestUpScreen(1100, 1);
+                Drain();
+                GpuPoolSpareTestUpScreen(0, 1);
+            }
+            g_duringCreate = nullptr;
+            GpuPoolSpareTestUpScreen(-1, -1);
+        }
+        // review S3-2: matched by pool size: 3440x1440 (rows unpadded 19,814,400 B; the game's padded call 19,906,560 B) and 4K alike
+        {
+            FakeAlloc uw(8 * M, 2);
+            *reinterpret_cast<uint32_t*>(uw.b + 0x18) = 64 * M;
+            GpuPoolSpareTestSetup(reinterpret_cast<void*>(&FakeCreate), g_vtbl, reinterpret_cast<void*>(&FakeAllocDtor));
+            SetGpuPoolSpare(true, 256, 0);
+            SetGpuPoolSpareUploadAhead(true, false, false);
+            GpuPoolSpareTestUpKeep(0, 0);  // UploadMemoryKeep's clean-up as not hooked (the game's 20 frames: always requested)
+            got[n++] = GpuPoolSpareTestCall(uw.b, 5, 13824u * 1440u, 1);
+            const int rw = GpuPoolSpareUploadAhead(3440u * 1440u * 4u);
+            Drain();
+            const bool readyW = GpuPoolSpareUploadState() == 2 && SizeOf(g_lastMade) == 32 * M;
+            GpuPoolSpareUploadDone();
+            GpuPoolSpareTestUpAge(2100);
+            Drain();
+            Check(rw == 0 && readyW && GpuPoolSpareUploadAhead(2560u * 1440u * 4u) == 2 && GpuPoolSpareUploadAhead(1920u * 1080u * 4u) == 2,
+                  "spareup (review S3-2): a request is matched by the pool size of a seen call (3440x1440's padded rows match; 1440p's "
+                  "16 MB pool does not, nor 1080p, which fits the default 8 MB pool)");
+            // firstbuild2 (T5): a load's many calls of another pool size (six minimums, one 16 MB pool) after the 32 MB call keep it learned
+            for (uint32_t k = 0; k < 6; ++k) got[n++] = GpuPoolSpareTestCall(uw.b, static_cast<uint16_t>(20 + k), 9u * M + k * 1000u * 1000u, 1);
+            const int rKept = GpuPoolSpareUploadAhead(3440u * 1440u * 4u);
+            Drain();
+            const bool readyK = GpuPoolSpareUploadState() == 2 && SizeOf(g_lastMade) == 32 * M;
+            GpuPoolSpareUploadDone();
+            GpuPoolSpareTestUpAge(2100);
+            Drain();
+            Check(rKept == 0 && readyK && GpuPoolSpareUploadState() == 0,
+                  "spareup (firstbuild2, T5's first door): six calls of another pool size after a 32 MB call: the 32 MB call stays learned "
+                  "(one entry per pool size), the request is made");
+            {  // review4 S3-6: ours taken by a type-1 call; then a 32 MB call of another type is newest; the next request still takes
+               // the kind that took ours, and that one is handed again
+                void* const o1 = got[n++] = GpuPoolSpareTestCall(uw.b, 30, 13824u * 1440u, 1);
+                const int r6a = GpuPoolSpareUploadAhead(3440u * 1440u * 4u);
+                Drain();
+                void* const ours6 = g_lastMade;
+                void* const g6 = got[n++] = GpuPoolSpareTestCall(uw.b, 31, 13824u * 1440u, 1);
+                GpuPoolSpareUploadDone();
+                GpuPoolSpareTestUpAge(2100);
+                Drain();
+                void* const o2 = got[n++] = GpuPoolSpareTestCall(uw.b, 32, 13824u * 1440u, 2);
+                const int r6b = GpuPoolSpareUploadAhead(3440u * 1440u * 4u);
+                Drain();
+                void* const ours6b = g_lastMade;
+                void* const h6 = got[n++] = GpuPoolSpareTestCall(uw.b, 33, 13824u * 1440u, 1);
+                GpuPoolSpareUploadDone();
+                GpuPoolSpareTestUpAge(2100);
+                Drain();
+                Check(o1 && o2 && r6a == 0 && g6 && g6 == ours6 && r6b == 0 && h6 == ours6b && GpuPoolSpareUploadState() == 0,
+                      "spareup (review4 S3-6): after a type-1 call took ours, a newer same-size call of another type does not change the "
+                      "kind asked: the next one is made of type 1 and handed again");
+            }
+            // review S3-8: a ready one found touched at the take: the game's own call, the switch goes off (broken); left alone
+            GpuPoolSpareUploadAhead(3440u * 1440u * 4u);
+            Drain();
+            void* const touched = g_lastMade;
+            *reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(touched) + 0x28) = 16 * M;  // its free size changed
+            const int cbt = g_createCalls;
+            got[n++] = GpuPoolSpareTestCall(uw.b, 6, 13824u * 1440u, 1);
+            bool brokenT = false;
+            uint64_t a1, a2, a3, a4, a5;
+            GpuPoolSpareTestCounts(&a1, &a2, &a3, &a4, &a5, &brokenT);
+            Check(g_createCalls == cbt + 1 && got[n - 1] != touched && brokenT && GpuPoolSpareUploadAhead(bytes) == 3,
+                  "spareup (review S3-8): a ready upload pool found touched at the take is left alone, the game makes its own, all off");
+            FakeDelete(touched, 1);  // the test's own clean-up of the pool left alone
+            // review S3-8: the game's end while ours is being made: parked as made (no game call after the end), left as it is
+            GpuPoolSpareTestSetup(reinterpret_cast<void*>(&FakeCreate), g_vtbl, reinterpret_cast<void*>(&FakeAllocDtor));
+            SetGpuPoolSpare(true, 256, 0);
+            SetGpuPoolSpareUploadAhead(true, false, false);
+            GpuPoolSpareTestUpKeep(0, 0);  // UploadMemoryKeep's clean-up as not hooked (the game's 20 frames: always requested)
+            FakeAlloc dev(32 * M, 1);
+            got[n++] = GpuPoolSpareTestCall(uw.b, 5, 13824u * 1440u, 1);
+            GpuPoolSpareUploadAhead(3440u * 1440u * 4u);
+            g_dtorDuringCreate = dev.b;  // a device's pool allocator deleted mid-make: the end
+            const int dE = g_destroyCalls;
+            Drain();
+            void* const parked = g_lastMade;
+            Check(GpuPoolSpareTestEnding() && GpuPoolSpareUploadState() == 2 && g_destroyCalls == dE && !GpuPoolSpareTestWork(),
+                  "spareup (review S3-8): the end while ours is being made: parked, no game call after the end (left as it is)");
+            FakeDelete(parked, 1);
+        }
+        // the allocator deleted with a ready one (defensive: not a vtable call in the game, review S3-1)
+        GpuPoolSpareTestSetup(reinterpret_cast<void*>(&FakeCreate), g_vtbl, reinterpret_cast<void*>(&FakeAllocDtor));
+        SetGpuPoolSpare(true, 256, 0);
+        SetGpuPoolSpareUploadAhead(true, false, false);
+        GpuPoolSpareTestUpKeep(0, 0);  // UploadMemoryKeep's clean-up as not hooked (the game's 20 frames: always requested)
+        got[n++] = GpuPoolSpareTestCall(ub.b, 5, bytes, 1);
+        GpuPoolSpareUploadAhead(bytes);
+        Drain();
+        const int dBefore2 = g_destroyCalls;
+        GpuPoolSpareTestDtor(ub.b, 1);
+        Check(GpuPoolSpareUploadState() == 0 && g_destroyCalls == dBefore2 + 1 && GpuPoolSpareUploadAhead(bytes) == 3,
+              "spareup (defensive): an upload allocator's deletion through the hook destroys its ready pool; nothing is requested after the end");
     }
 
     GpuPoolSpareTestEnd();

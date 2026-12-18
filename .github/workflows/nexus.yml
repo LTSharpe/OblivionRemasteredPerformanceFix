@@ -49,6 +49,7 @@ jobs:
           for f in "OblivionPerfFix-$ver.zip" "OblivionPerfFix-$ver-GamePass.zip"; do test -f "$f" || { echo "::error::$f missing"; exit 1; }; done
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "obse=$(test -f "OblivionPerfFix-$ver-OBSE.zip" && echo 1)" >> "$GITHUB_OUTPUT"
+          echo "reporttool=$(test -f "OblivionPerfFix-$ver-ReportTool.zip" && echo 1)" >> "$GITHUB_OUTPUT"
           # A short plain-text changelog for Nexus, which shows markdown as raw text: this version's "**In short:**"
           # paragraph of CHANGELOG.md, markdown removed, plus a link to the full notes on GitHub (only the link for a
           # version without that paragraph). Until 2.0.0 the whole section went up, raw: tens of kB per version.
@@ -88,6 +89,7 @@ jobs:
         env:
           KEY: ${{ secrets.NEXUSMODS_API_KEY }}
           OBSE_SCOPED: ${{ vars.NEXUS_FILE_ID_OBSE }}
+          REPORT_SCOPED: ${{ vars.NEXUS_FILE_ID_REPORTTOOL }}
         run: |
           api=https://api.nexusmods.com/v3/games/oblivionremastered
           file_of() { curl -sSf -H "apikey: $KEY" "$api/mod-file-versions/$1" | jq -er .data.file.id; }
@@ -95,6 +97,7 @@ jobs:
           echo "steam=$(file_of 23930)" >> "$GITHUB_OUTPUT"
           echo "gamepass=$(file_of 23931)" >> "$GITHUB_OUTPUT"
           if [ -n "$OBSE_SCOPED" ]; then echo "obse=$(file_of "$OBSE_SCOPED")" >> "$GITHUB_OUTPUT"; fi
+          if [ -n "$REPORT_SCOPED" ]; then echo "reporttool=$(file_of "$REPORT_SCOPED")" >> "$GITHUB_OUTPUT"; fi
           cat "$GITHUB_OUTPUT"
 
       - name: Steam
@@ -132,5 +135,19 @@ jobs:
           file_id: ${{ steps.ids.outputs.obse }}
           filename: OblivionPerfFix-${{ steps.files.outputs.version }}-OBSE.zip
           display_name: OblivionPerfFix ${{ steps.files.outputs.version }} OBSE64
+          version: ${{ steps.files.outputs.version }}
+          archive_existing_version: 'true'
+
+      # The report tool zip (optional file) needs its own Nexus file entry first (one manual upload on the mod page, category
+      # Optional); then set the repository variable NEXUS_FILE_ID_REPORTTOOL to the number in that file's download link and
+      # later versions go up here. Until then this step is skipped.
+      - name: Report tool (optional file)
+        if: steps.key.outputs.ok == '1' && steps.files.outputs.reporttool == '1' && steps.ids.outputs.reporttool != ''
+        uses: Nexus-Mods/upload-action@98532f7670c27cbecc78fae03fa3e278147827e2  # v1.0.0-beta.11
+        with:
+          api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+          file_id: ${{ steps.ids.outputs.reporttool }}
+          filename: OblivionPerfFix-${{ steps.files.outputs.version }}-ReportTool.zip
+          display_name: OblivionPerfFix ${{ steps.files.outputs.version }} Report tool
           version: ${{ steps.files.outputs.version }}
           archive_existing_version: 'true'

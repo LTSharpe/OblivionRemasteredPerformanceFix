@@ -2,6 +2,8 @@
 // main.cpp calls this at start-up and then every second (MonitorThread), so most fixes can be switched live.
 #include "common.h"
 
+#include <algorithm>
+
 namespace opf {
 
 Config LoadConfig(const wchar_t* iniPath)
@@ -41,6 +43,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.bowSneakAttackFix = get(L"Fixes", L"BowSneakAttackFix", c.bowSneakAttackFix) != 0;
     c.stuckEffectLookFix = get(L"Fixes", L"StuckEffectLookFix", c.stuckEffectLookFix) != 0;
     c.switchLookRestoreFix = get(L"Fixes", L"SwitchLookRestoreFix", c.switchLookRestoreFix) != 0;
+    c.mapTitleFix = get(L"Fixes", L"MapTitleFix", c.mapTitleFix) != 0;
     c.persuasionWheelResetFix = get(L"Fixes", L"PersuasionWheelResetFix", c.persuasionWheelResetFix) != 0;
     c.gateParentStateFix = get(L"Fixes", L"GateParentStateFix", c.gateParentStateFix) != 0;
     c.worldSoundPositionFix = get(L"Fixes", L"WorldSoundPositionFix", c.worldSoundPositionFix) != 0;
@@ -133,6 +136,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.repathParallelThreads = get(L"Fixes", L"RepathParallelThreads", c.repathParallelThreads);
     c.repathEarly = get(L"Fixes", L"RepathEarly", c.repathEarly);
     c.repathDefer = get(L"Fixes", L"RepathDefer", c.repathDefer);
+    c.menuCloseCapSkip = get(L"Fixes", L"MenuCloseCapSkip", c.menuCloseCapSkip);
     c.capSleepSkip = get(L"Fixes", L"CapSleepSkip", c.capSleepSkip);
     c.capSleepSkipMaxMs = get(L"Fixes", L"CapSleepSkipMaxMs", c.capSleepSkipMaxMs);
     c.capSleepSkipAddBack = get(L"Fixes", L"CapSleepSkipAddBack", c.capSleepSkipAddBack);
@@ -159,6 +163,8 @@ Config LoadConfig(const wchar_t* iniPath)
     c.sceneClockCarry = get(L"Fixes", L"SceneClockCarry", c.sceneClockCarry) != 0;
     c.weaponCameraStateFix = get(L"Fixes", L"WeaponCameraStateFix", c.weaponCameraStateFix) != 0;
     c.compassMountedHeadingFix = get(L"Fixes", L"CompassMountedHeadingFix", c.compassMountedHeadingFix) != 0;
+    c.cloudEmptyLayerFix = get(L"Fixes", L"CloudEmptyLayerFix", c.cloudEmptyLayerFix);
+    if (c.cloudEmptyLayerFix < 0 || c.cloudEmptyLayerFix > 2) c.cloudEmptyLayerFix = 0;
     c.horseTurnDeadBand = get(L"Fixes", L"HorseTurnDeadBand", c.horseTurnDeadBand);
     c.horseTurnDeadBandRead = c.horseTurnDeadBand;  // logged by NoteHorseTurnDeadBandIni when out of range
     if (c.horseTurnDeadBand < 0 || c.horseTurnDeadBand > 10) c.horseTurnDeadBand = 0;
@@ -188,6 +194,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.npcBodiesOneLock = get(L"Fixes", L"NpcBodiesOneLock", c.npcBodiesOneLock);
     c.clothRegisterLite = get(L"Fixes", L"ClothRegisterLite", c.clothRegisterLite);
     c.menuLoadPreload = get(L"Fixes", L"MenuLoadPreload", c.menuLoadPreload) != 0 ? 1 : 0;
+    c.menuInputContextCache = get(L"Fixes", L"MenuInputContextCache", c.menuInputContextCache);
     {
         const int v = get(L"Fixes", L"UnfreezeClothSkip", c.unfreezeClothSkip);
         c.unfreezeClothSkip = v != 0 ? 1 : 0;
@@ -306,8 +313,35 @@ Config LoadConfig(const wchar_t* iniPath)
     c.drawBehindLoading = get(L"Fixes", L"DrawBehindLoadingScreen", c.drawBehindLoading);
     c.mapPopupSpread = get(L"Fixes", L"MapPopupSpread", c.mapPopupSpread);
     c.mapIconKeep = get(L"Fixes", L"MapIconKeep", c.mapIconKeep);
+    c.mapLocalListOnce = get(L"Fixes", L"MapLocalListOnce", c.mapLocalListOnce) != 0 ? 1 : 0;
+    c.mapLocalCaptureOnce = get(L"Fixes", L"MapLocalCaptureOnce", c.mapLocalCaptureOnce) != 0 ? 1 : 0;
+    c.mapIconKeepInOpen = get(L"Fixes", L"MapIconKeepInOpen", c.mapIconKeepInOpen) != 0 ? 1 : 0;
+    c.mapPlayerTurnReuse = get(L"Fixes", L"MapPlayerTurnReuse", c.mapPlayerTurnReuse) != 0 ? 1 : 0;
+    {  // MapIconAhead: 0 off, 1 on; + 2 (L1) and + 4 (C2), see map_spread.cpp; any other value counts as on with its bits 2 and 4
+        const int v = get(L"Fixes", L"MapIconAhead", c.mapIconAhead);
+        c.mapIconAhead = v > 0 ? (v & 7) | 1 : v != 0 ? 1 : 0;
+    }
+    c.mapHiddenListLater = get(L"Fixes", L"MapHiddenListLater", c.mapHiddenListLater);  // 2 is a lab value (SetMapColdKeys)
     c.gpuMenuShot = get(L"Fixes", L"GpuMenuShot", c.gpuMenuShot);
+    c.gpuMenuShotSpare = get(L"Fixes", L"GpuMenuShotSpare", c.gpuMenuShotSpare) != 0 ? 1 : 0;
+    c.gpuMenuShotSpareUploadAhead = get(L"Fixes", L"GpuMenuShotSpareUploadAhead", c.gpuMenuShotSpareUploadAhead) != 0 ? 1 : 0;  // hidden (spareup)
+    c.gpuMenuShotProbeAhead = get(L"Fixes", L"GpuMenuShotProbeAhead", c.gpuMenuShotProbeAhead) != 0 ? 1 : 0;
+    c.gpuMenuShotBuffersAhead = get(L"Fixes", L"GpuMenuShotBuffersAhead", c.gpuMenuShotBuffersAhead) != 0 ? 1 : 0;
     c.menuGpuWarm = get(L"Fixes", L"MenuGpuWarm", c.menuGpuWarm);
+    c.menuPrebuildLoad = get(L"Fixes", L"MenuPrebuildLoad", c.menuPrebuildLoad);
+    c.menuPrebuildMB = get(L"Fixes", L"MenuPrebuildMB", c.menuPrebuildMB);
+    c.menuPageAhead = get(L"Fixes", L"MenuPageAhead", c.menuPageAhead);
+    c.menuPageAheadMB = get(L"Fixes", L"MenuPageAheadMB", c.menuPageAheadMB);
+    c.menuPageAheadIdle = get(L"Fixes", L"MenuPageAheadIdle", c.menuPageAheadIdle);
+    c.menuPageAheadTabs = get(L"Fixes", L"MenuPageAheadTabs", c.menuPageAheadTabs);
+    c.menuPageAheadSlate = get(L"Fixes", L"MenuPageAheadSlate", c.menuPageAheadSlate);
+    c.mapPageAhead = get(L"Fixes", L"MapPageAhead", c.mapPageAhead);
+    c.mapPageAheadIdle = get(L"Fixes", L"MapPageAheadIdle", c.mapPageAheadIdle);
+    c.mapPageSlateAhead = get(L"Fixes", L"MapPageSlateAhead", c.mapPageSlateAhead);
+    c.menuHintAhead = get(L"Fixes", L"MenuHintAhead", c.menuHintAhead);
+    c.menuUnusedPageDrop = get(L"Fixes", L"MenuUnusedPageDrop", c.menuUnusedPageDrop);
+    c.menuOldHintDrop = get(L"Fixes", L"MenuOldHintDrop", c.menuOldHintDrop) != 0 ? 1 : 0;
+    c.menuPrebuildMap = get(L"Fixes", L"MenuPrebuildMap", c.menuPrebuildMap);
     c.menuGpuWarmSignals = get(L"Fixes", L"MenuGpuWarmSignals", c.menuGpuWarmSignals);
     c.monitorNativeCache = get(L"Fixes", L"MonitorNativeCache", c.monitorNativeCache);
     if (c.monitorNativeCache) c.monitorNativeCache = 1;  // the public build has no verify mode: 2 reads as on
@@ -317,6 +351,29 @@ Config LoadConfig(const wchar_t* iniPath)
     if (c.itemSortMemo) c.itemSortMemo = 1;  // the public build has no verify mode: 2 reads as on
     c.itemTileFast = get(L"Fixes", L"ItemTileFast", c.itemTileFast);
     if (c.itemTileFast) c.itemTileFast = 1;  // the public build has no verify mode: 2 reads as on
+    c.mapIconBuildOnce = get(L"Fixes", L"MapIconBuildOnce", c.mapIconBuildOnce);
+    if (c.mapIconBuildOnce) c.mapIconBuildOnce = 1;  // the public build has no verify mode: 2 reads as on
+    c.mapTileCarry = get(L"Fixes", L"MapTileCarry", c.mapTileCarry);
+    if (c.mapTileCarry == 2) c.mapTileCarry = 1;  // the public build has no verify mode: 2 reads as on (other values: off)
+    c.mapOpenSplit = get(L"Fixes", L"MapOpenSplit", c.mapOpenSplit);
+    if (c.mapOpenSplit) c.mapOpenSplit = 1;  // the public build has no lab modes: 2 / 3 read as on
+    c.mapOpenSplitMarginMs = get(L"Fixes", L"MapOpenSplitMarginMs", c.mapOpenSplitMarginMs);
+    c.screenshotReadbackKeep = get(L"Fixes", L"ScreenshotReadbackKeep", c.screenshotReadbackKeep) != 0 ? 1 : 0;
+    c.captureFsrCopySkip = get(L"Fixes", L"CaptureFsrCopySkip", c.captureFsrCopySkip) != 0 ? 1 : 0;
+    c.transientHeapKeepMB = get(L"Fixes", L"TransientHeapKeepMB", c.transientHeapKeepMB);
+    if (c.transientHeapKeepMB < 0) c.transientHeapKeepMB = 0;
+    if (c.transientHeapKeepMB > 1024) c.transientHeapKeepMB = 1024;
+    c.captureShadowPoolKeep = get(L"Fixes", L"CaptureShadowPoolKeep", c.captureShadowPoolKeep) != 0 ? 1 : 0;
+    c.menuPreviewRefreshOnce = get(L"Fixes", L"MenuPreviewRefreshOnce", c.menuPreviewRefreshOnce);
+    if (c.menuPreviewRefreshOnce) c.menuPreviewRefreshOnce = 1;  // the public build has no lab log mode: 2 reads as on
+    c.menuPreviewRefreshLater = get(L"Fixes", L"MenuPreviewRefreshLater", c.menuPreviewRefreshLater) != 0 ? 1 : 0;
+    c.mapOpenSplitIcons = get(L"Fixes", L"MapOpenSplitIcons", c.mapOpenSplitIcons) != 0 ? 1 : 0;
+    c.mapOpenPageFirst = get(L"Fixes", L"MapOpenPageFirst", c.mapOpenPageFirst) != 0;
+    c.mapLocalCaptureLazy = get(L"Fixes", L"MapLocalCaptureLazy", c.mapLocalCaptureLazy) != 0;
+    c.mapLocalCaptureInsideLater = get(L"Fixes", L"MapLocalCaptureInsideLater", c.mapLocalCaptureInsideLater) != 0 ? 1 : 0;
+    c.mapLocalShadersAhead = get(L"Fixes", L"MapLocalShadersAhead", c.mapLocalShadersAhead) != 0 ? 1 : 0;
+    c.mapCaptureAnimWakeFix = get(L"Fixes", L"MapCaptureAnimWakeFix", c.mapCaptureAnimWakeFix) != 0;
+    c.mapPopupSpreadMouseQuiet = get(L"Fixes", L"MapPopupSpreadMouseQuiet", c.mapPopupSpreadMouseQuiet);
     c.waterRebuildSkip = get(L"Fixes", L"WaterRebuildSkip", c.waterRebuildSkip);
     if (c.waterRebuildSkip) c.waterRebuildSkip = 1;  // the public build has no verify mode: 2 reads as on
     c.npcCreationPacing = get(L"Fixes", L"NpcCreationPacing", c.npcCreationPacing) != 0;

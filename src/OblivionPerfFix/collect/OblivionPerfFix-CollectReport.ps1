@@ -18,8 +18,10 @@ What it does, exactly:
   scrubbed: that is why it is only added after a question, and it is the first thing left out when the zip would pass 10 MB.
 
 Parameters (all optional; the defaults are what a player wants):
-  -GameDir <folder>        the folder with OblivionPerfFix.ini / .log (default: the folder of this script; when that has none
-                           of them, the script looks for the game on Steam and in XboxGames)
+  -GameDir <folder>        the folder with OblivionPerfFix.ini / .log (it may also be given as the first argument). Default:
+                           the folder of this script when it holds them (the tool can sit next to the DLL), otherwise the script
+                           finds the game itself: Steam (registry and library folders), XboxGames on every drive (Game Pass),
+                           and the OBSE\Plugins folder. The tool can be extracted and run from anywhere.
   -DocumentsRoot <folders> where "My Games\Oblivion Remastered\Saved" is looked for (default: the usual places, OneDrive too)
   -OutDir <folder>         where the zip goes (default: next to this script)
   -Minidump Ask|Yes|No     the crash dump question (default Ask; Enter at the question = yes)
@@ -32,7 +34,7 @@ Parameters (all optional; the defaults are what a player wants):
 #>
 [CmdletBinding()]
 param(
-    [string]$GameDir,
+    [Parameter(Position = 0)][string]$GameDir,
     [string[]]$DocumentsRoot,
     [string]$OutDir,
     [ValidateSet('Ask', 'Yes', 'No')][string]$Minidump = 'Ask',
@@ -153,8 +155,11 @@ function Get-GameRoots {
     try {
         foreach ($dr in [IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady }) {
             $x = Join-Path $dr.RootDirectory.FullName 'XboxGames'
-            $roots.Add((Join-Path $x 'The Elder Scrolls IV - Oblivion Remastered'))
-            $roots.Add((Join-Path $x 'The Elder Scrolls IV - Oblivion Remastered\Content'))
+            # the Xbox app names the folder "The Elder Scrolls IV- Oblivion Remastered" (no space before the dash); older notes say " - "
+            foreach ($gn in 'The Elder Scrolls IV- Oblivion Remastered', 'The Elder Scrolls IV - Oblivion Remastered') {
+                $roots.Add((Join-Path $x $gn))
+                $roots.Add((Join-Path $x "$gn\Content"))
+            }
         }
     } catch { }
     return @($roots)
@@ -568,7 +573,7 @@ function Test-CrashMatch($ci, $rec) {
 $sep = ('-' * 64)
 Write-Host $sep
 Write-Host ' OblivionPerfFix: collect a crash / hang report'
-Write-Host ' Reads some files, writes ONE zip next to this script. Changes nothing else, sends nothing.'
+Write-Host ' Reads some files, writes ONE zip (next to this script). Changes nothing else, sends nothing.'
 Write-Host $sep
 
 if ($GameDir) { $startDir = $GameDir } else { $startDir = $here }
@@ -581,7 +586,7 @@ $savedDirs = @(Get-SavedFolders)
 # a tool started from the wrong folder makes a zip without the mod's DLL or ini: say so first
 $warnLines = New-Object System.Collections.Generic.List[string]
 if (-not $modDirs.Count) {
-    $warnLines.Add("No OblivionPerfFix files were found next to this tool or in the usual game folders: the zip will hold little of use. Copy this tool into the folder that holds version.dll and run it again.")
+    $warnLines.Add("No OblivionPerfFix files were found next to this tool or in the usual game folders: the zip will hold little of use. Run the tool again with the folder that holds version.dll as its first argument (or copy the tool into that folder).")
 } else {
     $startFull = $null
     try { $startFull = (Resolve-Path -LiteralPath $startDir -ErrorAction Stop).Path } catch { }
@@ -593,16 +598,14 @@ if (-not $modDirs.Count) {
         if (-not (Test-Path -LiteralPath (Join-Path $m 'OblivionPerfFix.ini') -PathType Leaf)) { $miss += 'OblivionPerfFix.ini' }
         if ($miss.Count) { $warnLines.Add("The folder $m has no " + ($miss -join ' and no ') + ': it may not be the folder of the mod.') }
     }
-    if (-not $startIsMod) {
-        $warnLines.Add("This tool was started from a folder without the mod's DLL or ini ($startDir); it used the game folder it found instead. To be sure it is the right game, copy this tool next to version.dll and run it again.")
-    }
+    # started from some other folder: normal for the separate report tool, the game folder was found by itself (listed below as "Mod folder")
 }
 foreach ($w in $warnLines) { Write-Host (' WARNING: ' + (Protect-Text $w)) -ForegroundColor Yellow }
 
 if (-not $modDirs.Count) {
     Note 'no OblivionPerfFix files found (no ini, log or crash report): the mod may not be installed, or this script is not in the mod folder'
     Write-Host ' No OblivionPerfFix files found next to this script or in the usual game folders.'
-    Write-Host ' Copy this script into the game folder that holds version.dll (OblivionRemastered\Binaries\Win64, or WinGDK on Game Pass).'
+    Write-Host ' Give the folder that holds version.dll (OblivionRemastered\Binaries\Win64, or WinGDK on Game Pass) as the first argument, or copy this script there.'
 }
 foreach ($m in $modDirs) { Write-Host (' Mod folder : ' + (Protect-Text $m)) }
 foreach ($m in $mo2LogDirs) { Write-Host (' MO2 files  : ' + (Protect-Text $m)) }

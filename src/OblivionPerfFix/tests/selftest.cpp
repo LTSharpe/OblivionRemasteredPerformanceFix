@@ -294,7 +294,7 @@ static void FakePoolClean(void*, uint64_t lag, bool force)
 // ---- fakes for NpcCreationPacing (NPC creation pacing): a pairing queue simulator ----
 // Commands of one OT frame are posted before the GT frame that may read them; reading past the last posted end command
 // would mean the GT waits for an OT frame that itself waits for this GT frame: the simulator flags that as a deadlock.
-enum FakeKind { kFakeEnd, kFakeCreate, kFakeGeneric };
+enum FakeKind { kFakeEnd, kFakeCreate, kFakeGeneric, kFakeOpen };  // kFakeOpen: MapOpenSplit's map open command
 struct FakeCmd {
     void* vtable;
     int kind;
@@ -327,6 +327,7 @@ static void FakeSemUnlock(void*) { ++g_pcSem; }
 static void* FakeFindSession(void*, int32_t) { return g_pcSession; }
 static void* g_pcCreateHook = nullptr;
 static void* g_pcGenericHook = nullptr;
+static void* g_pcOpenHook = nullptr;  // MapOpenSplit's Execute hook (selftest_mapopensplit.h)
 static int g_pcOtherSessionRuns = 0;
 static int g_pcRevEnds = 0;          // reverse end commands the GT sent (the OT may post its next frame after each)
 static uint8_t g_pcWriter[0x100];    // the GT's writer session (open flag at +0x4E)
@@ -347,7 +348,9 @@ static uint8_t FakeRunSession(void*, int32_t key)
             g_pcSession[0x4C] = 0;
         } else {
             using Exec = uint64_t (*)(void*);
-            const uint64_t size = reinterpret_cast<Exec>(c->kind == kFakeCreate ? g_pcCreateHook : g_pcGenericHook)(c);
+            const uint64_t size = reinterpret_cast<Exec>(c->kind == kFakeCreate ? g_pcCreateHook
+                                                         : c->kind == kFakeOpen ? g_pcOpenHook
+                                                                                : g_pcGenericHook)(c);
             if (size) ++g_pcHead;
         }
         if (!g_pcSession[0x4C]) return 4;
@@ -639,6 +642,14 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_stmemo.h"          // StringTableMemo: GetAssetReference by pattern on the mapped exe, the memo logic with a fake
 #include "selftest_nativecache.h"     // MonitorNativeCache: the preferred-mode keep / ask-again rules with fakes, the real look-up
 #include "selftest_oldmenufix.h"        // ItemSortMemo: the container list build sites by pattern on the mapped exe, logic with a fake
+#include "selftest_mapopenpage.h"       // MapOpenPageFirst: discovery, fail closed, the three hooks with a fake view model and the game's setter
+#include "selftest_mapbuildonce.h"      // MapIconBuildOnce: the map marker build sites by pattern on the mapped exe, logic with fakes
+#include "selftest_capshadow.h"         // CaptureShadowPoolKeep: the call and field by pattern on the mapped exe, the wrapper on a fake pool
+#include "selftest_maplocal3.h"         // ScreenshotReadbackKeep, CaptureFsrCopySkip, TransientHeapKeepMB: sites by pattern, logic with fakes
+#include "selftest_previewonce.h"       // MenuPreviewRefreshOnce: sites by pattern on the mapped exe, the stub, the holding rule
+#include "selftest_mapopensplit.h"      // MapOpenSplit: sites by pattern on the mapped exe, patch shapes, the split with the pacing fakes
+#include "selftest_mapcapture.h"         // MapLocalCapture keys: native-table entries and globals on the mapped exe, logic with fakes
+#include "selftest_mapanim.h"            // MapCaptureAnimWakeFix: sites on the mapped exe, stub and logic with fakes
 #include "selftest_gpushot.h"         // GpuMenuShot: sites by pattern on the mapped exe, the shader arithmetic, the shader on this GPU
 #include "selftest_thumbleft.h"        // SaveThumbLeftoverFix: sites by pattern, the removal decision, the bound-entry search
 #include "selftest_shotrebind.h"       // MenuShotRebindFix: sites by pattern, the hook with fakes
@@ -658,7 +669,10 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_starlight.h"     // StarlightWorldChangeFix: discovery, fail-closed copies, install, the hook with fakes
 #include "selftest_starlightload.h" // StarlightLoadFix: discovery, fail-closed copies, install, the hooks with fakes (#58)
 #include "selftest_persub.h"        // PersuasionSubtitleFix: discovery, fail closed, install, the override with fakes
+#include "selftest_maptitle.h"       // MapTitleFix: discovery, fail closed, install, the game's page setter on a fake view model
 #include "selftest_perswheel.h"      // PersuasionWheelResetFix: discovery, fail closed, install, the hook with fakes (S-130)
+#include "selftest_menupageahead.h"  // MenuPageAhead: CreateInstanceInternal pattern, schedule and hand-out rules (S-051 stage 2)
+#include "selftest_menuprebuild.h"   // MenuPrebuildLoad: discovery, the loading-screen state machine with fakes (S-051 P2)
 #include "selftest_gpuwarm.h"        // MenuGpuWarm: discovery, the counting stubs on fakes, the state machine with a fake cvar (S-108)
 #include "selftest_drywater.h"      // WaterVolumeDryGroundFix: discovery, pins, fail closed, install, the hook with fakes (S-122 / #64)
 #include "selftest_pairedref.h"     // PairedRefLoadedGuard: discovery, fail closed, install, the stub
@@ -672,6 +686,7 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include <limits>
 #include "selftest_armswim.h"      // ArmsAfterSwimFix: discovery, install, the stub on fakes
 #include "selftest_sceneclock.h"   // SceneClockCarry: discovery, fail closed, install, the stub on a test clock (S-116)
+#include "selftest_cloudlayer.h"   // CloudEmptyLayerFix: discovery, the rule on a made set, install (S-118)
 #include "selftest_compass.h"      // CompassMountedHeadingFix: discovery, the maths, install
 #include "selftest_horseturn.h"     // HorseTurnDeadBand: discovery, the decision on stick sequences, install
 #include "selftest_switchlook.h"    // SwitchLookRestoreFix: the rules on fakes through the hook, discovery, install (S-120)
@@ -3298,8 +3313,13 @@ int wmain(int argc, wchar_t** argv)
     persub::Run(game);
     // PersuasionWheelResetFix (selftest_perswheel.h): S-130, the persuasion wheel readied after a net-zero round.
     perswheel::Run(game);
+    maptitle::Run(game);
     // MenuGpuWarm (selftest_gpuwarm.h): S-108, the card kept busy while a player menu closes.
     gpuwarm::Run(game);
+    // MenuPrebuildLoad (selftest_menuprebuild.h): S-051 P2, the player menu built behind a loading screen.
+    menuprebuild::Run(game);
+    // MenuPageAhead (selftest_menupageahead.h): S-051 stage 2, spare player-menu pages.
+    menupageahead::Run(game);
     // WaterVolumeDryGroundFix (selftest_drywater.h): S-122 / issue #64, PR #75.
     drywater::Run(game);
     // PairedRefLoadedGuard (selftest_pairedref.h): issue #65.
@@ -4368,6 +4388,8 @@ int wmain(int argc, wchar_t** argv)
     aswim::Run(game);
     // SceneClockCarry (selftest_sceneclock.h): S-116 / #66, the old engine's scene-clock adds, then the stub on a test clock.
     sceneclock::Run(game);
+    // CloudEmptyLayerFix (selftest_cloudlayer.h): the parameter block's function, the rule on a made set, install.
+    cloudlayer::Run(game);
     // CompassMountedHeadingFix (selftest_compass.h): the compass setter, bridge, offset function and HUD heading; maths; install.
     cmps::Run(game);
     // HorseTurnDeadBand (selftest_horseturn.h): PhysicsRotation, the horse's turn target and its vtable slot; decision; install.
@@ -6147,6 +6169,10 @@ int wmain(int argc, wchar_t** argv)
             restore.hairActorWeak = pi.hairActorWeak;
             NpcPacingTestSetup(restore);
         }
+
+        // MapOpenSplit (mapopensplit 2026-12-14): the map open command held at its push, the run ended there, the push at
+        // the next frame edge, the queue on in stock order, S / E paid; the earlier replay points; the reorder check
+        MapOpenSplitPacingRun(pi.runHook, pi.endHook);
 
         // PacingBaseGate (basegate 2026-11-12): frames are cap sleep (NpcPacingTestFrameEdge) -> RunSession(-1) -> the actor
         // tick (the clock moves by the frame's base) -> the post-actor tick (end) -> delegate arrivals -> 1.5 ms to the next
@@ -8180,7 +8206,16 @@ int wmain(int argc, wchar_t** argv)
     WaterRebuildSkipRun(game);      // WaterRebuildSkip (selftest_waterskip.h): discovery only (nothing installed), logic on fakes
     StringTableMemoRun(game);       // StringTableMemo (selftest_stmemo.h): discovery only (nothing installed), logic with a fake
     nmc::Run();                     // MonitorNativeCache (selftest_nativecache.h)
+    nmc::RegistryRun();             // MonitorNativeCache's registry part with fakes: a failed device id gives no key (#84)
     OldMenuFixRun(game);            // ItemSortMemo (selftest_oldmenufix.h): discovery only, logic with a fake
+    MapBuildOnceRun(game);          // MapIconBuildOnce (selftest_mapbuildonce.h): discovery, patch shape, logic and thunk with fakes
+    CaptureShadowPoolRun(game);     // CaptureShadowPoolKeep (selftest_capshadow.h)
+    MapLocal3Run(game);             // ScreenshotReadbackKeep, CaptureFsrCopySkip, TransientHeapKeepMB (selftest_maplocal3.h)
+    PreviewRefreshOnceRun(game);    // MenuPreviewRefreshOnce (selftest_previewonce.h)
+    mapopenpage::Run(game);         // MapOpenPageFirst (selftest_mapopenpage.h): installed, run with fakes, taken out again
+    MapOpenSplitRun(game);          // MapOpenSplit (selftest_mapopensplit.h): discovery and patch shapes (nothing installed), logic
+    MapCaptureRun(game);            // MapLocalCapture keys (selftest_mapcapture.h)
+    MapAnimRun(game);               // MapCaptureAnimWakeFix (selftest_mapanim.h)
     GpuShotRun(game);               // GpuMenuShot (selftest_gpushot.h): discovery only, the shader's arithmetic, the shader on this GPU
     ThumbLeftoverRun(game);         // SaveThumbLeftoverFix (selftest_thumbleft.h)
     ShotRebindRun(game);            // MenuShotRebindFix (selftest_shotrebind.h)

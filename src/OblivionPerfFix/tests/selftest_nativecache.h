@@ -5,6 +5,9 @@
 // SetupDiGetClassDevsExW clears a stale "no more items" last error (the stock EDID loop's precondition).
 #pragma once
 
+#include <cfgmgr32.h>
+#include <setupapi.h>
+
 namespace nmc {
 
 struct Fake {
@@ -288,6 +291,67 @@ inline void Run()
         }
         FreeLibrary(setup);
     }
+}
+
+// The registry part with fake setupapi / cfgmgr32 / advapi32 calls (#84, MikalaiKryvusha): one monitor device with an EDID
+// value; a readable device id gives the same non-empty bytes twice; a failed device id gives no bytes (no key: Windows is
+// asked), also on the second identical failure, so no kept answer can be reused on it.
+namespace reg {
+inline CONFIGRET g_idResult = CR_SUCCESS;
+inline int g_idCalls = 0;
+inline HDEVINFO WINAPI ClassDevs(const GUID*, PCWSTR, HWND, DWORD, HDEVINFO, PCWSTR, PVOID) { return reinterpret_cast<HDEVINFO>(0x10); }
+inline BOOL WINAPI EnumInfo(HDEVINFO, DWORD i, PSP_DEVINFO_DATA d)
+{
+    if (i >= 1) {
+        SetLastError(ERROR_NO_MORE_ITEMS);
+        return FALSE;
+    }
+    d->DevInst = 0x77;
+    return TRUE;
+}
+inline HKEY WINAPI OpenKey(HDEVINFO, PSP_DEVINFO_DATA, DWORD, DWORD, DWORD, REGSAM) { return reinterpret_cast<HKEY>(0x20); }
+inline BOOL WINAPI Destroy(HDEVINFO) { return TRUE; }
+inline CONFIGRET WINAPI DeviceId(DEVINST, PWSTR id, ULONG n, ULONG)
+{
+    ++g_idCalls;
+    if (g_idResult == CR_SUCCESS) wcsncpy_s(id, n, L"DISPLAY\\ABC1234\\5&1&UID256", _TRUNCATE);
+    return g_idResult;
+}
+inline LSTATUS WINAPI EnumValue(HKEY, DWORD i, LPWSTR name, LPDWORD nameLen, LPDWORD, LPDWORD type, LPBYTE data, LPDWORD dataLen)
+{
+    if (i >= 1) return ERROR_NO_MORE_ITEMS;
+    wcsncpy_s(name, *nameLen, L"EDID", _TRUNCATE);
+    *nameLen = 4;
+    *type = REG_BINARY;
+    for (DWORD k = 0; k < 128 && k < *dataLen; ++k) data[k] = static_cast<BYTE>(k * 7);
+    *dataLen = 128;
+    return ERROR_SUCCESS;
+}
+inline LSTATUS WINAPI CloseKey(HKEY) { return ERROR_SUCCESS; }
+inline LSTATUS WINAPI OpenSubKey(HKEY, LPCWSTR, DWORD, REGSAM, PHKEY) { return ERROR_FILE_NOT_FOUND; }
+}  // namespace reg
+
+inline void RegistryRun()
+{
+    MonitorRegistryTestSetup(reinterpret_cast<void*>(&reg::ClassDevs), reinterpret_cast<void*>(&reg::EnumInfo),
+                             reinterpret_cast<void*>(&reg::OpenKey), reinterpret_cast<void*>(&reg::Destroy),
+                             reinterpret_cast<void*>(&reg::DeviceId), reinterpret_cast<void*>(&reg::EnumValue),
+                             reinterpret_cast<void*>(&reg::CloseKey), reinterpret_cast<void*>(&reg::OpenSubKey));
+    std::vector<uint8_t> a, b, c, d;
+    reg::g_idResult = CR_SUCCESS;
+    SampleMonitorRegistry(a);
+    SampleMonitorRegistry(b);
+    reg::g_idResult = CR_FAILURE;
+    SampleMonitorRegistry(c);
+    SampleMonitorRegistry(d);
+    reg::g_idResult = CR_SUCCESS;
+    MonitorRegistryTestSetup(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    Check(!a.empty() && a == b && reg::g_idCalls == 4,
+          "MonitorNativeCache registry part (fakes): a readable device id and EDID give the same non-empty bytes twice");
+    Check(c.empty() && d.empty(),
+          "MonitorNativeCache registry part (fakes): a failed device id gives no bytes (no key, Windows asked), also on a second "
+          "identical failure (#84)");
+    if (a.empty() || c.size() || d.size()) printf("    bytes: ok %zu/%zu, failed id %zu/%zu\n", a.size(), b.size(), c.size(), d.size());
 }
 
 }  // namespace nmc

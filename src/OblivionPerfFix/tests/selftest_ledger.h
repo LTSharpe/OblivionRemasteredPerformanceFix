@@ -27,7 +27,7 @@ std::vector<std::string> Split(const std::string& s)
 
 // One frame: pre-actor tick after pre us, tick group 3 for tg us, post-actor tick, sync for sync us, the cap's sleep.
 void Frame(LedgerPacing& p, const HitchLedgerInfoOut& info, uint64_t pre, uint64_t tg, uint64_t actorRest, uint64_t sync,
-           uint64_t post, uint64_t sleep)
+           uint64_t post, uint64_t sleep, uint64_t work = 0)
 {
     g_now += pre;
     LedgerPreActorTick();
@@ -39,6 +39,8 @@ void Frame(LedgerPacing& p, const HitchLedgerInfoOut& info, uint64_t pre, uint64
     reinterpret_cast<void (*)(void*, uint8_t)>(info.syncHook)(nullptr, 1);
     g_now += post;
     LedgerSleepBegin();
+    g_now += work;  // our own work before the cap's wait (MapPageAheadIdle's build)
+    if (work) LedgerSleepWork(work);
     g_now += sleep;
     LedgerFrameEnd(p);
 }
@@ -81,7 +83,7 @@ static void Run(const GameModule& game)
     p.unitCumN += 2;
     p.flowCumUs += 1500;
     HitchLedgerTestGridAdd(5000);
-    Frame(p, info, 3000, 12000, 14000, 8000, 2000, 1000);  // 40 ms
+    Frame(p, info, 3000, 12000, 14000, 8000, 1500, 1000, 500);  // 40 ms; 0.5 of the post part came after the sleep's start
     for (int i = 0; i < 40; ++i) Frame(p, info, 2000, 6000, 1000, 3000, 1000, 3000);
     // a frame of 24 ms: under the threshold
     Frame(p, info, 2000, 6000, 9000, 3000, 1000, 3000);
