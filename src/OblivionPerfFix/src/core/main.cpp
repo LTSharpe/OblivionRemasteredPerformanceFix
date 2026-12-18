@@ -210,6 +210,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetStarlightLoadFixEnabled(cfg.starlightLoadFix);  // StarlightLoadFix: no-op unless installed at start-up
         SetPersuasionSubtitleFixEnabled(cfg.persuasionSubtitleFix);  // PersuasionSubtitleFix: no-op unless installed at start-up
         SetPersuasionWheelResetFixEnabled(cfg.persuasionWheelResetFix);  // PersuasionWheelResetFix: no-op unless installed at start-up
+        SetDialogueWeaponShadowFixEnabled(cfg.dialogueWeaponShadowFix);  // DialogueWeaponShadowFix: no-op unless installed at start-up
         SetRiddenHorseRemovalFix(cfg.riddenHorseRemovalFix);  // RiddenHorseRemovalFix: no-op unless installed at start-up
         SetEffectShaderAfterLoadFix(cfg.effectShaderAfterLoadFix);  // EffectShaderAfterLoadFix: no-op unless installed at start-up
         SetBowSneakAttackFixEnabled(cfg.bowSneakAttackFix);  // BowSneakAttackFix: no-op unless installed at start-up
@@ -489,6 +490,7 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogStarlightLoadFixStats();
             LogPersuasionSubtitleFixStats();
             LogPersuasionWheelResetFixStats();
+            LogDialogueWeaponShadowFixStats();
             LogBowSneakAttackFixStats();
             LogGateParentStateStats();  // GateParentStateFix (a line when a gate chain was corrected)
             LogStuckEffectLookStats();
@@ -1274,6 +1276,14 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         else if (OPF_INSTALL("PersuasionWheelResetFix", ApplyPersuasionWheelResetFix()))
             SetPersuasionWheelResetFixEnabled(cfg.persuasionWheelResetFix);
     } else Log("[perswheel] PersuasionWheelResetFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // DialogueWeaponShadowFix (a game bug fix: after a conversation in first person the sheathed weapons cast shadows): the
+    // calls to SetCastShadow in DeactivateWeaponShadows / ActivateWeaponShadows go to hooks, so that a conversation's end
+    // switches on only the shadows its start switched off. Only if on at start-up; then live.
+    if (cfg.dialogueWeaponShadowFix) {
+        if (!beforeGameCode) Log("[wshadow] can only be installed at start-up (loaded late here), not installed");
+        else if (OPF_INSTALL("DialogueWeaponShadowFix", ApplyDialogueWeaponShadowFix()))
+            SetDialogueWeaponShadowFixEnabled(cfg.dialogueWeaponShadowFix);
+    } else Log("[wshadow] DialogueWeaponShadowFix off in OblivionPerfFix.ini (takes a restart to switch on)");
     // PairedRefLoadedGuard (#65: the crash after an arrest's jail transfer): the old engine's
     // ReverseAltarRefLoadedState calls its reference getter through a stub that returns a scratch block of ours for a
     // released (null) reference, so its one write cannot crash; NotifyPrePlacedActorLoadedOnAltar's getter call gets a

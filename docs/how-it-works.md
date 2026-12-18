@@ -4375,6 +4375,34 @@ wheel, and ordinary rounds and reopened persuasion screens looked and played the
 
 ---
 
+### No shadows of your sheathed weapons in first person after a conversation (`DialogueWeaponShadowFix`, game bug)
+
+Reported in issue #92. On by default (`DialogueWeaponShadowFix=0` switches it off; installed when the game starts, then live).
+
+**The problem.** A display bug in the game, not a slowdown. In first person the game draws no shadow of you at all, not
+even of your feet. After talking to someone in first person, the shadows of your sheathed weapons appear on the ground
+and the walls next to you: a bow, a quiver with its arrows or a sword, with no body between them. They stay, also with
+the weapon drawn, through opening the inventory, jumping and changing equipment, until you go to third person and back.
+It also happens without OblivionPerfFix. The cause: when a conversation starts the game switches off the shadow of every
+weapon in the scene (during the close-up no weapon casts one), and when it ends it switches them all on again, whatever
+they were before. The weapons you carry in first person hang on the first-person body and had no shadow; after the
+conversation they have one.
+
+*Analogy:* someone who turns off every lamp in the house before a film and afterwards turns every lamp on, also the ones
+that were off before.
+
+**What we did.** When a conversation starts, we note which weapon parts have a shadow at that moment. When it ends, only
+those get theirs back; a part that had none is left without one. In third person, and for everyone else's weapons, the
+shadows were on before, so they come back exactly as in the stock game.
+
+**How we checked.** In the Cheydinhal chapel, first person, a bow and a quiver sheathed (8 weapon parts), one
+conversation, reading each part's cast-shadow flag: none of the 8 had it before and during the conversation and all 8
+had it afterwards, without the mod and with 2.0.1; third person and back cleared it. With the fix none of the 8 had it
+afterwards. Started in third person with the fix: all 8 had it before, none during the conversation (the game goes to
+first person for it) and all 8 again afterwards, as before.
+
+---
+
 ### No crash after an arrest's jail transfer (`PairedRefLoadedGuard`; our bug since 1.3.0-beta)
 
 [Issue #65](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/65), reported by pablo-frk, who also found

@@ -9,6 +9,19 @@ Downloads, checksums and build attestations: https://github.com/LTSharpe/Oblivio
 Bug fixes say whose bug it was: **game bug** = also happens without OblivionPerfFix (in the game, its engine or a
 driver library); **our bug** = caused by an earlier version of OblivionPerfFix.
 
+## Unreleased
+
+### Game bug fixes
+- **First person: no shadows of your sheathed weapons after a conversation** (`DialogueWeaponShadowFix`; game bug, #92):
+  after talking to someone in first person, the shadows of the bow, the quiver with its arrows or a sword appeared on
+  the ground next to you, with no body between them (in first person the game draws no shadow of you), and stayed
+  until you went to third person and back. The game switches every weapon's shadow off when a conversation starts and
+  on again when it ends, also for the first-person weapons that had none. Now a conversation's end switches on only
+  the shadows its start switched off. Measured in first person with a bow and a quiver sheathed, one conversation: 8
+  of 8 weapon meshes cast a shadow afterwards without the mod and with 2.0.1, 0 of 8 with the fix; started in third
+  person, 8 of 8 cast one afterwards with the fix, as before. `DialogueWeaponShadowFix=0`: as before. Installed when
+  the game starts, then live.
+
 ## 2.0.1
 2026-12-12. For Oblivion Remastered, Steam build 19115871 (Game Pass experimental).
 
