@@ -143,6 +143,9 @@ struct Config {
     bool persuasionWheelResetFix = true;  // PersuasionWheelResetFix (S-130, s130fix 2026-12-09; game bug fix; default 0 until a
                                        // release): guards/persuasion_wheel_reset.cpp, the persuasion wheel readied for the
                                        // next round also after a round that left the disposition unchanged (start-up, then live)
+    bool dialogueWeaponShadowFix = true;  // DialogueWeaponShadowFix (game bug fix): guards/dialogue_weapon_shadow.cpp, the end of a
+                                       // conversation switches on only the weapon shadows its start switched off (in first person
+                                       // the sheathed weapons cast none; start-up, then live)
     bool switchLookRestoreFix = true;  // SwitchLookRestoreFix (S-120, GitHub #48 follow-up; game bug fix; gh48build 2026-12-07;
                                        // default 0 until a release): guards/switch_look_restore.cpp, the Chameleon /
                                        // Invisibility look left on a character after two such effects overlapped is
@@ -1823,6 +1826,35 @@ void SetPersuasionWheelResetFixEnabled(bool enabled);  // switchable live; off =
 void LogPersuasionWheelResetFixStats();
 bool PersuasionWheelResetFixInfo(PersuasionWheelResetInfo* out);
 void PersuasionWheelResetTestSetup(void* fakeSetter);  // self-test only (nullptr = the real setter back)
+// guards/dialogue_weapon_shadow.cpp (DialogueWeaponShadowFix: a game bug; a conversation's end switched every weapon's
+// shadow on, also those of the first-person body; the two functions' calls to SetCastShadow go to hooks)
+struct DialogueWeaponShadowSites {
+    uint8_t* activate;        // ActivateWeaponShadows / DeactivateWeaponShadows (native)
+    uint8_t* deactivate;
+    uint8_t* activateCall;    // their calls to SetCastShadow
+    uint8_t* deactivateCall;
+    uint8_t* setter;          // UPrimitiveComponent::SetCastShadow
+    uint32_t flagByte;        // the cast-shadow flag: byte offset in the component, bit
+    uint8_t flagBit;
+};
+struct DialogueWeaponShadowInfo {
+    uint8_t* activateCall;    // now to the stub's second entry
+    uint8_t* deactivateCall;  // now to the stub's first entry
+    uint8_t* stub;
+    void* setter;
+    void* deactivateHook;
+    void* activateHook;
+    uint32_t flagByte;
+    uint8_t flagBit;
+    uint64_t starts, remembered, restored, leftOff, fullCalls;
+    size_t capacity;          // meshes the table remembers
+};
+bool DialogueWeaponShadowDiscover(const GameModule& game, DialogueWeaponShadowSites* out, const char** why);  // names and patterns only
+bool ApplyDialogueWeaponShadowFix();                   // start-up (two calls in the game's code)
+void SetDialogueWeaponShadowFixEnabled(bool enabled);  // switchable live; off = the game's calls
+void LogDialogueWeaponShadowFixStats();
+bool DialogueWeaponShadowFixInfo(DialogueWeaponShadowInfo* out);
+void DialogueWeaponShadowTestSetup(void* fakeSetter);  // self-test only (nullptr = the real setter back); empties the table
 // guards/gate_parent_state.cpp (S-113): GateParentStateFix (Oblivion-gate enable chains: SetDisabled replaced by the same
 // steps plus notes, the HUD map-marker loop's disabled test, the HUD update's vtable slot for the corrections)
 struct GateParentStateInfo {
