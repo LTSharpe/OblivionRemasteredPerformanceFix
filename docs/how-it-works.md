@@ -5222,6 +5222,40 @@ Either way the game runs at native resolution without frame generation until you
 | pause menu open after the alt-tab (FSR off, as the game ships) | 60 / 60 |
 | pause menu closed, with the fix | 82.6 / 39.8 (frame generation back) |
 
+### The Quests menu's A button does both of its jobs (`QuestMenuGamepadAFix`, game bug)
+
+[Issue #96](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/96). On by default
+(`QuestMenuGamepadAFix=0` switches it off from the next time the menu is opened; installed when the game starts, then
+live).
+
+**The problem.** A control bug in the game, gamepad only, not a slowdown. In the Quests menu the A button has two jobs:
+"Activate Quest" in the quest list and "Skip to Current Step" in a quest's page. Only one of them works at a time, and
+which one changes from one visit of the menu to the next, so sometimes A will not make a quest the active one and other
+times it will not skip to the current step. On the keyboard the two jobs have their own keys (Enter and F) and always
+work. It also happens without OblivionPerfFix. The cause: each menu registers its buttons as a list with a priority. The
+Quests menu's list and the list of buttons every menu shares both contain A, and both were registered with the same
+priority. When the engine builds the table of which button does what, a button two lists want goes to the list it reads
+first, and with equal priorities that order depends on how you got to the page. The map and the inventory register their
+lists with a higher priority; the Quests menu's two panels were left at the default.
+
+*Analogy:* two people share one doorbell wire, and whoever was connected first that morning gets all the rings.
+
+**What we did.** When the Quests menu registers its list, we give it the priority the map and the inventory use, so it
+is always read first, and we mark its "skip to current step" action as one that does not keep its button to itself. A
+then reaches both actions on every visit. In the quest list only "activate" does something, and in a quest's page only
+"skip to current step" does, so the two never act together.
+
+**Why nothing else changes.** Only the Quests menu's own list is touched, and only when the game asks for the default
+priority; every other menu's list is registered exactly as the game asks. The keyboard keys are as before. Tested by
+reading the player's table of buttons after reaching the Quests page in six ways (next page, previous page, closing and
+reopening the menu): without the mod A reached "activate" alone three times and "skip to current step" alone three
+times; with the fix it reached both, six of six, while Enter and F still reached their one action each and the map,
+magic and inventory pages had the same table as before. With the key switched to 0 in the same game the table was the
+game's again. Enter still activated a quest in the list and F still skipped to the current step in a quest's page. Not
+tried with a real gamepad yet: the test reads the table, it does not press the button.
+
+---
+
 <a id="frameratelimitatstart"></a>
 
 ### The saved frame-rate cap works from the start with frame generation (`FrameRateLimitAtStart`)

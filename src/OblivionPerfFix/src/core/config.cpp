@@ -78,6 +78,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.hdrMenuBackground = get(L"Fixes", L"HdrMenuBackground", c.hdrMenuBackground) != 0;
     c.hdrSaveThumbnail = get(L"Fixes", L"HdrSaveThumbnail", c.hdrSaveThumbnail) != 0;
     c.restoreFsrAfterAltTab = get(L"Fixes", L"RestoreFsrAfterAltTab", c.restoreFsrAfterAltTab) != 0;
+    c.questMenuGamepadAFix = get(L"Fixes", L"QuestMenuGamepadAFix", c.questMenuGamepadAFix) != 0;
     c.lumenKeepArrayCapacity = get(L"Fixes", L"LumenKeepArrayCapacity", c.lumenKeepArrayCapacity) != 0;
     c.lumenGroupsPrior = get(L"Fixes", L"LumenGroupsPrior", c.lumenGroupsPrior);
     if (c.lumenGroupsPrior < 0) c.lumenGroupsPrior = 0;
