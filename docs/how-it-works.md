@@ -4375,6 +4375,35 @@ wheel, and ordinary rounds and reopened persuasion screens looked and played the
 
 ---
 
+### The inventory's "Effects" box after reopening (`InventoryEffectsBoxFix`, game bug)
+
+Reported in issue #90. On by default (`InventoryEffectsBoxFix=0` switches it off; live).
+
+**The problem.** A display bug in the game, not a slowdown. In the inventory, with the item details hidden, pointing at a
+potion or an ingredient shows a small "Effects" box at the bottom right. Sometimes the row under the pointer is
+highlighted but the box does not appear, for any item, until the pointer leaves the list, the list is scrolled, the tab
+is changed or the game loses and regains the focus. It also happens without OblivionPerfFix. The cause: the inventory
+keeps a flag "the pointer is on the list", and the box is shown when the menu is told that this flag changed. The flag
+lives longer than the menu. When the inventory is closed with the pointer on an item the flag stays set; the next
+inventory builds its box hidden, the first item pointed at sets the flag to the value it already has, nothing changed, so
+the menu is told nothing and the box stays hidden. That is why it looks random in play: it depends on where the pointer
+was when the inventory was last closed.
+
+*Analogy:* a shop bell that only rings when the door goes from closed to open. If the door was left open overnight, the
+first customer of the morning walks in without a ring.
+
+**What we did.** Setting the flag to "on the list" now always tells the menu, also when the flag was already set. Setting
+it to "not on the list" tells the menu only when it was set, as before. It is one byte in the game's own function.
+
+**Why nothing else changes.** The flag gets the same value as in the stock game in every case; the only difference is
+that the menu hears "the pointer is on the list" again when it already was. Tested with the real pointer, the inventory
+always closed with the pointer on an item: without the mod the box was missing 12 of 12 times and with 2.0.1 30 of 30;
+with the fix it was shown 12 of 12 times, and with the key switched off in the same game it was missing again 4 of 4.
+The box stayed as it was while the pointer rested on a row or moved from row to row, and went away when the pointer left
+the list.
+
+---
+
 ### No crash after an arrest's jail transfer (`PairedRefLoadedGuard`; our bug since 1.3.0-beta)
 
 [Issue #65](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/65), reported by pablo-frk, who also found

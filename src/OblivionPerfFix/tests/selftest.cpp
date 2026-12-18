@@ -7030,6 +7030,19 @@ int wmain(int argc, wchar_t** argv)
         Check(FindNavmeshBuildNoBusyWait(), "navmesh: found again after a toggle");
     }
 
+    // InventoryEffectsBoxFix: the inventory view model's list-hover setter (build 19115871: exe+0x49307C0, flag at +0x131),
+    // found through the reflected name "SetIsListViewHovered"; the compare's opcode byte becomes OR.
+    if (Installed(FindInventoryEffectsBoxFix(), "inventory list-hover setter found")) {
+        uint8_t* site = InventoryEffectsBoxSite();
+        Check(site == game.base + 0x49307C4, "fxbox: the compare at exe+0x49307C4");
+        Check(site[0] == 0x38 && site[1] == 0x91 && site[2] == 0x31 && site[3] == 0x01 && site[6] == 0x74, "fxbox: cmp [rcx+131h],dl; jz");
+        SetInventoryEffectsBoxFix(true);
+        Check(site[0] == 0x08 && site[1] == 0x91 && site[6] == 0x74, "fxbox on: or [rcx+131h],dl; jz (skips only false over false)");
+        SetInventoryEffectsBoxFix(false);
+        Check(site[0] == 0x38, "fxbox off: cmp again");
+        Check(FindInventoryEffectsBoxFix(), "fxbox: found again after a toggle");
+    }
+
     // BusyWaitFlagCheck: the busy-wait put-backs (build 19115871: four TryExecuteTaskFrom<..., true> instantiations, the global
     // queue's at exe+0xDB2684), each "test dil,dil; jne <movzx eax,dil>": the jne byte 0x85 becomes jno 0x81 and back.
     if (Installed(FindBusyWaitFlagCheck(), "busy-wait put-backs found")) {

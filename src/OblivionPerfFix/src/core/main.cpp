@@ -59,6 +59,7 @@ std::atomic<bool> g_bodiesHooked{false};     // ParallelStaticBodies installed
 std::atomic<bool> g_sceneAddHooked{false};   // PipelinedSceneAdd installed
 std::atomic<bool> g_navmeshFound{false};     // NavmeshBuildNoBusyWait's site found
 std::atomic<bool> g_busyWaitFound{false};    // BusyWaitFlagCheck's sites found
+std::atomic<bool> g_fxBoxFound{false};        // InventoryEffectsBoxFix's setter found
 std::atomic<bool> g_creatureAnimFound{false}; // CreatureAnimPreload's flag byte found
 std::atomic<bool> g_flushHooked{false};      // PhysicsFlushParallel installed
 std::atomic<bool> g_flushTried{false};       // PhysicsFlushParallel looked for while the game runs (switched on after start-up)
@@ -412,6 +413,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         if (g_navmeshFound) SetNavmeshBuildNoBusyWait(cfg.navmeshBuildNoBusyWait);
         if (g_busyWaitFound) SetBusyWaitFlagCheck(cfg.busyWaitFlagCheck);
         if (g_creatureAnimFound) SetCreatureAnimPreload(cfg.creatureAnimPreload);
+        if (g_fxBoxFound) SetInventoryEffectsBoxFix(cfg.inventoryEffectsBoxFix);
         if (g_gpuSceneHooked) SetGpuSceneKeepCapacityEnabled(cfg.gpuSceneKeepCapacity && !relief.shared);
         SetResidencyFresh(cfg.residencyFreshNew);  // ResidencyFreshNew (live once installed)
         if (g_poolKeepHooked) {  // GpuPoolKeepMB: live; MemoryRelief / VRAM tight = give back
@@ -1161,6 +1163,11 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     if (FindBusyWaitFlagCheck()) {
         g_busyWaitFound = true;
         SetBusyWaitFlagCheck(cfg.busyWaitFlagCheck);
+    }
+    // InventoryEffectsBoxFix: one byte in the inventory's list-hover setter, located always; the ini switches it live.
+    if (FindInventoryEffectsBoxFix()) {
+        g_fxBoxFound = true;
+        SetInventoryEffectsBoxFix(cfg.inventoryEffectsBoxFix);
     }
     // CreatureAnimPreload: one byte in the creature queue step, located always; the ini switches it live.
     if (FindCreatureAnimPreload()) {

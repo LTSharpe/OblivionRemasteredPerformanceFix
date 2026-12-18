@@ -754,6 +754,7 @@ struct Config {
                                        // (cell added / removed, character steps run, frame >= 13 ms at the call) with the
                                        // engine's own one-frame delay, up to a bound (0 off, 1 = 500 ms, 100-1000 ms; start-up
                                        // install, then live; memory/gc_pass_after_busy.cpp)
+    bool inventoryEffectsBoxFix = true; // InventoryEffectsBoxFix (issue #90): the inventory's Effects box shows after the inventory was closed on a row
     bool creatureAnimPreload = true;  // CreatureAnimPreload (kfbuild 2026-11-13): the creature queue step always queues the
                                        // skeleton folder's animation files, as summons do (one byte; live)
     int npcDeferAnimInit = 0;          // [Fixes] NpcDeferAnimInit (lab, deferanim 2026-11-13): far characters' units before the post-actor tick
@@ -3492,6 +3493,11 @@ bool FindBusyWaitFlagCheck();                      // the four put-back sites (n
 void SetBusyWaitFlagCheck(bool enabled);           // one byte per site, switchable live
 size_t BusyWaitFlagCheckSites(uint8_t** out, size_t max);  // the patched bytes (self-test)
 void LogBusyWaitStats();                           // lab: navmesh tile builds inside busy waits (no-op in public builds)
+// menus/inventory_effects_box.cpp (InventoryEffectsBoxFix: a game bug; the list-hover setter notifies on every "true")
+bool FindInventoryEffectsBoxFix();                 // locate the setter's compare (no patching); false = unavailable (logged)
+void SetInventoryEffectsBoxFix(bool enabled);      // one byte, switchable live
+uint8_t* InventoryEffectsBoxSite();                // the opcode byte (self-test)
+uint8_t* InventoryEffectsBoxLocate(const GameModule& game, const char** why);  // locate only, any image (self-test)
 // creature_anim_preload.cpp (CreatureAnimPreload: a returning creature's missing animation files load in the background)
 bool FindCreatureAnimPreload();                    // locate the creature queue step's flag byte (no patching); false = unavailable (logged)
 void SetCreatureAnimPreload(bool enabled);         // one byte, switchable live
