@@ -205,7 +205,7 @@ struct Config {
                                        // 3 copies from dead vectors become moves, the copy into a no-op's capture chain an empty vector
                                        // (start-up install, then live): 0 off, 1 on (lab: 2 observe, 3 fix timed, 4 fix + helpers). Default 0 until the release
     bool restoreFsrAfterAltTab = true; // RestoreFsrAfterAltTab: FSR (and frame generation) back on when a menu up at focus gain closes
-    bool questMenuGamepadAFix = true;  // QuestMenuGamepadAFix (game bug fix: the gamepad's A button in the Quests menu does both of its jobs)
+    bool questMenuGamepadAFix = true;  // QuestMenuGamepadAFix (game bug fix: the gamepad's A button works in both views of the Quests menu)
     bool lumenKeepArrayCapacity = true; // LumenKeepArrayCapacity: Lumen scene arrays keep their capacity instead of shrink/grow copies
     int lumenGroupsPrior = 2600000;     // LumenGroupsPrior (entries of 80 B; 0 = off): PrimitiveGroups grows straight to it from 1/32 of it (live)
     bool uploadMemoryKeep = true;      // UploadMemoryKeep: keep empty D3D12 upload pools/pages between streaming bursts
@@ -2618,20 +2618,20 @@ void FocusRestoreTestOriginals(void* fakeHandler, void* fakeSetter);  // self-te
 
 // menus/quest_pad_button.cpp (QuestMenuGamepadAFix: the Quests menu's key context is added with the same priority as the
 // menus' common context and both map the gamepad's A button, so A reaches only one of "Activate Quest" / "Skip to Current
-// Step", which one changing between visits; the quest context is now added before the common one and its action no
-// longer keeps the button to itself).
+// Step", which one changing between visits; the quest context is now added after the common one by the quest list and
+// before it by a quest's page).
 struct QuestMenuGamepadAInfo {
     uint8_t* site;   // the activation's `mov r8d,[widget+priority]`, now `call stub`
     uint8_t* stub;
     void* hook;
     uint32_t priorityOff, mappingOff;
     bool enabled;
-    uint64_t seen, raised, unknown;
+    uint64_t seen, raised, lowered, unknown;  // quest context added; by a quest's page (+1); by the list (-1); by another widget
 };
 bool QuestMenuGamepadADiscover(const GameModule& game, uint8_t** site, uint32_t* priorityOff, uint32_t* mappingOff,
                                const char** why = nullptr);  // pattern only
 bool ApplyQuestMenuGamepadAFix();                   // start-up (one instruction in the game's code)
-void SetQuestMenuGamepadAFixEnabled(bool enabled);  // switchable live; off = the game's priority, the action's flag put back
+void SetQuestMenuGamepadAFixEnabled(bool enabled);  // switchable live; off = the game's priority
 void LogQuestMenuGamepadAFixStats();
 bool QuestMenuGamepadAFixInfo(QuestMenuGamepadAInfo* out);
 void QuestMenuGamepadATestSetup(void* fakeFname);   // self-test only (nullptr = the game's FName constructor back)

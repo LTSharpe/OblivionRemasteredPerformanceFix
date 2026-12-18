@@ -2,10 +2,10 @@
 // widgets' `mov r8d,[rdi+2F8h]` before AddMappingContext at exe+0x398AD4F, mapping +0x2F0), fail closed (another
 // interface slot; a priority that is not next to the mapping), the install (the instruction becomes `call stub` + a
 // 2-byte nop, the stub keeps rax, rcx and r9 and returns the hook's value in r8d), then the hook with a fake FName
-// look-up and fake widget / context / action objects: the quest context at priority 0 is raised to 1 and its "last
-// step" action's consume flag cleared; other contexts, another priority, a missing or unknown action, unreadable or
-// absurd arrays and names that do not exist yet leave the game's priority; the switch-off puts the flag back, and never
-// sets a flag the fix did not clear.
+// look-up and fake widget / class / context objects: the quest context at priority 0 is added with -1 by the list
+// panel's class and with 1 by the quest page's class; other contexts, another priority, another or an unreadable class
+// and names that do not exist yet leave the game's priority; nothing is written to the objects; switched off = the
+// game's priority.
 #pragma once
 namespace questpad {
 
@@ -16,7 +16,8 @@ static Name* FakeFname(Name* out, const wchar_t* text, int)
     out->index = 0;
     out->number = 0;
     if (g_namesExist && wcscmp(text, L"IMC_UI_Specific_QuestMenuNavigation") == 0) out->index = 100;
-    if (g_namesExist && wcscmp(text, L"IA_UI_Specific_QuestMenu_GoToQuestDetailsLastStep") == 0) out->index = 200;
+    if (g_namesExist && wcscmp(text, L"WBP_Modern_QuestListPanel_C") == 0) out->index = 500;
+    if (g_namesExist && wcscmp(text, L"WBP_Modern_QuestHistoryPanel_C") == 0) out->index = 600;
     return out;
 }
 
@@ -79,29 +80,25 @@ inline void Run(const opf::GameModule& game)
     Check(ApplyQuestMenuGamepadAFix() && RipTarget(site, 1, 5) == qi.stub, "questpad: second installation finds the fix in place");
 
     // fake objects
-    alignas(8) static uint8_t widget[0x400], context[0x80], other[0x80], last[0x80], accept[0x80], maps[3 * 0x50];
+    alignas(8) static uint8_t widget[0x400], context[0x80], other[0x80], listCls[0x80], pageCls[0x80], otherCls[0x80];
     memset(widget, 0, sizeof widget);
     memset(context, 0, sizeof context);
     memset(other, 0, sizeof other);
-    memset(last, 0, sizeof last);
-    memset(accept, 0, sizeof accept);
-    memset(maps, 0, sizeof maps);
+    memset(listCls, 0, sizeof listCls);
+    memset(pageCls, 0, sizeof pageCls);
+    memset(otherCls, 0, sizeof otherCls);
     const auto setName = [](uint8_t* obj, uint32_t index) { memcpy(obj + 0x18, &index, 4); };
     const auto setPtr = [](uint8_t* at, const void* p) { memcpy(at, &p, sizeof p); };
     const auto setInt = [](uint8_t* at, int32_t v) { memcpy(at, &v, 4); };
     setName(context, 100);
     setName(other, 300);
-    setName(last, 200);
-    setName(accept, 400);
-    last[0x49] = 1;
-    accept[0x49] = 1;
-    setPtr(maps + 0 * 0x50 + 0x20, accept);
-    setPtr(maps + 1 * 0x50 + 0x20, last);  // the gamepad mapping
-    setPtr(maps + 2 * 0x50 + 0x20, last);  // the keyboard mapping: the same action
-    const auto setMaps = [&](uint8_t* ctx, const void* data, int32_t num) { setPtr(ctx + 0x30, data); setInt(ctx + 0x38, num); setInt(ctx + 0x3C, num); };
-    setMaps(context, maps, 3);
-    setMaps(other, maps, 3);
-    const auto call = [&](const uint8_t* ctx, int32_t priority) {
+    setName(listCls, 500);
+    setName(pageCls, 600);
+    setName(otherCls, 700);
+    uint8_t contextBefore[sizeof context];
+    memcpy(contextBefore, context, sizeof context);
+    const auto call = [&](const void* cls, const uint8_t* ctx, int32_t priority) {
+        setPtr(widget + 0x10, cls);
         setPtr(widget + 0x2F0, ctx);
         setInt(widget + 0x2F8, priority);
         return QuestMenuGamepadATestPriority(widget);
@@ -111,41 +108,28 @@ inline void Run(const opf::GameModule& game)
     g_namesExist = false;
     QuestMenuGamepadATestSetup(reinterpret_cast<void*>(&FakeFname));
     SetQuestMenuGamepadAFixEnabled(true);
-    Check(call(context, 0) == 0 && last[0x49] == 1 && info().seen == 0, "questpad: the names do not exist yet: the game's priority, nothing written");
+    const uint64_t seen0 = info().seen, raised0 = info().raised, lowered0 = info().lowered, unknown0 = info().unknown;
+    Check(call(listCls, context, 0) == 0 && info().seen == seen0, "questpad: the names do not exist yet: the game's priority");
     g_namesExist = true;
-    Check(call(context, 0) == 1 && last[0x49] == 0 && accept[0x49] == 1 && info().seen == 1 && info().raised == 1,
-          "questpad: the quest context at priority 0: added with 1, its last-step action no longer consumes; the other action untouched");
-    Check(call(context, 0) == 1 && last[0x49] == 0 && info().raised == 2, "questpad: the second panel: the same");
-    Check(call(other, 0) == 0 && call(other, 5) == 5 && info().seen == 2, "questpad: another context: the game's priority, not counted");
-    Check(call(nullptr, 3) == 3, "questpad: no context: the game's priority");
-    last[0x49] = 1;
-    Check(call(context, 2) == 2 && last[0x49] == 1, "questpad: the quest context with another priority: left as it is");
-    Check(call(context, 0) == 1 && last[0x49] == 0, "questpad: set-up for the switch-off, the flag cleared by the fix");
+    Check(call(listCls, context, 0) == -1 && info().seen == seen0 + 1 && info().lowered == lowered0 + 1 && info().raised == raised0,
+          "questpad: the quest context added by the list panel at priority 0: added with -1 (after the common context)");
+    Check(call(pageCls, context, 0) == 1 && info().seen == seen0 + 2 && info().raised == raised0 + 1 && info().lowered == lowered0 + 1,
+          "questpad: the quest context added by the quest page at priority 0: added with 1 (before the common context)");
+    Check(call(listCls, context, 0) == -1 && call(pageCls, context, 0) == 1 && call(listCls, context, 0) == -1,
+          "questpad: the priority follows the view each time the context is added again");
+    Check(call(listCls, other, 0) == 0 && call(pageCls, other, 5) == 5 && info().seen == seen0 + 5, "questpad: another context: the game's priority, not counted");
+    Check(call(pageCls, nullptr, 3) == 3, "questpad: no context: the game's priority");
+    Check(call(listCls, context, 2) == 2 && call(pageCls, context, -3) == -3 && info().lowered == lowered0 + 3 && info().raised == raised0 + 2,
+          "questpad: the quest context with another priority: left as it is");
+    Check(call(otherCls, context, 0) == 0 && info().unknown == unknown0 + 1, "questpad: the quest context added by another widget class: the game's priority, counted");
+    Check(call(nullptr, context, 0) == 0 && call(reinterpret_cast<const void*>(uintptr_t{0x10}), context, 0) == 0 && info().unknown == unknown0 + 3,
+          "questpad: no class or an unreadable class: the game's priority, no fault");
+    Check(memcmp(context, contextBefore, sizeof context) == 0, "questpad: nothing is written to the context");
     SetQuestMenuGamepadAFixEnabled(false);
-    Check(call(context, 0) == 0 && last[0x49] == 1 && LogContains("[questpad] QuestMenuGamepadAFix off"),
-          "questpad: switched off: the game's priority, the flag put back, one log line");
-    last[0x49] = 0;  // cleared by someone else
-    Check(call(context, 0) == 0 && last[0x49] == 0, "questpad: switched off, a flag the fix did not clear: left alone");
+    Check(call(listCls, context, 0) == 0 && call(pageCls, context, 0) == 0 && LogContains("[questpad] QuestMenuGamepadAFix off"),
+          "questpad: switched off: the game's priority in both views, one log line");
     SetQuestMenuGamepadAFixEnabled(true);
-    last[0x49] = 1;
-    {
-        const uint64_t unknown = info().unknown;
-        setMaps(context, maps, 1);  // only the other action
-        Check(call(context, 0) == 0 && last[0x49] == 1 && info().unknown == unknown + 1, "questpad: the action is not in the context: the game's priority, counted");
-        setMaps(context, maps, 0);
-        Check(call(context, 0) == 0, "questpad: an empty mappings array: the game's priority");
-        setMaps(context, maps, 65);
-        Check(call(context, 0) == 0 && last[0x49] == 1, "questpad: an absurd mappings count: the game's priority");
-        setMaps(context, reinterpret_cast<const void*>(uintptr_t{0x10}), 3);
-        Check(call(context, 0) == 0, "questpad: an unreadable mappings array: the game's priority, no fault");
-        setMaps(context, maps, 3);
-        last[0x49] = 7;
-        Check(call(context, 0) == 0 && last[0x49] == 7, "questpad: a flag that is neither 0 nor 1: the game's priority, nothing written");
-        last[0x49] = 1;
-        setPtr(maps + 1 * 0x50 + 0x20, reinterpret_cast<const void*>(uintptr_t{0x10}));
-        Check(call(context, 0) == 1 && last[0x49] == 0, "questpad: one unreadable action pointer is skipped; the action's other mapping still found");
-        setPtr(maps + 1 * 0x50 + 0x20, last);
-    }
+    Check(call(pageCls, context, 0) == 1, "questpad: switched on again: the page's priority");
     LogQuestMenuGamepadAFixStats();
     Check(LogContains("[questpad] Quests menu: its key context added"), "questpad: the stats line");
     QuestMenuGamepadATestSetup(nullptr);

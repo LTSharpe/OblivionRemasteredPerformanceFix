@@ -12,15 +12,16 @@ driver library); **our bug** = caused by an earlier version of OblivionPerfFix.
 ## Unreleased
 
 ### Game bug fixes
-- **Quests menu with a gamepad: the A button always does both of its jobs** (`QuestMenuGamepadAFix`; game bug, #96):
-  in the Quests menu A is "Activate Quest" in the quest list and "Skip to Current Step" in a quest's page, but only
-  one of the two worked at a time, and which one changed from one visit of the menu to the next (Enter and F on the
-  keyboard always worked). The game adds the Quests menu's buttons with the same priority as the menus' common
-  buttons, both lists want A, and the engine gives it to whichever it reads first. The Quests menu's list is now
-  always read first and shares the button. Measured by reading the player's key table after reaching the Quests page
-  in six ways: without the mod A reached "Activate" alone three times and "Skip to Current Step" alone three times;
-  with the fix both, six of six; the map, magic and inventory pages are unchanged. Not tried with a real gamepad yet.
-  `QuestMenuGamepadAFix=0`: as before. Installed when the game starts, then live.
+- **Quests menu with a gamepad: the A button works in both views** (`QuestMenuGamepadAFix`; game bug, #96): in the
+  Quests menu A is "Activate Quest" in the quest list and "Skip to Current Step" in a quest's page, but only one of
+  the two worked at a time, and which one changed from one visit of the menu to the next (Enter and F on the keyboard
+  always worked). The game adds the Quests menu's buttons with the same priority as the menus' common buttons, both
+  lists want A, and the engine gives it to whichever it reads first. Now the quest list adds its buttons after the
+  common ones (A activates) and a quest's page before them (A skips to the current step). Measured with a gamepad's
+  buttons fed through XInput: the player's key table after 5 visits of the list and 3 of a page had the right action
+  every time, A activated a quest in the list and skipped to the current step in a page; the menu's other buttons and
+  the map, magic and inventory pages are unchanged. `QuestMenuGamepadAFix=0`: as before. Installed when the game
+  starts, then live.
 
 ## 2.0.1
 2026-12-12. For Oblivion Remastered, Steam build 19115871 (Game Pass experimental).

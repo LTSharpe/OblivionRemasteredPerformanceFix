@@ -5222,11 +5222,11 @@ Either way the game runs at native resolution without frame generation until you
 | pause menu open after the alt-tab (FSR off, as the game ships) | 60 / 60 |
 | pause menu closed, with the fix | 82.6 / 39.8 (frame generation back) |
 
-### The Quests menu's A button does both of its jobs (`QuestMenuGamepadAFix`, game bug)
+### The Quests menu's A button works in both views (`QuestMenuGamepadAFix`, game bug)
 
 [Issue #96](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/96). On by default
-(`QuestMenuGamepadAFix=0` switches it off from the next time the menu is opened; installed when the game starts, then
-live).
+(`QuestMenuGamepadAFix=0` switches it off from the next time a Quests view is opened; installed when the game starts,
+then live).
 
 **The problem.** A control bug in the game, gamepad only, not a slowdown. In the Quests menu the A button has two jobs:
 "Activate Quest" in the quest list and "Skip to Current Step" in a quest's page. Only one of them works at a time, and
@@ -5236,23 +5236,25 @@ work. It also happens without OblivionPerfFix. The cause: each menu registers it
 Quests menu's list and the list of buttons every menu shares both contain A, and both were registered with the same
 priority. When the engine builds the table of which button does what, a button two lists want goes to the list it reads
 first, and with equal priorities that order depends on how you got to the page. The map and the inventory register their
-lists with a higher priority; the Quests menu's two panels were left at the default.
+lists with a higher priority; the Quests menu's two views were left at the default.
 
 *Analogy:* two people share one doorbell wire, and whoever was connected first that morning gets all the rings.
 
-**What we did.** When the Quests menu registers its list, we give it the priority the map and the inventory use, so it
-is always read first, and we mark its "skip to current step" action as one that does not keep its button to itself. A
-then reaches both actions on every visit. In the quest list only "activate" does something, and in a quest's page only
-"skip to current step" does, so the two never act together.
+**What we did.** The two views need opposite answers: in the quest list A must be the shared "accept" (that is what
+activates the quest), and in a quest's page A must be "skip to current step" and nothing else (when "accept" gets the
+button too, the page does not move). The game registers the Quests menu's list again each time one of the two views
+becomes the active one, so at that moment we choose the priority: just below the shared buttons for the quest list, just
+above them for a quest's page.
 
-**Why nothing else changes.** Only the Quests menu's own list is touched, and only when the game asks for the default
-priority; every other menu's list is registered exactly as the game asks. The keyboard keys are as before. Tested by
-reading the player's table of buttons after reaching the Quests page in six ways (next page, previous page, closing and
-reopening the menu): without the mod A reached "activate" alone three times and "skip to current step" alone three
-times; with the fix it reached both, six of six, while Enter and F still reached their one action each and the map,
-magic and inventory pages had the same table as before. With the key switched to 0 in the same game the table was the
-game's again. Enter still activated a quest in the list and F still skipped to the current step in a quest's page. Not
-tried with a real gamepad yet: the test reads the table, it does not press the button.
+**Why nothing else changes.** Only the priority of the Quests menu's own list is chosen, only for these two views and
+only when the game asks for the default priority; nothing is written into the game's data, and every other menu's list
+is registered exactly as the game asks. The Quests menu's other buttons (X, the right stick, F) are in no other list, so
+they reach the same actions as before, and so do Enter and the keyboard keys. Tested with a gamepad's buttons fed to the
+game through XInput: after five visits of the quest list and three of a quest's page (other tab and back, closing and
+reopening the menu, page and Back) the player's table of buttons had "accept" for A in the list and "skip to current
+step" for A in the page every time; pressing A in the list made the selected quest the active one, and pressing A in a
+quest's page jumped to its current step, as F does. The map, magic and inventory pages had the same table as before.
+With the key at 0 the table was the game's again.
 
 ---
 

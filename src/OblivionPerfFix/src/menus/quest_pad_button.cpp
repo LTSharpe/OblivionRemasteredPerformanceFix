@@ -1,35 +1,36 @@
-// QuestMenuGamepadAFix: in the Quests menu the gamepad's A button always does both of its jobs: "Activate Quest" in the
+// QuestMenuGamepadAFix: in the Quests menu the gamepad's A button does its job in both views: "Activate Quest" in the
 // quest list and "Skip to Current Step" in a quest's page. A bug of the game itself (also without this mod). Issue #96.
 //
 // The menus' input is Unreal's Enhanced Input: each menu widget adds a mapping context (a list of key -> action) with a
 // priority when it is activated. The Quests menu's two panels (the list and the quest page) add
 // IMC_UI_Specific_QuestMenuNavigation with priority 0, the same priority as the menus' common context
-// IMC_UI_Generic_BasicNavigation. Both map the gamepad's bottom face button (A):
+// IMC_UI_Generic_BasicNavigation. Both map the gamepad's bottom face button (A), and both actions consume their input:
 //   common context:  Gamepad_FaceButton_Bottom -> IA_UI_Generic_Accept               (keyboard: Enter)
 //   quest context:   Gamepad_FaceButton_Bottom -> IA_UI_Specific_QuestMenu_GoToQuestDetailsLastStep   (keyboard: F)
 // When the engine builds the player's key table it walks the contexts by priority, and a key taken by an action that
 // consumes its input is not given to a later context. With equal priorities the order is the engine's map order, which
-// changes with the way the page was reached. So A reaches one of the two actions only: either "Activate Quest" does
-// nothing in the list, or "Skip to Current Step" does nothing in the quest page, and which one changes from visit to
-// visit. On the keyboard the two actions have their own keys and both always work. The inventory and the map add their
-// contexts with priority 1; the Quests menu's panels were left at 0.
-// Measured on build 19115871 without the mod (the player's key table read through UE4SS after reaching the Quests page
-// in six ways): A reached GoToQuestDetailsLastStep alone three times and Generic_Accept alone three times; with the fix
-// both, six of six, and the map, magic and inventory pages' tables were unchanged. In the list only Accept does
-// something (Enter activates the quest, F does nothing), in the quest page only the other one (F skips to the current
-// step, Enter does nothing), so giving A to both changes nothing else.
+// changes with the way the page was reached. So A reaches one of the two actions only, in both views: either "Activate
+// Quest" does nothing in the list, or "Skip to Current Step" does nothing in the quest page, and which one changes from
+// visit to visit. On the keyboard the two actions have their own keys and both always work.
+// What each view needs (build 19115871, a gamepad's buttons fed through XInput): the list needs Accept (it activates
+// the quest; the other action does nothing there); the page needs the "last step" action ALONE: when Accept gets the
+// button in the same frame the page does not move (measured: A with both actions: no skip; A with the last-step action
+// only: skips, like F).
 //
 // The fix, at the one place where an activated menu widget adds its mapping context (UCommonActivatableWidget's
-// activation: mov r8d,[widget+priority]; mov rdx,[widget+mapping]; call AddMappingContext): for the quest context,
-//   - the "last step" action's "consume input" flag is cleared, so its key is also given to the next context, and
-//   - the context is added with priority 1, so it is always walked before the common context.
-// A then reaches both actions on every visit. Every other context, and the quest context
-// when it already asks for another priority, is added as the game asks. With the key at 0 the flag is put back and the
-// game's priority is used from the next time the page is opened.
-// The widget offsets are read from the code; the context's and the action's layouts are Unreal 5.3's (UObject name
-// +0x18, UInputMappingContext::Mappings +0x30, FEnhancedActionKeyMapping 0x50 bytes with Action +0x20,
-// UInputAction::bConsumeInput +0x49), checked on every use: both objects are found by name, the mappings' count must be
-// small, the flag must hold 0 or 1, and every read is guarded. Anything unexpected: the game's own priority.
+// activation: mov r8d,[widget+priority]; mov rdx,[widget+mapping]; call AddMappingContext): when the quest context is
+// added with the game's priority 0,
+//   - by the list panel (class WBP_Modern_QuestListPanel_C): it is added with priority -1, after the common context, so
+//     A is Accept there;
+//   - by the quest page (class WBP_Modern_QuestHistoryPanel_C): with priority 1, before the common context, so A is
+//     the last-step action there.
+// The game adds the context again each time one of the two views becomes the active one (page opened, Back, another
+// tab and back), so the priority follows the view. Nothing in the context or its actions is written. The context's
+// other keys (X, the right stick, F) are in no other context and reach the same actions as before. Every other
+// context, another widget class, and the quest context when it already asks for another priority are added as the game
+// asks. With the key at 0 the game's priority is used from the next time a view is opened.
+// The widget offsets are read from the code; the objects are identified by name (UObject class +0x10, name +0x18,
+// Unreal 5.3) with guarded reads. Anything unexpected: the game's own priority.
 #include "common.h"
 
 #include <atomic>
@@ -51,14 +52,12 @@ constexpr char kSite[] =
     "44 8B 87 ?? ?? 00 00 80 E1 F9 48 8B 97 ?? ?? 00 00 80 C9 01 88 4C 24 30 48 8D 48 30 48 8B 40 30 FF 90 88 00 00 00";
 constexpr size_t kPriorityDisp = 3, kMappingDisp = 13, kPatchSize = 7;
 
-constexpr size_t kObjectName = 0x18;    // UObject::NamePrivate
-constexpr size_t kMappings = 0x30;      // UInputMappingContext::Mappings (TArray: data, num, max)
-constexpr size_t kMappingSize = 0x50;   // FEnhancedActionKeyMapping
-constexpr size_t kMappingAction = 0x20; // its Action
-constexpr size_t kConsumeInput = 0x49;  // UInputAction::bConsumeInput
-constexpr int32_t kMaxMappings = 64;
+constexpr size_t kObjectClass = 0x10;  // UObject::ClassPrivate
+constexpr size_t kObjectName = 0x18;   // UObject::NamePrivate
+constexpr int32_t kListPriority = -1, kPagePriority = 1;
 constexpr wchar_t kContextName[] = L"IMC_UI_Specific_QuestMenuNavigation";
-constexpr wchar_t kActionName[] = L"IA_UI_Specific_QuestMenu_GoToQuestDetailsLastStep";
+constexpr wchar_t kListClass[] = L"WBP_Modern_QuestListPanel_C";
+constexpr wchar_t kPageClass[] = L"WBP_Modern_QuestHistoryPanel_C";
 
 struct NameId {
     uint32_t index = 0, number = 0;
@@ -72,13 +71,12 @@ struct State {
     uint8_t* stub = nullptr;
     uint32_t priorityOff = 0, mappingOff = 0;
     FNameFn fname = nullptr;
-    NameId contextName, actionName;  // game thread; looked up until the names exist
+    NameId contextName, listClass, pageClass;  // game thread; looked up until the names exist
 };
 State s;
 std::atomic<bool> g_on{false};
-std::atomic<uint64_t> g_seen{0}, g_raised{0}, g_unknown{0};
-std::atomic<bool> g_cleared{false};  // the action's flag is 0 because we wrote it
-uint64_t g_seenLogged = 0, g_raisedLogged = 0, g_unknownLogged = 0;
+std::atomic<uint64_t> g_seen{0}, g_raised{0}, g_lowered{0}, g_unknown{0};
+uint64_t g_seenLogged = 0, g_raisedLogged = 0, g_loweredLogged = 0, g_unknownLogged = 0;
 
 bool Fail(const char* why)
 {
@@ -96,43 +94,11 @@ template <class T> bool Rd(const void* p, T* v)
         return false;
     }
 }
-bool WrByte(uint8_t* p, uint8_t v)
-{
-    __try {
-        *p = v;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
 bool Named(const uint8_t* obj, NameId* cached, const wchar_t* text)
 {
     if (!cached->valid() && s.fname) s.fname(cached, text, 0);  // FNAME_Find: none until the name exists
     NameId n;
     return cached->valid() && Rd(obj + kObjectName, &n) && n == *cached;
-}
-
-// The quest context's "last step" action: its consume flag set to `consume`. True when the flag now holds that value.
-bool SetLastStepConsume(const uint8_t* context, bool consume)
-{
-    uint8_t* data = nullptr;
-    int32_t num = 0;
-    if (!Rd(context + kMappings, &data) || !Rd(context + kMappings + 8, &num) || !data || num < 1 || num > kMaxMappings) return false;
-    bool found = false;
-    for (int32_t i = 0; i < num; ++i) {
-        uint8_t* action = nullptr;
-        if (!Rd(data + i * kMappingSize + kMappingAction, &action) || !action) continue;
-        if (!Named(action, &s.actionName, kActionName)) continue;
-        uint8_t flag = 0xFF;
-        if (!Rd(action + kConsumeInput, &flag) || flag > 1) return false;
-        if (flag != (consume ? 1 : 0)) {
-            if (consume && !g_cleared.load(std::memory_order_relaxed)) return false;  // 0 and not by us: not ours to set
-            if (!WrByte(action + kConsumeInput, consume ? 1 : 0)) return false;
-            g_cleared.store(!consume, std::memory_order_relaxed);
-        }
-        found = true;  // the action is mapped more than once (gamepad and keyboard): the same object
-    }
-    return found;
 }
 
 // Called by the stub in place of the game's `mov r8d,[widget+priority]`: the priority the context is added with.
@@ -142,17 +108,20 @@ int32_t QuestPadPriority(uint8_t* widget)
     const uint8_t* const context = *reinterpret_cast<uint8_t* const*>(widget + s.mappingOff);
     if (!context || !Named(context, &s.contextName, kContextName)) return priority;
     g_seen.fetch_add(1, std::memory_order_relaxed);
-    if (!g_on.load(std::memory_order_relaxed)) {
-        if (g_cleared.load(std::memory_order_relaxed)) SetLastStepConsume(context, true);
-        return priority;
+    if (!g_on.load(std::memory_order_relaxed) || priority != 0) return priority;  // off, or already ordered by the game or a mod
+    const uint8_t* cls = nullptr;
+    if (Rd(widget + kObjectClass, &cls) && cls) {
+        if (Named(cls, &s.listClass, kListClass)) {
+            g_lowered.fetch_add(1, std::memory_order_relaxed);
+            return kListPriority;
+        }
+        if (Named(cls, &s.pageClass, kPageClass)) {
+            g_raised.fetch_add(1, std::memory_order_relaxed);
+            return kPagePriority;
+        }
     }
-    if (priority != 0) return priority;  // the game (or another mod) already orders it
-    if (!SetLastStepConsume(context, false)) {
-        g_unknown.fetch_add(1, std::memory_order_relaxed);
-        return priority;
-    }
-    g_raised.fetch_add(1, std::memory_order_relaxed);
-    return 1;
+    g_unknown.fetch_add(1, std::memory_order_relaxed);
+    return priority;
 }
 
 }  // namespace
@@ -237,7 +206,7 @@ bool ApplyQuestMenuGamepadAFix()
     s.site = site;
     s.stub = stub;
     Log("[questpad] menu widgets add their key context at exe+0x%llX (widget +0x%X, priority +0x%X): the Quests menu's context "
-        "is added before the common one and shares the gamepad's A button with it: fix installed",
+        "is added after the common one by the quest list and before it by a quest's page (the gamepad's A button): fix installed",
         static_cast<unsigned long long>(site - game.base), mp, pr);
     return true;
 }
@@ -245,19 +214,21 @@ bool ApplyQuestMenuGamepadAFix()
 void SetQuestMenuGamepadAFixEnabled(bool enabled)
 {
     if (!s.stub) return;
-    if (g_on.exchange(enabled) != enabled) Log("[questpad] QuestMenuGamepadAFix %s", enabled ? "on" : "off (from the next time the Quests menu is opened)");
+    if (g_on.exchange(enabled) != enabled) Log("[questpad] QuestMenuGamepadAFix %s", enabled ? "on" : "off (from the next time a Quests view is opened)");
 }
 
 void LogQuestMenuGamepadAFixStats()
 {
     if (!s.stub) return;
-    const uint64_t seen = g_seen.load(), raised = g_raised.load(), unknown = g_unknown.load();
-    if (seen == g_seenLogged && raised == g_raisedLogged && unknown == g_unknownLogged) return;
-    Log("[questpad] Quests menu: its key context added %llu times, %llu with the A button shared (before the common context), "
-        "%llu left as the game's (its action not as known)",
-        static_cast<unsigned long long>(seen), static_cast<unsigned long long>(raised), static_cast<unsigned long long>(unknown));
+    const uint64_t seen = g_seen.load(), raised = g_raised.load(), lowered = g_lowered.load(), unknown = g_unknown.load();
+    if (seen == g_seenLogged && raised == g_raisedLogged && lowered == g_loweredLogged && unknown == g_unknownLogged) return;
+    Log("[questpad] Quests menu: its key context added %llu times: %llu by the quest list (after the common context), %llu by a "
+        "quest's page (before it), %llu by another widget (left as the game's)",
+        static_cast<unsigned long long>(seen), static_cast<unsigned long long>(lowered), static_cast<unsigned long long>(raised),
+        static_cast<unsigned long long>(unknown));
     g_seenLogged = seen;
     g_raisedLogged = raised;
+    g_loweredLogged = lowered;
     g_unknownLogged = unknown;
 }
 
@@ -272,6 +243,7 @@ bool QuestMenuGamepadAFixInfo(QuestMenuGamepadAInfo* out)
     out->enabled = g_on.load();
     out->seen = g_seen.load();
     out->raised = g_raised.load();
+    out->lowered = g_lowered.load();
     out->unknown = g_unknown.load();
     return true;
 }
@@ -280,8 +252,8 @@ void QuestMenuGamepadATestSetup(void* fakeFname)
 {
     s.fname = fakeFname ? reinterpret_cast<FNameFn>(fakeFname) : reinterpret_cast<FNameFn>(FindFNameCtor());
     s.contextName = {};
-    s.actionName = {};
-    g_cleared.store(false);
+    s.listClass = {};
+    s.pageClass = {};
 }
 
 int32_t QuestMenuGamepadATestPriority(uint8_t* widget)
