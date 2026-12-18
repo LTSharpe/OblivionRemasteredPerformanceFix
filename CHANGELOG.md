@@ -9,6 +9,18 @@ Downloads, checksums and build attestations: https://github.com/LTSharpe/Oblivio
 Bug fixes say whose bug it was: **game bug** = also happens without OblivionPerfFix (in the game, its engine or a
 driver library); **our bug** = caused by an earlier version of OblivionPerfFix.
 
+## Unreleased
+
+### Game bug fixes
+- **The inventory's small "Effects" box shows again after the inventory was closed with the pointer on an item**
+  (`InventoryEffectsBoxFix`; game bug, #90): with the item details hidden, pointing at a potion or an ingredient shows a
+  small "Effects" box. When the inventory was closed with the pointer on an item, the box did not appear the next time,
+  for any item, until the pointer left the list, the list was scrolled or the tab was changed. The game keeps a "the
+  pointer is on the list" flag from before, and setting it to the value it already has told the new menu nothing; now
+  entering the list always tells it. Measured with the real pointer, inventory closed on an item: box missing 12 of 12
+  times without the mod and 30 of 30 with 2.0.1; shown 12 of 12 with the fix, missing again 4 of 4 with the key switched
+  off in the same game. `InventoryEffectsBoxFix=0`: as before. Live.
+
 ## 2.0.1
 2026-12-12. For Oblivion Remastered, Steam build 19115871 (Game Pass experimental).
 

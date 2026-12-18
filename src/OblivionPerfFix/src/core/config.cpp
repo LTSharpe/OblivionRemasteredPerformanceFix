@@ -377,6 +377,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.gcPrepAheadBudgetUs = get(L"Fixes", L"GcPrepAheadBudgetUs", c.gcPrepAheadBudgetUs);    // 100-2000
     c.gcPrepAheadWindowMs = get(L"Fixes", L"GcPrepAheadWindowMs", c.gcPrepAheadWindowMs);    // 200-2000
     c.creatureAnimPreload = get(L"Fixes", L"CreatureAnimPreload", c.creatureAnimPreload) != 0;
+    c.inventoryEffectsBoxFix = get(L"Fixes", L"InventoryEffectsBoxFix", c.inventoryEffectsBoxFix) != 0;
     c.npcDeferAnimInit = get(L"Fixes", L"NpcDeferAnimInit", c.npcDeferAnimInit);
     if (c.npcDeferAnimInit < 0 || c.npcDeferAnimInit > 2) c.npcDeferAnimInit = 0;
     c.pacingFadeAware = get(L"Fixes", L"PacingFadeAware", c.pacingFadeAware);
