@@ -4375,6 +4375,37 @@ wheel, and ordinary rounds and reopened persuasion screens looked and played the
 
 ---
 
+### The line after a persuasion ends by itself (`PersuasionReturnLineFix`, game bug)
+
+[Issue #94](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/94). On by default
+(`PersuasionReturnLineFix=0` switches it off; installed when the game starts, then live).
+
+**The problem.** A control bug in the game, not a slowdown. After a round of the persuasion minigame, when you leave the
+persuasion screen, the character says a line about how it went ("Are you serious?", "I like you" ...). That line stays on
+screen with the "Skip" prompt, and the topic list does not come back, until you press Skip, however long you wait. Every
+other line of a conversation ends by itself when its voice has finished. It also happens without OblivionPerfFix. The
+cause: the old engine's dialogue menu advances the current line (its timer, then the end of the voice, then the next line
+or the topic list) only while its topic list is hidden. The menu has four routines that start a line when it comes back
+from one of the screens a conversation opens; three of them hide the topic list first, and the one for persuasion does
+not. In the 2006 menu the line and the topic list were shown together, so nothing depended on it; in the remaster's menu
+the line replaces the topic list, and the list waits for the line to end.
+
+*Analogy:* a waiter who only clears the plate when the menu card is off the table, and one colleague who forgets to take
+the card away.
+
+**What we did.** The persuasion routine now does what its three siblings do: after setting the line's text it hides the
+menu's topic list, with the siblings' own call and values. From there the game's own update ends the line and shows the
+topics, as after any other line.
+
+**Why nothing else changes.** The line, its voice, its timing and the topic list are the game's own; Skip still works.
+The only difference is that this one line ends when its voice has finished instead of waiting for a key. Tested with one
+persuasion round and no input afterwards: without the mod the line was still there after 29 s, with 2.0.1 after 40 s
+(also with the two other persuasion fixes off); with the fix it ends with its voice (about 2 s on screen for this short
+line, three rounds) and the topic list is back; with the key switched to 0 in the same game the next round's line stayed
+until Skip, and with 1 again the round after that ended by itself.
+
+---
+
 ### No crash after an arrest's jail transfer (`PairedRefLoadedGuard`; our bug since 1.3.0-beta)
 
 [Issue #65](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/65), reported by pablo-frk, who also found
