@@ -14,6 +14,11 @@ on:
       tag:
         description: 'Published release tag to upload (e.g. v2.0.0)'
         required: true
+      only:
+        description: 'Upload only this file (after one upload failed: a full run would upload the others a second time)'
+        type: choice
+        default: all
+        options: [all, steam, gamepass, obse, reporttool]
 
 permissions:
   contents: read
@@ -24,6 +29,7 @@ jobs:
     environment: nexus
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      ONLY: ${{ inputs.only || 'all' }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Check the API key is set
@@ -101,7 +107,7 @@ jobs:
           cat "$GITHUB_OUTPUT"
 
       - name: Steam
-        if: steps.key.outputs.ok == '1'
+        if: steps.key.outputs.ok == '1' && (env.ONLY == 'all' || env.ONLY == 'steam')
         uses: Nexus-Mods/upload-action@98532f7670c27cbecc78fae03fa3e278147827e2  # v1.0.0-beta.11
         with:
           api_key: ${{ secrets.NEXUSMODS_API_KEY }}
@@ -115,7 +121,7 @@ jobs:
           changelog: ${{ steps.files.outputs.changelog }}
 
       - name: Xbox / PC Game Pass
-        if: steps.key.outputs.ok == '1'
+        if: steps.key.outputs.ok == '1' && (env.ONLY == 'all' || env.ONLY == 'gamepass')
         uses: Nexus-Mods/upload-action@98532f7670c27cbecc78fae03fa3e278147827e2  # v1.0.0-beta.11
         with:
           api_key: ${{ secrets.NEXUSMODS_API_KEY }}
@@ -128,7 +134,7 @@ jobs:
       # The OBSE64 zip needs its own Nexus file entry first (one manual upload); then set the repository variable
       # NEXUS_FILE_ID_OBSE to the number in that file's download link and later versions go up here.
       - name: OBSE64 route
-        if: steps.key.outputs.ok == '1' && steps.files.outputs.obse == '1' && steps.ids.outputs.obse != ''
+        if: steps.key.outputs.ok == '1' && steps.files.outputs.obse == '1' && steps.ids.outputs.obse != '' && (env.ONLY == 'all' || env.ONLY == 'obse')
         uses: Nexus-Mods/upload-action@98532f7670c27cbecc78fae03fa3e278147827e2  # v1.0.0-beta.11
         with:
           api_key: ${{ secrets.NEXUSMODS_API_KEY }}
@@ -142,7 +148,7 @@ jobs:
       # Optional); then set the repository variable NEXUS_FILE_ID_REPORTTOOL to the number in that file's download link and
       # later versions go up here. Until then this step is skipped.
       - name: Report tool (optional file)
-        if: steps.key.outputs.ok == '1' && steps.files.outputs.reporttool == '1' && steps.ids.outputs.reporttool != ''
+        if: steps.key.outputs.ok == '1' && steps.files.outputs.reporttool == '1' && steps.ids.outputs.reporttool != '' && (env.ONLY == 'all' || env.ONLY == 'reporttool')
         uses: Nexus-Mods/upload-action@98532f7670c27cbecc78fae03fa3e278147827e2  # v1.0.0-beta.11
         with:
           api_key: ${{ secrets.NEXUSMODS_API_KEY }}
