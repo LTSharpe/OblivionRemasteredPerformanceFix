@@ -607,6 +607,7 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_readback.h"     // ScreenshotReadbackConvert's site and the game's conversion vs the fast one
 #include "selftest_parallel.h"     // ScreenshotParallel's sites, stubs and row bands
 #include "selftest_slotclick.h"    // SlotClickPayloadCopy's sites and stubs (S-085)
+#include "selftest_questpad.h"     // QuestMenuGamepadAFix: discovery, fail closed, install, the hook with fake objects
 #include "selftest_oscache.h"      // OsPageCache's sites and the cache core with fake OS functions
 #include "selftest_pso.h"          // PsoPrecompileFast's sites, trampoline and mode choices with fakes
 #include "selftest_destroybatch.h" // PhysicsDestroyBatch: sites and the wrapper with fakes
@@ -4282,6 +4283,8 @@ int wmain(int argc, wchar_t** argv)
     spar::Run(game);
     // SlotClickPayloadCopy: the slot click's payload copies on the same helpers (selftest_slotclick.h).
     sclick::Run(game);
+    // QuestMenuGamepadAFix (selftest_questpad.h): the Quests menu's key context shares the gamepad's A button.
+    questpad::Run(game);
     // OsPageCache: the OS page cache (selftest_oscache.h).
     osc::Run(game);
     // PsoPrecompileFast: the start-up PSO precompile's pace (selftest_pso.h).

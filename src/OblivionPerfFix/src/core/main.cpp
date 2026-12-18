@@ -257,6 +257,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetScreenshotParallel(cfg.screenshotParallel);          // ScreenshotParallel: no-op unless installed at start-up
         SetSlotClickPayloadCopy(cfg.slotClickPayloadCopy);      // SlotClickPayloadCopy: no-op unless installed at start-up
         if (g_focusHooked) SetFocusRestoreEnabled(cfg.restoreFsrAfterAltTab);
+        SetQuestMenuGamepadAFixEnabled(cfg.questMenuGamepadAFix);  // QuestMenuGamepadAFix: no-op unless installed at start-up
         SetHdrMenuBackground(cfg.hdrMenuBackground);            // HdrMenuBackground: no-op unless installed
         SetHdrSaveThumbnail(cfg.hdrSaveThumbnail);              // HdrSaveThumbnail: no-op unless installed
         SetMenuOpenFlashFix(cfg.menuOpenFlashFix);  // MenuOpenFlashFix: no-op unless installed at start-up
@@ -529,6 +530,7 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogSeparableSkinAbove4KStats();
             LogVtStreamingUploadsStats();
             LogFocusRestoreStats();
+            LogQuestMenuGamepadAFixStats();
             LogMenuOpenFlashStats();
             if (g_physAnimHooked) LogPhysAnimNoEmptyLockStats();
             LogRigTraceReuseStats();
@@ -946,6 +948,14 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     // RestoreFsrAfterAltTab (a bug fix, not a speed-up): installed only if enabled at startup; afterwards the ini switches it live.
     if (cfg.restoreFsrAfterAltTab) g_focusHooked = ApplyFocusRestoreFix(beforeGameCode);
     else Log("[focus] disabled in OblivionPerfFix.ini (takes a restart to switch on)");
+    // QuestMenuGamepadAFix (a game bug fix: in the Quests menu the gamepad's A button reached only one of "Activate Quest"
+    // and "Skip to Current Step", which one changing between visits). One instruction in the game's code, start-up only;
+    // then live.
+    if (cfg.questMenuGamepadAFix) {
+        if (!beforeGameCode) Log("[questpad] can only be installed at start-up (loaded late here), not installed");
+        else if (OPF_INSTALL("QuestMenuGamepadAFix", ApplyQuestMenuGamepadAFix()))
+            SetQuestMenuGamepadAFixEnabled(cfg.questMenuGamepadAFix);
+    } else Log("[questpad] QuestMenuGamepadAFix off in OblivionPerfFix.ini (takes a restart to switch on)");
     // MenuOpenFlashFix (issue #5, game bug): installed only if enabled at start-up (after RestoreFsrAfterAltTab, whose
     // console-variable offsets it reuses); afterwards the ini switches it live. A late load logs it as not installed.
     bool menuFlashHooked = false;
