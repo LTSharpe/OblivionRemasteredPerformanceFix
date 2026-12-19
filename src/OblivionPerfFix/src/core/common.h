@@ -357,6 +357,7 @@ struct Config {
                                        // in third person the compass heading from the camera at the offset's moment (game bug: it
                                        // shook with analog steering); public default 1 since 2.0.0 (lab builds: always
                                        // installed); start-up install, then live
+    bool gamepadListHoverFix = true;   // GamepadListHoverFix (game bug fix: with a gamepad a list does not move to the row under the hidden cursor)
     bool weaponCameraStateFix = true; // WeaponCameraStateFix (horsecamfix 2026-11-24, S-078): guards/weapon_camera_state.cpp,
                                        // the camera state machine left in its weapon state with the weapon away (after a
                                        // save load: the horse camera too close) is restarted; start-up install when on, then live
@@ -2102,6 +2103,32 @@ int SwitchLookRestoreTestLogic();                       // self-test: the rules 
 // Reset UFunction (by name, ProcessEvent) restarts it from its initial state. No code patched.
 bool InstallWeaponCameraStateFix();                  // start-up: ProcessEvent and FName's constructor by pattern; needs NpcCreationPacing's frame hook
 void SetWeaponCameraStateFix(bool on);               // live
+// menus/gamepad_list_hover.cpp (GamepadListHoverFix; game bug fix): a menu list moves its current row to the row that
+// becomes hovered. With a gamepad the hidden cursor sits on the centre of the focused widget, so a list that gets the
+// focus as a whole moves to its middle row (Alchemy's Filters: a second lit row). The move is left out while the
+// gamepad is the input method in use; asked as the game's buttons ask it.
+struct GamepadListHoverSites {
+    uint8_t* cmp;          // the handler's `cmp navigateOnHover,0`
+    uint8_t* subsystemOf;  // the widget's input subsystem
+    uint8_t* inputType;    // the subsystem's current input type (1 = gamepad)
+    uint32_t flagOff, listOff, hoveredOff;
+};
+struct GamepadListHoverInfo {
+    uint8_t* site;   // the comparison, now `call stub` + a 2-byte nop
+    uint8_t* stub;
+    void* shared;    // the on flag and the counter the stub uses
+    uint8_t* subsystemOf;
+    uint8_t* inputType;
+    uint32_t flagOff;
+    bool enabled;
+    uint64_t skipped;  // moves left out
+};
+bool GamepadListHoverDiscover(const GameModule& game, GamepadListHoverSites* out, const char** why = nullptr);  // patterns and checks only
+bool ApplyGamepadListHoverFix();                     // start-up (one instruction in the game's code)
+void SetGamepadListHoverFixEnabled(bool enabled);    // switchable live; off = the game's move, also with a gamepad
+void LogGamepadListHoverFixStats();                  // one line when the count changed
+bool GamepadListHoverFixInfo(GamepadListHoverInfo* out);
+bool GamepadListHoverSetGettersForTest(void* subsystemOf, void* inputType);  // self-test: fake getters in the stub (nullptr = the game's)
 void WeaponCameraStateFrameEnd();                    // game thread, once per frame (NpcCreationPacing's frame hook); a check every 16th
 void LogWeaponCameraStateStats();                    // one line when a reset happened since the last one
 int WeaponCameraStateTestLogic();                    // self-test: discovery by name and the decision on fake objects (0 = pass)

@@ -1078,6 +1078,7 @@ int Run(int n, bool isStatic = true, int withActor = -1, int transforms = -1)
 }
 }  // namespace sbt
 #include "selftest_pipebodies.h"  // PipelinedBodyCreation's sites and InitStaticBodies-flow model (uses pst's fakes)
+#include "selftest_padhover.h"     // GamepadListHoverFix: discovery, fail closed, install, the stub run with fake getters
 
 namespace fgc {
 // A view laid out as UE 5.3's FSceneView at the offsets the fix derived: ViewMatrix / InvViewMatrix / ViewOrigin in
@@ -3470,6 +3471,9 @@ int wmain(int argc, wchar_t** argv)
         Check(InstallWeaponCameraStateFix(), "WeaponCameraStateFix: UObject::ProcessEvent and FName's constructor found by pattern");
         SetWeaponCameraStateFix(false);
     }
+
+    // GamepadListHoverFix (selftest_padhover.h): a list's move to the hovered row, left out with a gamepad.
+    padhover::Run(game);
 
     // InventoryScriptWalkFix (S-080, GitHub #53): the walk's patterns on the mapped exe (and its path from the script call
     // to the restart, jump by jump), the call redirected to the stub, the stock-precise decision on fake lists, and the

@@ -5737,6 +5737,33 @@ switchable live).
 
 ---
 
+<a id="gamepadlisthoverfix"></a>
+
+### With a gamepad, a list does not jump to the row under the hidden cursor (`GamepadListHoverFix`, game bug, GitHub #108)
+
+**What you saw.** With a gamepad, in the Alchemy menu's ingredient Filters: going up to the button above the list ("Must
+Contain All Selected Filters") lit that button and a row in the middle of the list as well (the fifth: "Dispel" on the
+positive tab). Down then went on from that row instead of the first one. With the keyboard only the button is lit.
+
+**Why.** The menus' lists follow the mouse: when a row becomes hovered, the list makes it its current row, as if you had
+moved there. With a gamepad the engine hides the mouse cursor and keeps it on the centre of the widget that has the
+focus. While a row has the focus, the cursor rests on that row and nothing happens. The Filters panel gives the focus to
+the list as a whole when you reach its button, so the hidden cursor lands on the centre of the list, the row there counts
+as hovered, and the list moves to it.
+
+**The fix.** The list's hover handler leaves its move out while the gamepad is the input method in use. It asks that the
+way the game's own buttons do (the widget's input subsystem and its current input type). The row is still noted as
+hovered and the list's "row hovered" event is still sent. One instruction of the game's code becomes a call to a small
+stub that makes the decision. Measured with a virtual gamepad: on the button, no row has the focus and Down goes to the
+first row; with the key at 0 (live) the fifth row has the focus again and Down stays on it.
+
+**What changes.** Only that move, and only with a gamepad. With mouse and keyboard the handler runs as before, and
+moving through lists with the stick or the D-pad is the game's own navigation. It applies to every list of this kind in
+the menus; in the others the focus is on a row, where the hidden cursor already is, so nothing moved there before
+either. On by default; in the ini's "Game bug fixes" as `GamepadListHoverFix` (start-up, then live; 0 = as the game).
+
+----
+
 <a id="weaponcamerastatefix"></a>
 
 ### The horse camera no longer stays too close after a load (`WeaponCameraStateFix`, game bug)
