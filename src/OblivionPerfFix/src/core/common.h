@@ -360,6 +360,7 @@ struct Config {
     bool weaponCameraStateFix = true; // WeaponCameraStateFix (horsecamfix 2026-11-24, S-078): guards/weapon_camera_state.cpp,
                                        // the camera state machine left in its weapon state with the weapon away (after a
                                        // save load: the horse camera too close) is restarted; start-up install when on, then live
+    bool bowZoomReturnFix = true;      // BowZoomReturnFix (game bug fix: the bow's zoom eases back out after a finished zoom-in too)
     bool inventoryScriptWalkFix = true; // InventoryScriptWalkFix (fix-s080 2026-11-24, S-080, #53): guards/inventory_script_walk.cpp,
                                        // the inventory item-script walk restarts from the head when a script run freed the
                                        // list node or entry it keeps (game bug, crash); start-up install when on, then live
@@ -2105,6 +2106,24 @@ void SetWeaponCameraStateFix(bool on);               // live
 void WeaponCameraStateFrameEnd();                    // game thread, once per frame (NpcCreationPacing's frame hook); a check every 16th
 void LogWeaponCameraStateStats();                    // one line when a reset happened since the last one
 int WeaponCameraStateTestLogic();                    // self-test: discovery by name and the decision on fake objects (0 = pass)
+// guards/bow_zoom_return.cpp (BowZoomReturnFix; game bug fix): once a camera transition has finished, the camera update puts
+// the current setting's field of view back to the base value each frame, also when the target setting has its own (the
+// bow's zoom) and the value is not applied; the next transition then starts from a value that is not on screen and the
+// view jumps. The store is left out when the target has its own field of view.
+struct BowZoomReturnInfo {
+    uint8_t* site;   // the store, now `call stub` + a 3-byte nop
+    uint8_t* stub;
+    void* shared;    // the on flag and the counter the stub uses
+    uint32_t fovOff, targetFovOff;
+    bool enabled;
+    uint64_t kept;   // frames in which the store was left out
+};
+bool BowZoomReturnDiscover(const GameModule& game, uint8_t** store, uint32_t* fovOff, uint32_t* targetFovOff,
+                           const char** why = nullptr);  // pattern and checks only
+bool ApplyBowZoomReturnFix();                        // start-up (one instruction in the game's code)
+void SetBowZoomReturnFixEnabled(bool enabled);       // switchable live; off = the game's store
+void LogBowZoomReturnFixStats();                     // one line when the count changed
+bool BowZoomReturnFixInfo(BowZoomReturnInfo* out);
 // guards/inventory_script_walk.cpp (InventoryScriptWalkFix, S-080, GitHub #53; game bug fix): the old engine's walk over an
 // inventory's scripted items keeps its outer node, entry and inner node across each item-script run and only recounts;
 // the walk's script call goes to a stub that, after the script, makes the walk's own comparisons; only when the walk would
