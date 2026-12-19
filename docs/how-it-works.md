@@ -5770,6 +5770,8 @@ until the camera has left it. On by default; in the ini's "Game bug fixes" as `W
 
 ---
 
+<a id="bowzoomreturnfix"></a>
+
 ### The bow's zoom eases back out after a finished zoom-in (`BowZoomReturnFix`, game bug, GitHub #103)
 
 **What you saw.** With a bow drawn, holding Block zooms in (Marksman 50 and up). Letting go of Block while the view was
