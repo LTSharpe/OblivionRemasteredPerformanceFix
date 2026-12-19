@@ -40,6 +40,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.riddenHorseRemovalFix = get(L"Fixes", L"RiddenHorseRemovalFix", c.riddenHorseRemovalFix) != 0;
     c.dialogueSubtitlesSettingFixObsolete = get(L"Fixes", L"DialogueSubtitlesSettingFix", -1);  // removed key: logged only
     c.effectShaderAfterLoadFix = get(L"Fixes", L"EffectShaderAfterLoadFix", c.effectShaderAfterLoadFix) != 0;
+    c.activeEffectShaderAfterLoadFix = get(L"Fixes", L"ActiveEffectShaderAfterLoadFix", c.activeEffectShaderAfterLoadFix) != 0;
     c.bowSneakAttackFix = get(L"Fixes", L"BowSneakAttackFix", c.bowSneakAttackFix) != 0;
     c.stuckEffectLookFix = get(L"Fixes", L"StuckEffectLookFix", c.stuckEffectLookFix) != 0;
     c.switchLookRestoreFix = get(L"Fixes", L"SwitchLookRestoreFix", c.switchLookRestoreFix) != 0;

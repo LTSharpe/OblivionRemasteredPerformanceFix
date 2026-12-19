@@ -22,6 +22,18 @@
 // update can never remove it), the Unreal look is not started and "remove sent" is set: the state the same record has in
 // play after its flash (no look, nothing pending, the record kept as the game keeps it). Every other effect gets the
 // game's call unchanged; a running shader (inside its timeline) starts and ends as in play. Off (live): the game's call.
+//
+// ActiveEffectShaderAfterLoadFix (GitHub #105): the same for a shader that belongs to an active magic effect (a worn
+// enchantment's, a running spell's). Such a record has an owner (+0x40) and is saved with it, elapsed time included; the
+// "remove sent" byte is not. In play the Trigger and the update's remove go out in the same frame (trace: a ring of Fire
+// Shield put on: Trigger, remove 0 ms later): a flash. At a load the init sends the Trigger again (the owner's flag 0x10
+// is clear), the restored elapsed time (14.7 s in the trace) is past the 1.35 s timeline, and the update never sends the
+// remove: the Fire Shield look stays on the body, the first-person arms and the weapon until the ring is taken off and
+// put on again (a spell's: until the spell ends). With this key the hook treats such a record as the ownerless ones
+// above: the update's non-persistent test, both timelines at least 0.1 s, elapsed past either of them: the look is not
+// started and "remove sent" is set, the state the record has in play after its flash. A record saved while its flash was
+// still playing starts and ends as in play; a persistent shader always gets the game's call; records the game does not
+// save (+0x58 set) are not touched by either key.
 #include "common.h"
 
 #include <algorithm>
@@ -101,10 +113,10 @@ struct State {
     float k1 = 1e-5f, k2 = 0.2f; // the update's constants (copied)
     bool installed = false;
 } s;
-std::atomic<bool> g_on{false};
-std::atomic<uint64_t> g_kept{0}, g_started{0};
-std::atomic<int> g_lines{0};
-uint64_t g_loggedKept = 0;
+std::atomic<bool> g_on{false}, g_enchantOn{false};
+std::atomic<uint64_t> g_kept{0}, g_started{0}, g_keptEnchant{0};
+std::atomic<int> g_lines{0}, g_enchantLines{0};
+uint64_t g_loggedKept = 0, g_loggedKeptEnchant = 0;
 
 bool Fail(const char* why)
 {
@@ -124,14 +136,35 @@ float F(const uint8_t* p, uint32_t off)
 // The decision (pure; the self-test calls it on fake objects): true = the game's update can never end this effect's Unreal
 // look although in play it was ended at the first update, so the Trigger is not sent. Only records the game saves (byte
 // unsavedOff 0) qualify, so a live enchant-shader record (byte 1, elapsed maybe preset to 100 s) always gets the Trigger.
+namespace {
+bool PlayedOutFlash(const uint8_t* effect, uint32_t ownerOff, uint32_t efshOff, uint32_t elapsedOff, uint32_t sentOff, float k1, float k2);
+}
+
 bool EffectShaderAfterLoadKeepOff(const uint8_t* effect, uint32_t ownerOff, uint32_t efshOff, uint32_t elapsedOff, uint32_t sentOff,
                                   uint32_t unsavedOff, float k1, float k2)
 {
     const void* owner;
-    const uint8_t* sh;
     memcpy(&owner, effect + ownerOff, 8);
+    return !owner && !effect[unsavedOff] && PlayedOutFlash(effect, ownerOff, efshOff, elapsedOff, sentOff, k1, k2);
+}
+
+// ActiveEffectShaderAfterLoadFix's decision (pure): the same test for a saved record that has an owning active effect.
+bool ActiveEffectShaderAfterLoadKeepOff(const uint8_t* effect, uint32_t ownerOff, uint32_t efshOff, uint32_t elapsedOff, uint32_t sentOff,
+                                        uint32_t unsavedOff, float k1, float k2)
+{
+    const void* owner;
+    memcpy(&owner, effect + ownerOff, 8);
+    return owner && !effect[unsavedOff] && PlayedOutFlash(effect, ownerOff, efshOff, elapsedOff, sentOff, k1, k2);
+}
+
+namespace {
+
+bool PlayedOutFlash(const uint8_t* effect, uint32_t ownerOff, uint32_t efshOff, uint32_t elapsedOff, uint32_t sentOff, float k1, float k2)
+{
+    (void)ownerOff;
+    const uint8_t* sh;
     memcpy(&sh, effect + efshOff, 8);
-    if (owner || !sh || effect[sentOff] || effect[unsavedOff]) return false;
+    if (!sh || effect[sentOff]) return false;
     // the update's persistence tests (the same operations and constants: unordered compares count as "not persistent")
     const float fr = F(sh, kFillRatio), er = F(sh, kEdgeRatio);
     const bool fillPersistent = k1 > fr || F(sh, kFillPersist) / fr > k2;
@@ -146,12 +179,31 @@ bool EffectShaderAfterLoadKeepOff(const uint8_t* effect, uint32_t ownerOff, uint
     return fillAtStart && edgeAtStart && !(fillWithin && edgeWithin);
 }
 
-namespace {
-
 void TriggerHook(uint8_t* effect)
 {
-    if (g_on.load(std::memory_order_relaxed) && effect &&
-        EffectShaderAfterLoadKeepOff(effect, s.ownerOff, s.efshOff, s.elapsedOff, s.sentOff, s.unsavedOff, s.k1, s.k2)) {
+    const bool script = g_on.load(std::memory_order_relaxed) && effect &&
+                        EffectShaderAfterLoadKeepOff(effect, s.ownerOff, s.efshOff, s.elapsedOff, s.sentOff, s.unsavedOff, s.k1, s.k2);
+    const bool enchant = !script && g_enchantOn.load(std::memory_order_relaxed) && effect &&
+                         ActiveEffectShaderAfterLoadKeepOff(effect, s.ownerOff, s.efshOff, s.elapsedOff, s.sentOff, s.unsavedOff, s.k1, s.k2);
+    if (enchant) {
+        effect[s.sentOff] = 1;  // as after the update's remove in play; the effect's end sends its remove as in play
+        g_keptEnchant.fetch_add(1, std::memory_order_relaxed);
+        if (g_enchantLines.fetch_add(1, std::memory_order_relaxed) < kLogLines) {
+            const uint8_t* sh;
+            const uint8_t* target;
+            memcpy(&sh, effect + s.efshOff, 8);
+            memcpy(&target, effect + s.targetOff, 8);
+            uint32_t sid = 0, tid = 0;
+            memcpy(&sid, sh + kFormId, 4);
+            if (target) memcpy(&tid, target + kFormId, 4);
+            Log("[fxload] active effect's shader %08X on %08X: %.1f s into a %.2f s flash, restarted by the game's init (a load): "
+                "its look is not started again (its flash had played out)",
+                sid, tid, F(effect, s.elapsedOff),
+                std::max(F(sh, kFillIn) + F(sh, kFillFull) + F(sh, kFillOut), F(sh, kEdgeIn) + F(sh, kEdgeFull) + F(sh, kEdgeOut)));
+        }
+        return;
+    }
+    if (script) {
         effect[s.sentOff] = 1;  // as after the update's remove in play: none from the destructor; an end (sms) sends one, as in play
         g_kept.fetch_add(1, std::memory_order_relaxed);
         if (g_lines.fetch_add(1, std::memory_order_relaxed) < kLogLines) {
@@ -306,9 +358,24 @@ void SetEffectShaderAfterLoadFix(bool on)
                               : "the game's own restart of magic shaders at a load");
 }
 
+void SetActiveEffectShaderAfterLoadFix(bool on)
+{
+    if (!s.installed) return;
+    if (g_enchantOn.exchange(on) != on)
+        Log("[fxload] %s", on ? "an active effect's magic shader that already played out is not started again by a load"
+                              : "the game's own restart of active effects' magic shaders at a load");
+}
+
+uint64_t ActiveEffectShaderAfterLoadKept() { return g_keptEnchant.load(); }
+
 void LogEffectShaderAfterLoadStats()
 {
     if (!s.installed) return;
+    const uint64_t e = g_keptEnchant.load();
+    if (e != g_loggedKeptEnchant) {
+        g_loggedKeptEnchant = e;
+        Log("[fxload] active effects' played-out magic shaders not restarted: %llu", static_cast<unsigned long long>(e));
+    }
     const uint64_t k = g_kept.load();
     if (k == g_loggedKept) return;
     g_loggedKept = k;
