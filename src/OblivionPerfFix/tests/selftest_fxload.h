@@ -122,6 +122,29 @@ inline void Run(const opf::GameModule& game)
     Check(EffectShaderAfterLoadState(nullptr, &kept, &started) && kept == 2 && started == 8, "EffectShaderAfterLoadFix: counts 2 kept, 8 passed on");
     SetEffectShaderAfterLoadFix(false);
     Check(call(nullptr, shock, 312.5f, 0) && e[0x98] == 0, "EffectShaderAfterLoadFix off: the game's Trigger, nothing changed");
+    // ActiveEffectShaderAfterLoadFix: the same hook for a saved record with an owning active effect
+    const uint64_t act0 = ActiveEffectShaderAfterLoadKept();
+    Check(call(owner, shock, 14.66f, 0) && e[0x98] == 0, "ActiveEffectShaderAfterLoadFix off: an owned record past its flash -> the game's Trigger");
+    SetActiveEffectShaderAfterLoadFix(true);
+    Check(!call(owner, shock, 14.66f, 0) && e[0x98] == 1 && ActiveEffectShaderAfterLoadKept() == act0 + 1 &&
+              LogContains("[fxload] active effect's shader 00185E00 on 00000014"),
+          "ActiveEffectShaderAfterLoadFix on: a ring's flash restored 14.7 s in -> not started, remove sent set, one log line");
+    Check(!call(owner, shock, 1.36f, 0) && e[0x98] == 1, "ActiveEffectShaderAfterLoadFix on: just past its 1.35 s timeline -> kept off");
+    Check(call(owner, shock, 0.0f, 0) && e[0x98] == 0, "ActiveEffectShaderAfterLoadFix on: a new flash (elapsed 0) -> the game's Trigger");
+    Check(call(owner, shock, 1.2f, 0) && e[0x98] == 0, "ActiveEffectShaderAfterLoadFix on: saved while the flash played (1.2 s) -> the game's Trigger");
+    Check(call(owner, persistent, 14.66f, 0) && e[0x98] == 0, "ActiveEffectShaderAfterLoadFix on: a persistent shader -> the game's Trigger");
+    Check(call(owner, shock, 14.66f, 1), "ActiveEffectShaderAfterLoadFix on: remove already sent -> the game's Trigger");
+    Check(call(owner, shortFlash, 14.66f, 0), "ActiveEffectShaderAfterLoadFix on: a timeline under 0.1 s -> the game's Trigger");
+    Check(call(owner, shock, 100.0f, 0, 1) && e[0x98] == 0, "ActiveEffectShaderAfterLoadFix on: a record the game does not save -> the game's Trigger");
+    Check(call(nullptr, shock, 312.5f, 0) && e[0x98] == 0,
+          "ActiveEffectShaderAfterLoadFix on, EffectShaderAfterLoadFix off: an ownerless record -> the game's Trigger (that key's case)");
+    SetEffectShaderAfterLoadFix(true);
+    Check(!call(nullptr, shock, 312.5f, 0) && !call(owner, shock, 14.66f, 0) && ActiveEffectShaderAfterLoadKept() == act0 + 3,
+          "both keys on: each record is kept off by its own key");
+    SetActiveEffectShaderAfterLoadFix(false);
+    Check(call(owner, shock, 14.66f, 0) && e[0x98] == 0 && ActiveEffectShaderAfterLoadKept() == act0 + 3,
+          "ActiveEffectShaderAfterLoadFix switched off: the game's Trigger again");
+    SetEffectShaderAfterLoadFix(false);
     EffectShaderAfterLoadTestSetup(nullptr);
 }
 

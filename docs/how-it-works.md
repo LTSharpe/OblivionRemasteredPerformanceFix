@@ -5737,6 +5737,35 @@ switchable live).
 
 ---
 
+<a id="activeeffectshaderafterloadfix"></a>
+
+### A worn enchantment's flash no longer stays on you after a load (`ActiveEffectShaderAfterLoadFix`, game bug, GitHub #105)
+
+On by default (`ActiveEffectShaderAfterLoadFix=0` switches it off; installed when the game starts if this key or
+`EffectShaderAfterLoadFix` is on, then switched live).
+
+**What you saw.** With a ring of Fire Shield on, loading a save left the Fire Shield look on your character: flames on the
+body, the orange overlay on the armour, on the arms in first person and on the weapon in hand. It stayed until the ring was
+taken off and put on again. In play the ring only flashes for about a second when you put it on.
+
+**Why.** It is the case of the section above for a magic look that belongs to an active effect (a worn enchantment, a
+running spell). The game plays such a look as a flash: it starts it, and the same update ends it. The save keeps how long
+ago the look started but not that it was ended. When the save is loaded the game starts the look again, and the step that
+ends it only works while the flash is still playing (1.35 s for Fire Shield); the saved time is long past that, so the look
+is never ended. A trace of the two messages showed it: putting the ring on sends the start and the end in the same frame,
+a load sends only the start.
+
+**The fix.** The same decision as the section above, for a look with an owning active effect: when the game is about to
+start a look that it treats as a flash, whose flash had already played out before the save, the look is not started and the
+record is marked as ended, which is the state it has in play after its flash.
+
+**What changes.** Only such a look at a load. Putting an item on or casting a spell flashes as before; a flash saved while
+it was still playing comes back and ends as in the game; looks that are meant to stay (Chameleon, Invisibility) always get
+the game's own start. Measured with a ring of Fire Shield: after a load the overlay was on 7 of 7 of the player's meshes
+without the fix and on none with it; switched off live it came back at the next load.
+
+---
+
 <a id="weaponcamerastatefix"></a>
 
 ### The horse camera no longer stays too close after a load (`WeaponCameraStateFix`, game bug)

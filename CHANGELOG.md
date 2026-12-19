@@ -9,6 +9,19 @@ Downloads, checksums and build attestations: https://github.com/LTSharpe/Oblivio
 Bug fixes say whose bug it was: **game bug** = also happens without OblivionPerfFix (in the game, its engine or a
 driver library); **our bug** = caused by an earlier version of OblivionPerfFix.
 
+## Unreleased
+
+### Game bug fixes
+- **A worn enchantment's or a spell's flash no longer stays on you after a load** (`ActiveEffectShaderAfterLoadFix`;
+  **game bug**, also without the mod, #105; default on). With a ring of Fire Shield on, loading a save left the Fire
+  Shield look on the body, on the arms in first person and on the weapon until the ring was taken off and put on again
+  (in play the ring only flashes when it is put on). It is `EffectShaderAfterLoadFix`'s case for a shader that belongs
+  to an active effect: the save keeps the shader's elapsed time but not that its remove was sent, the load starts the
+  look again, and the game's update only ends it while the flash is still playing. Now a flash that had played out
+  before the save is not started again (measured: the overlay on 7 of 7 of the player's meshes after a load, 0 of 7
+  with the fix). A flash saved while playing, a newly applied effect and persistent looks (Chameleon) are the game's.
+  Same hook as `EffectShaderAfterLoadFix`, installed when either key is on, each switched live.
+
 ## 2.0.2
 2026-12-18. For Oblivion Remastered, Steam build 19115871 (also Xbox / PC Game Pass; a few fixes switch themselves off there).
 

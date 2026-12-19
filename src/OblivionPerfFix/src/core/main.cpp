@@ -213,6 +213,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetMapTitleFix(cfg.mapTitleFix);  // MapTitleFix: no-op unless installed at start-up
         SetRiddenHorseRemovalFix(cfg.riddenHorseRemovalFix);  // RiddenHorseRemovalFix: no-op unless installed at start-up
         SetEffectShaderAfterLoadFix(cfg.effectShaderAfterLoadFix);  // EffectShaderAfterLoadFix: no-op unless installed at start-up
+        SetActiveEffectShaderAfterLoadFix(cfg.activeEffectShaderAfterLoadFix);  // ActiveEffectShaderAfterLoadFix: the same hook
         SetBowSneakAttackFixEnabled(cfg.bowSneakAttackFix);  // BowSneakAttackFix: no-op unless installed at start-up
         SetStuckEffectLookFix(cfg.stuckEffectLookFix);  // StuckEffectLookFix: no-op unless installed at start-up
         SetSwitchLookRestoreFix(cfg.switchLookRestoreFix);  // SwitchLookRestoreFix: no-op unless installed at start-up
@@ -1382,9 +1383,14 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     // EffectShaderAfterLoadFix (S-111: a script's magic shader that had played out, e.g. the Mages Guild portal's lightning,
     // restarted for ever by a load): the magic shader init's one Trigger call goes to a hook, written only before game code
     // runs and only if on at start-up; then live.
-    if (cfg.effectShaderAfterLoadFix) {
-        if (OPF_INSTALL("EffectShaderAfterLoadFix", InstallEffectShaderAfterLoadFix(beforeGameCode))) SetEffectShaderAfterLoadFix(true);
-    } else Log("[fxload] EffectShaderAfterLoadFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // ActiveEffectShaderAfterLoadFix (an active effect's flash, e.g. a Fire Shield ring's, stuck on after a load) uses the same
+    // hook: it is installed when either key is on, and each key is then switched live.
+    if (cfg.effectShaderAfterLoadFix || cfg.activeEffectShaderAfterLoadFix) {
+        if (OPF_INSTALL("EffectShaderAfterLoadFix", InstallEffectShaderAfterLoadFix(beforeGameCode))) {
+            SetEffectShaderAfterLoadFix(cfg.effectShaderAfterLoadFix);
+            SetActiveEffectShaderAfterLoadFix(cfg.activeEffectShaderAfterLoadFix);
+        }
+    } else Log("[fxload] EffectShaderAfterLoadFix and ActiveEffectShaderAfterLoadFix off in OblivionPerfFix.ini (take a restart to switch on)");
     // WeaponCameraStateFix (S-078: the horse camera too close after a load): no code patched; a check every 16th frame from
     // NpcCreationPacing's frame hook, only if on at start-up; afterwards the ini switches it live.
     if (cfg.weaponCameraStateFix) {

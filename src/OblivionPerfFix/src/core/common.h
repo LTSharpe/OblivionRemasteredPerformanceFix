@@ -123,6 +123,8 @@ struct Config {
     bool riddenHorseRemovalFix = true;  // RiddenHorseRemovalFix (S-066): a removed horse the player still rides on the Unreal
                                          // side gets the game's undock request and does not take the player controller with
                                          // it (crash); on since 2.0.0
+    bool activeEffectShaderAfterLoadFix = true;  // ActiveEffectShaderAfterLoadFix: an active effect's magic shader (a worn
+                                            // enchantment's, a spell's) that already played out is not restarted by a load; the next key's hook
     bool effectShaderAfterLoadFix = true;   // EffectShaderAfterLoadFix (S-111): a script's magic shader that already played out
                                             // (e.g. the Mages Guild portal's lightning) is not started again for ever by a load
                                             // (game bug); on since 2.0.0; start-up, then live
@@ -1911,6 +1913,12 @@ void LogEffectShaderAfterLoadStats();                       // a line when a pla
 bool EffectShaderAfterLoadState(EffectShaderAfterLoadInfo* out, uint64_t* kept, uint64_t* started);
 bool EffectShaderAfterLoadKeepOff(const uint8_t* effect, uint32_t ownerOff, uint32_t efshOff, uint32_t elapsedOff, uint32_t sentOff,
                                   uint32_t unsavedOff, float k1, float k2);  // the decision (pure)
+// ActiveEffectShaderAfterLoadFix: the same hook for a saved shader record that has an owning active effect (a worn
+// enchantment's, a running spell's) and whose restored elapsed time is past its flash.
+void SetActiveEffectShaderAfterLoadFix(bool on);                 // live; needs the hook above installed
+bool ActiveEffectShaderAfterLoadKeepOff(const uint8_t* effect, uint32_t ownerOff, uint32_t efshOff, uint32_t elapsedOff, uint32_t sentOff,
+                                   uint32_t unsavedOff, float k1, float k2);  // the decision (pure)
+uint64_t ActiveEffectShaderAfterLoadKept();                      // played-out shaders not restarted
 void EffectShaderAfterLoadTestSetup(void* fakeTrigger);  // self-test: a fake Trigger (nullptr restores), counts reset
 void EffectShaderAfterLoadTestCall(uint8_t* effect);     // self-test: the hook
 void* RiddenHorseTestCombatWorld(void* actor, bool add);                        // self-test: the combat-set handler's world hook
