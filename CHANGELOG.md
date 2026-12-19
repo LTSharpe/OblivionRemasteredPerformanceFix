@@ -9,6 +9,18 @@ Downloads, checksums and build attestations: https://github.com/LTSharpe/Oblivio
 Bug fixes say whose bug it was: **game bug** = also happens without OblivionPerfFix (in the game, its engine or a
 driver library); **our bug** = caused by an earlier version of OblivionPerfFix.
 
+## Unreleased
+
+### Game bug fixes
+- **The bow's zoom eases back out after a finished zoom-in too** (`BowZoomReturnFix`; **game bug**, also without the
+  mod, #103; default on). With a bow drawn, holding Block zooms in (Marksman 50 and up). Released while still zooming,
+  the view eased back; released after the zoom had settled, it jumped back in one frame. Once a camera transition has
+  finished, the game's camera update puts its current setting's field of view back to the normal value every frame, also
+  when the target setting has its own (the zoom) and the value is not shown; the transition back then starts from the
+  normal value and has nothing to blend. Now that store is left out in the case in which the game does not show it
+  either, so the way back starts from what is on screen (measured: 50 to 75 over 0.60 s, before: one frame). The
+  zoom-in, its amount and every other camera transition are unchanged. Start-up install, then live.
+
 ## 2.0.2
 2026-12-18. For Oblivion Remastered, Steam build 19115871 (also Xbox / PC Game Pass; a few fixes switch themselves off there).
 

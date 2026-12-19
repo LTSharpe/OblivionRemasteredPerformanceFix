@@ -610,6 +610,7 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_readback.h"     // ScreenshotReadbackConvert's site and the game's conversion vs the fast one
 #include "selftest_parallel.h"     // ScreenshotParallel's sites, stubs and row bands
 #include "selftest_slotclick.h"    // SlotClickPayloadCopy's sites and stubs (S-085)
+#include "selftest_bowzoom.h"      // BowZoomReturnFix: discovery, fail closed, install, the stub run with fake values
 #include "selftest_oscache.h"      // OsPageCache's sites and the cache core with fake OS functions
 #include "selftest_pso.h"          // PsoPrecompileFast's sites, trampoline and mode choices with fakes
 #include "selftest_destroybatch.h" // PhysicsDestroyBatch: sites and the wrapper with fakes
@@ -3470,6 +3471,9 @@ int wmain(int argc, wchar_t** argv)
         Check(InstallWeaponCameraStateFix(), "WeaponCameraStateFix: UObject::ProcessEvent and FName's constructor found by pattern");
         SetWeaponCameraStateFix(false);
     }
+
+    // BowZoomReturnFix (selftest_bowzoom.h): the camera's field of view after a finished transition.
+    bowzoom::Run(game);
 
     // InventoryScriptWalkFix (S-080, GitHub #53): the walk's patterns on the mapped exe (and its path from the script call
     // to the restart, jump by jump), the call redirected to the stub, the stock-precise decision on fake lists, and the

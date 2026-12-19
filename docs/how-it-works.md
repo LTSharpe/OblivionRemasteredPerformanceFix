@@ -5770,6 +5770,33 @@ until the camera has left it. On by default; in the ini's "Game bug fixes" as `W
 
 ---
 
+### The bow's zoom eases back out after a finished zoom-in (`BowZoomReturnFix`, game bug, GitHub #103)
+
+**What you saw.** With a bow drawn, holding Block zooms in (Marksman 50 and up). Letting go of Block while the view was
+still zooming eased it back out; letting go after the zoom had settled put the view back in a single frame.
+
+**Why.** The player camera blends from one camera setting to the next over a transition time: each frame it writes the
+blended values into its current setting and shows them, and a new transition starts from the current setting. The zoom is
+a setting with its own field of view (50 against the normal 75 in our test). Once a transition has finished, the camera's
+update checks each frame whether the current setting's field of view differs from the normal one; if so it writes the
+normal one into the current setting, and shows it only when the target setting has no field of view of its own. With the
+zoom as the target the value is written but not shown: the view stays at 50 while the current setting says 75. Letting go
+of Block then starts the way back from 75 to 75, there is nothing to blend, and the first frame shows 75. Let go earlier,
+the current setting still holds the blended value and the view eases back from it.
+
+**The fix.** The write is left out in the case in which the game does not show the value either (the target setting has
+its own field of view). The current setting then keeps the last blended value, which is the zoom's field of view and what
+is on screen, and the way back starts from there: 50 to 75 over 0.60 s in our test (before: one frame), in first and third
+person. One instruction of the game's code becomes a call to a small stub that makes this decision and keeps the processor
+flags the game's next instruction uses.
+
+**What changes.** Only that write. With a target setting that has no field of view of its own the game's code runs as
+before; the zoom-in, how far it goes, and every other camera transition are the game's (the view through a conversation
+measured the same with the fix on and off). On by default; in the ini's "Game bug fixes" as `BowZoomReturnFix` (start-up,
+then live; 0 = the game's write).
+
+---
+
 <a id="inventoryscriptwalkfix"></a>
 
 ### A crash in the walk over an inventory's scripted items (`InventoryScriptWalkFix`, game bug, GitHub #53)
