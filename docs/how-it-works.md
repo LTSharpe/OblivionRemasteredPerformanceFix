@@ -6097,6 +6097,37 @@ gaps).
 
 <a id="restorefsrafteralttab"></a>
 
+### The HUD's weapon slot after a load (`HudWeaponIconFix`, game bug)
+
+**The problem.** After loading a save with a weapon equipped, the weapon slot at the bottom right of the screen could
+show the fist, as if nothing were equipped. The weapon is there and works, and the ammunition count next to the icon is
+right; only the icon is wrong, until you unequip the weapon and equip it again. It happens without the mod too (#101).
+
+The HUD is part of the new engine; what you have equipped is known to the old one. The old engine tells the HUD with a
+message ("show this icon") that waits in a queue until the new engine handles it. While a save loads, the old engine
+rebuilds your character: it takes the weapon off (message: the fist) and puts it on again a moment later (message: the
+weapon). The two messages are not handled in the order they were sent: in our trace the weapon's was handled about
+30 ms after it was sent and the fist's about 1.3 s after it was sent. So the fist comes last and stays.
+
+*Analogy:* two notes left for a colleague, "the desk is empty" and then "the desk is taken again". If the second note is
+read first and the first one turns up an hour later, the colleague ends up believing the desk is empty.
+
+**What we did.** The DLL remembers the newest message the old engine sent. When the HUD is about to apply a message
+that is not the newest one, and the newest one was already applied, the message is old news and is dropped. Every other
+message is applied exactly as the game does, also an older one that arrives before the newest (the normal order).
+
+**Why nothing else changes.** The HUD ends up with the icon the old engine sent last, which is what the game shows
+whenever its messages arrive in order. No message is changed, and none is added. `HudWeaponIconFix=0` applies every
+message as the game does, from the next message on.
+
+**Effect** (Cheydinhal, a bow equipped, quicksave and quickload; the icon read from the HUD after each load):
+
+| | Icon after the load |
+|---|---|
+| without the mod (2 loads) and with 2.0.1 (5 loads) | the fist, every time |
+| with `HudWeaponIconFix` (4 loads) | the bow, every time |
+| `HudWeaponIconFix=0` set while playing (1 load) | the fist |
+
 ### FSR and frame generation back after alt-tab (`RestoreFsrAfterAltTab`)
 
 [Evidence](research.md#restorefsrafteralttab).

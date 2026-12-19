@@ -209,6 +209,7 @@ struct Config {
                                        // 3 copies from dead vectors become moves, the copy into a no-op's capture chain an empty vector
                                        // (start-up install, then live): 0 off, 1 on (lab: 2 observe, 3 fix timed, 4 fix + helpers). Default 0 until the release
     bool restoreFsrAfterAltTab = true; // RestoreFsrAfterAltTab: FSR (and frame generation) back on when a menu up at focus gain closes
+    bool hudWeaponIconFix = true;      // HudWeaponIconFix (game bug fix: the HUD's weapon slot shows the equipped weapon after a load, not the fist)
     bool lumenKeepArrayCapacity = true; // LumenKeepArrayCapacity: Lumen scene arrays keep their capacity instead of shrink/grow copies
     int lumenGroupsPrior = 2600000;     // LumenGroupsPrior (entries of 80 B; 0 = off): PrimitiveGroups grows straight to it from 1/32 of it (live)
     bool uploadMemoryKeep = true;      // UploadMemoryKeep: keep empty D3D12 upload pools/pages between streaming bursts
@@ -3072,6 +3073,38 @@ void SetFocusRestoreEnabled(bool enabled);       // switchable live; off = the g
 void LogFocusRestoreStats();
 bool FocusRestoreInfo(FocusRestoreInfoOut* out);
 void FocusRestoreTestOriginals(void* fakeHandler, void* fakeSetter);  // self-test only: fakes for the game's two functions
+
+// menus/hud_weapon_icon.cpp (HudWeaponIconFix: the old engine tells the HUD its weapon icon with a queued message; on a
+// load it sends the fist and then the weapon, and the two handlers run in the other order, so the fist stays. A message
+// older than one that was already applied is dropped.)
+struct HudWeaponIconSites {
+    uint8_t* sendCall;    // HUDMainMenu's call that queues "Set_New_Weapon_Status"
+    uint8_t* handler;     // the message's handler
+    uint8_t* iconCall;    // its call of the view model's weapon icon setter
+    uint8_t* statusCall;  // its call of the weapon status setter
+    uint8_t* queue;       // the three calls' targets
+    uint8_t* setIcon;
+    uint8_t* setStatus;
+};
+struct HudWeaponIconInfo {
+    uint8_t* sendCall;
+    uint8_t* iconCall;
+    uint8_t* statusCall;
+    uint8_t* stub;
+    void* sendHook;
+    void* iconHook;
+    void* statusHook;
+    bool enabled;
+    uint64_t sent, applied, late, early;  // messages sent; handled and applied; dropped (older, after the newest); applied older ones that came before the newest
+};
+bool HudWeaponIconDiscover(const GameModule& game, HudWeaponIconSites* out, const char** why = nullptr);  // patterns and checks only
+bool ApplyHudWeaponIconFix();                    // start-up (three calls in the game's code)
+void SetHudWeaponIconFixEnabled(bool enabled);   // switchable live; off = every message is applied as the game does
+void LogHudWeaponIconFixStats();
+bool HudWeaponIconFixInfo(HudWeaponIconInfo* out);
+void HudWeaponIconTestOriginals(void* fakeQueue, void* fakeSetIcon, void* fakeSetStatus);  // self-test only: fakes for the game's three functions (nullptr = the game's back); forgets the newest message
+void HudWeaponIconTestSend(const char* path, int status);    // self-test only: the sender's hook
+void HudWeaponIconTestHandle(const char* path, int status);  // self-test only: the handler's two hooks
 
 // physanim_lock.cpp (PhysAnimNoEmptyLock, public since 1.2.3): a physical animation component with no driven body and no
 // pending parallel animation task skips UpdateTargetActors' scene write lock (the game's code otherwise; identical)

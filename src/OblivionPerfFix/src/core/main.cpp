@@ -261,6 +261,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetScreenshotParallel(cfg.screenshotParallel);          // ScreenshotParallel: no-op unless installed at start-up
         SetSlotClickPayloadCopy(cfg.slotClickPayloadCopy);      // SlotClickPayloadCopy: no-op unless installed at start-up
         if (g_focusHooked) SetFocusRestoreEnabled(cfg.restoreFsrAfterAltTab);
+        SetHudWeaponIconFixEnabled(cfg.hudWeaponIconFix);       // HudWeaponIconFix: no-op unless installed at start-up
         SetHdrMenuBackground(cfg.hdrMenuBackground);            // HdrMenuBackground: no-op unless installed
         SetHdrSaveThumbnail(cfg.hdrSaveThumbnail);              // HdrSaveThumbnail: no-op unless installed
         SetMenuOpenFlashFix(cfg.menuOpenFlashFix);  // MenuOpenFlashFix: no-op unless installed at start-up
@@ -583,6 +584,7 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogSeparableSkinAbove4KStats();
             LogVtStreamingUploadsStats();
             LogFocusRestoreStats();
+            LogHudWeaponIconFixStats();
             LogMenuOpenFlashStats();
             if (g_physAnimHooked) LogPhysAnimNoEmptyLockStats();
             LogRigTraceReuseStats();
@@ -1003,6 +1005,13 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         if (OPF_INSTALL("SlotClickPayloadCopy", InstallSlotClickPayloadCopy(beforeGameCode))) SetSlotClickPayloadCopy(cfg.slotClickPayloadCopy);
     } else Log("[slotclick] SlotClickPayloadCopy off in OblivionPerfFix.ini (takes a restart to switch on)");
     // RestoreFsrAfterAltTab (a bug fix, not a speed-up): installed only if enabled at startup; afterwards the ini switches it live.
+    // HudWeaponIconFix (a game bug fix: after a load with a weapon equipped the HUD's weapon slot showed the fist, because
+    // the old engine's two icon messages are handled in the other order). Three calls in the game's code, start-up only;
+    // then live.
+    if (cfg.hudWeaponIconFix) {
+        if (!beforeGameCode) Log("[hudweapon] can only be installed at start-up (loaded late here), not installed");
+        else if (OPF_INSTALL("HudWeaponIconFix", ApplyHudWeaponIconFix())) SetHudWeaponIconFixEnabled(cfg.hudWeaponIconFix);
+    } else Log("[hudweapon] HudWeaponIconFix off in OblivionPerfFix.ini (takes a restart to switch on)");
     if (cfg.restoreFsrAfterAltTab) g_focusHooked = ApplyFocusRestoreFix(beforeGameCode);
     else Log("[focus] disabled in OblivionPerfFix.ini (takes a restart to switch on)");
     // MenuOpenFlashFix (issue #5, game bug): installed only if enabled at start-up (after RestoreFsrAfterAltTab, whose

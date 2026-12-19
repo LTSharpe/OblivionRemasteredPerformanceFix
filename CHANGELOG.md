@@ -9,6 +9,19 @@ Downloads, checksums and build attestations: https://github.com/LTSharpe/Oblivio
 Bug fixes say whose bug it was: **game bug** = also happens without OblivionPerfFix (in the game, its engine or a
 driver library); **our bug** = caused by an earlier version of OblivionPerfFix.
 
+## Unreleased
+
+### Game bug fixes
+- **The HUD's weapon slot shows your weapon after a load, not the fist** (`HudWeaponIconFix`; **game bug**, also
+  without the mod, #101; default on). After loading a save with a weapon equipped, the weapon slot at the bottom right
+  could show the fist until the weapon was unequipped and equipped again. While a save loads the old engine takes the
+  weapon off and puts it on again and sends the HUD a message for each (the fist's icon, then the weapon's); the two
+  handlers ran in the other order (in our trace the weapon's about 30 ms after it was sent, the fist's about 1.3 s after
+  it was sent), so the fist was applied last. Now a message that is older than one the HUD already applied is dropped;
+  every other message is applied as the game does. Measured in Cheydinhal with a bow equipped, the icon read from the
+  HUD after each quickload: without the mod and with 2.0.1 the fist on 7 of 7 loads; with the fix the bow on 4 of 4, and
+  the fist again on the one load made with `HudWeaponIconFix=0` set live. Installed when the game starts, then live.
+
 ## 2.0.2
 2026-12-18. For Oblivion Remastered, Steam build 19115871 (also Xbox / PC Game Pass; a few fixes switch themselves off there).
 
