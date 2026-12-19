@@ -162,6 +162,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.armsAfterSwimFix = get(L"Fixes", L"ArmsAfterSwimFix", c.armsAfterSwimFix) != 0;
     c.sceneClockCarry = get(L"Fixes", L"SceneClockCarry", c.sceneClockCarry) != 0;
     c.weaponCameraStateFix = get(L"Fixes", L"WeaponCameraStateFix", c.weaponCameraStateFix) != 0;
+    c.gamepadListHoverFix = get(L"Fixes", L"GamepadListHoverFix", c.gamepadListHoverFix) != 0;
     c.compassMountedHeadingFix = get(L"Fixes", L"CompassMountedHeadingFix", c.compassMountedHeadingFix) != 0;
     c.cloudEmptyLayerFix = get(L"Fixes", L"CloudEmptyLayerFix", c.cloudEmptyLayerFix);
     if (c.cloudEmptyLayerFix < 0 || c.cloudEmptyLayerFix > 2) c.cloudEmptyLayerFix = 0;

@@ -9,6 +9,18 @@ Downloads, checksums and build attestations: https://github.com/LTSharpe/Oblivio
 Bug fixes say whose bug it was: **game bug** = also happens without OblivionPerfFix (in the game, its engine or a
 driver library); **our bug** = caused by an earlier version of OblivionPerfFix.
 
+## Unreleased
+
+### Game bug fixes
+- **With a gamepad, a menu list no longer jumps to the row under the hidden mouse cursor** (`GamepadListHoverFix`;
+  **game bug**, also with every fix of the mod switched off, #108; default on). Seen in the Alchemy menu's ingredient
+  Filters: going up to the button above the list lit that button and the fifth row as well, and Down then went on from
+  that row. The menus' lists follow the mouse (the row under the cursor becomes the current one); with a gamepad the
+  cursor is hidden and rests on the centre of whatever has the focus, so a list that gets the focus as a whole took the
+  row in its middle for one the player pointed at. Now the list's hover handler leaves that move out while the gamepad
+  is the input method in use (asked the way the game's own buttons ask it). With mouse and keyboard the handler runs
+  as before; stick and D-pad navigation are the game's. Start-up install, then live.
+
 ## 2.0.2
 2026-12-18. For Oblivion Remastered, Steam build 19115871 (also Xbox / PC Game Pass; a few fixes switch themselves off there).
 

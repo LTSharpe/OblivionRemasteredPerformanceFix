@@ -218,6 +218,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetSwitchLookRestoreFix(cfg.switchLookRestoreFix);  // SwitchLookRestoreFix: no-op unless installed at start-up
         SetGateParentStateFix(cfg.gateParentStateFix);  // GateParentStateFix: no-op unless installed at start-up
         SetWeaponCameraStateFix(cfg.weaponCameraStateFix);  // WeaponCameraStateFix: no-op unless installed at start-up
+        SetGamepadListHoverFixEnabled(cfg.gamepadListHoverFix);  // GamepadListHoverFix: no-op unless installed at start-up
         SetArmsAfterSwimFix(cfg.armsAfterSwimFix);  // ArmsAfterSwimFix: no-op unless installed at start-up
         SetSceneClockCarry(cfg.sceneClockCarry);  // SceneClockCarry: no-op unless installed at start-up
         SetCloudEmptyLayerFix(cfg.cloudEmptyLayerFix);  // CloudEmptyLayerFix: no-op unless installed at start-up
@@ -609,6 +610,7 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogRiderBindGuardStats();       // RiderBindGuard (no line unless a horse item was cleared)
             LogFurnitureStandUpStats();     // FurnitureStandUpFix (no line unless a character was asked about at sit state 5)
             LogWeaponCameraStateStats();    // WeaponCameraStateFix (no line unless the camera was reset)
+            LogGamepadListHoverFixStats();  // GamepadListHoverFix (no line unless the count changed)
             LogArmsAfterSwimStats();        // ArmsAfterSwimFix (no line unless an after-swim arm blend ran)
             LogSceneClockCarryStats();      // SceneClockCarry (a line when the clock was taken from the game's value)
             LogCompassMountedHeadingStats();  // CompassMountedHeadingFix (a line when the counts changed)
@@ -1391,6 +1393,13 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         if (!g_pacingHooked) Log("[weapcam] NpcCreationPacing's frame hook is not installed: WeaponCameraStateFix not installed");
         else if (OPF_INSTALL("WeaponCameraStateFix", InstallWeaponCameraStateFix())) SetWeaponCameraStateFix(true);
     } else Log("[weapcam] WeaponCameraStateFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+
+    // GamepadListHoverFix (a game bug fix: with a gamepad, a menu list moved to the row under the hidden cursor, e.g. a
+    // second lit row in Alchemy's Filters). One instruction in the game's code, start-up only; then live.
+    if (cfg.gamepadListHoverFix) {
+        if (!beforeGameCode) Log("[padhover] can only be installed at start-up (loaded late here), not installed");
+        else if (OPF_INSTALL("GamepadListHoverFix", ApplyGamepadListHoverFix())) SetGamepadListHoverFixEnabled(cfg.gamepadListHoverFix);
+    } else Log("[padhover] GamepadListHoverFix off in OblivionPerfFix.ini (takes a restart to switch on)");
     // ArmsAfterSwimFix (S-100, issue #37; game bug; default 0 until a release): a 26-byte jump in the player controller's arm
     // pitch to a stub, written only before the game's code runs; installed off, then switched (live) by the key. Lab builds
     // install it always, for live A/B.
