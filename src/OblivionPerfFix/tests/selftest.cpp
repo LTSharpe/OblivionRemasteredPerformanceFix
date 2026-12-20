@@ -669,6 +669,7 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_starlight.h"     // StarlightWorldChangeFix: discovery, fail-closed copies, install, the hook with fakes
 #include "selftest_starlightload.h" // StarlightLoadFix: discovery, fail-closed copies, install, the hooks with fakes (#58)
 #include "selftest_persub.h"        // PersuasionSubtitleFix: discovery, fail closed, install, the override with fakes
+#include "selftest_ghostfx.h"       // GhostRemainsFix: install, the spawn function found and set, the restart rules with fakes
 #include "selftest_maptitle.h"       // MapTitleFix: discovery, fail closed, install, the game's page setter on a fake view model
 #include "selftest_perswheel.h"      // PersuasionWheelResetFix: discovery, fail closed, install, the hook with fakes (S-130)
 #include "selftest_menupageahead.h"  // MenuPageAhead: CreateInstanceInternal pattern, schedule and hand-out rules (S-051 stage 2)
@@ -3314,6 +3315,8 @@ int wmain(int argc, wchar_t** argv)
     // PersuasionWheelResetFix (selftest_perswheel.h): S-130, the persuasion wheel readied after a net-zero round.
     perswheel::Run(game);
     maptitle::Run(game);
+    // GhostRemainsFix (selftest_ghostfx.h): a dead ghost's remains effect started again where the body came to rest.
+    ghostfx::Run(game);
     // MenuGpuWarm (selftest_gpuwarm.h): S-108, the card kept busy while a player menu closes.
     gpuwarm::Run(game);
     // MenuPrebuildLoad (selftest_menuprebuild.h): S-051 P2, the player menu built behind a loading screen.

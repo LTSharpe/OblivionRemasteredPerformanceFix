@@ -9,6 +9,17 @@ Downloads, checksums and build attestations: https://github.com/LTSharpe/Oblivio
 Bug fixes say whose bug it was: **game bug** = also happens without OblivionPerfFix (in the game, its engine or a
 driver library); **our bug** = caused by an earlier version of OblivionPerfFix.
 
+## Unreleased
+
+### Game bug fixes
+- **A dead ghost's puddle is where its remains are** (`GhostRemainsFix`; **game bug**, also without the mod, #116;
+  default on). After a ghost died from a hit that pushed it (an arrow, say), its green ectoplasm puddle was drawn about
+  a metre beside the rising mist, and the "Search" prompt was at the mist: aiming at the puddle did nothing. Opening and
+  closing the inventory put the puddle right. The game starts the remains effect at the moment of death, while the body
+  is still being pushed back and dropping to the ground, and the puddle is drawn only once. Now that effect is started
+  again once, about three seconds after the death, where the body came to rest (the engine's own restart, the thing an
+  inventory visit also does to it). Remains that did not move are left alone. Start-up install, then live.
+
 ## 2.0.2
 2026-12-18. For Oblivion Remastered, Steam build 19115871 (also Xbox / PC Game Pass; a few fixes switch themselves off there).
 

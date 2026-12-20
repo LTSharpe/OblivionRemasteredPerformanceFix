@@ -33,6 +33,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.starlightWorldChangeFix = get(L"Fixes", L"StarlightWorldChangeFix", c.starlightWorldChangeFix) != 0;
     c.starlightLoadFix = get(L"Fixes", L"StarlightLoadFix", c.starlightLoadFix) != 0;
     c.persuasionSubtitleFix = get(L"Fixes", L"PersuasionSubtitleFix", c.persuasionSubtitleFix) != 0;
+    c.ghostRemainsFix = get(L"Fixes", L"GhostRemainsFix", c.ghostRemainsFix) != 0;
     c.taskMapReadGuard = get(L"Fixes", L"TaskMapReadGuard", c.taskMapReadGuard) != 0;
     c.pairedRefLoadedGuard = get(L"Fixes", L"PairedRefLoadedGuard", c.pairedRefLoadedGuard) != 0;
     c.goneObjectCommandGuard = get(L"Fixes", L"GoneObjectCommandGuard", c.goneObjectCommandGuard) != 0;

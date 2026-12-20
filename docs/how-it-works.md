@@ -5087,6 +5087,39 @@ takes such a note off when none of that kind is on its way.
 
 ---
 
+<a id="ghostremainsfix"></a>
+
+### A dead ghost's puddle is where its remains are (`GhostRemainsFix`, game bug, GitHub #116)
+
+**What you saw.** Kill a ghost with an arrow. Where it comes to rest there is a rising green mist with sparks, and that
+is where the "Search" prompt is. The flat green puddle, the thing that looks like the remains, lies about a metre to
+the side, and aiming at it does nothing. Open the inventory and close it, and the puddle is under the mist. The same
+happens without the mod (3 of 3 arrow kills in the plain game).
+
+**Why.** At the moment of death the ghost's blueprint starts one effect, attached to the ghost: the mist, which is fed
+all the time and so follows the body, and the puddle, which is drawn once. But at that moment the body is not at rest:
+the hit pushes it back, and ghosts float about waist high, so it also drops to the ground. It lies still about a second
+later; the puddle stays where it was put on the way. A kill without a hit (the console's) leaves it almost in place,
+which is why it is easy to miss.
+
+**What the fix does.** It watches for that one effect being made (the engine function every blueprint uses to attach an
+effect runs through the fix, which looks only at the result and only keeps an effect named `NS_Ghost_DeadBody_01`).
+For such an effect it reads its place a few times a second. Once the effect is 2.5 seconds old and has not moved for a
+second, and that place is not the one it started at, it asks the engine to start the effect again from nothing
+(`ReinitializeSystem`, a function the engine offers to blueprints): mist and puddle are made anew, at the remains. That
+happens once per death. Remains that never moved, such as those you meet again after loading a save, are left alone.
+
+**What was tried.** On ghosts with the puddle in the wrong place, one remedy each: the engine's `ResetSystem` and a
+deactivate plus activate leave the old puddle and add a second one; hiding and showing the effect within one frame does
+nothing; `ReinitializeSystem` leaves exactly one puddle, under the mist. With the fix, three arrow kills out of three
+had the puddle under the mist three seconds after the death, looking the same as after an inventory visit.
+
+**Limits.** The effect restarts visibly once, about three seconds after the death (the mist begins again). Nothing in
+the game's code is changed; if the engine function, the effect's name or anything else it relies on is not found, the
+fix does nothing and says so in the log (`[ghostfx]`). `GhostRemainsFix=0` switches it off, also while playing.
+
+---
+
 <a id="persuasion-subtitle"></a>
 
 ### The persuasion reaction line shown once (`PersuasionSubtitleFix`, game bug)
