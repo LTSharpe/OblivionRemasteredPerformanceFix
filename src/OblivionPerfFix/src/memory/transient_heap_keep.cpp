@@ -113,10 +113,14 @@ void Hook(void* self)
     orig(self);
 }
 
-bool In(uint8_t* fn, const char* pattern)
+bool In(const Section& text, uint8_t* fn, const char* pattern)
 {
     const Pattern p = ParsePattern(pattern);
-    for (uint8_t* q = fn; q < fn + kSpan; ++q)
+    if (!fn || fn < text.begin || fn >= text.end) return false;
+    const size_t avail = static_cast<size_t>(text.end - fn);
+    const size_t span = avail < kSpan ? avail : kSpan;
+    if (p.size() == 0 || span < p.size()) return false;
+    for (uint8_t* q = fn; q + p.size() <= fn + span; ++q)
         if (MatchesAt(q, p)) return true;
     return false;
 }
@@ -129,7 +133,8 @@ const char* TransientHeapKeepFind(const GameModule& game, TransientHeapKeepSites
     const auto a = FindAll(game.text, ParsePattern(kPrologue));
     if (a.size() != 1) return "the blocks' clean-up not found once";
     s.collect = a[0];
-    if (!In(s.collect, kListLea) || !In(s.collect, kAgeTest) || !In(s.collect, kCycleInc)) return "the clean-up's age test is not as expected";
+    if (!In(game.text, s.collect, kListLea) || !In(game.text, s.collect, kAgeTest) || !In(game.text, s.collect, kCycleInc))
+        return "the clean-up's age test is not as expected";
     if (!GameImportIsEnterCriticalSection(game, RipTarget(s.collect + kLockCall, 2, 6))) return "the clean-up's lock is not EnterCriticalSection";
     const auto q = FindAll(game.text, ParsePattern(kAcquire));
     if (q.size() != 1) return "the function that hands the blocks out is not as expected";
