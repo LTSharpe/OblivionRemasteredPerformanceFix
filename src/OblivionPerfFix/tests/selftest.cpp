@@ -686,6 +686,7 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include <limits>
 #include "selftest_armswim.h"      // ArmsAfterSwimFix: discovery, install, the stub on fakes
 #include "selftest_sceneclock.h"   // SceneClockCarry: discovery, fail closed, install, the stub on a test clock (S-116)
+#include "selftest_rowsel.h"       // ListRowStaleHighlightFix: discovery, fail closed, install, the stub with a fake notifier
 #include "selftest_cloudlayer.h"   // CloudEmptyLayerFix: discovery, the rule on a made set, install (S-118)
 #include "selftest_compass.h"      // CompassMountedHeadingFix: discovery, the maths, install
 #include "selftest_horseturn.h"     // HorseTurnDeadBand: discovery, the decision on stick sequences, install
@@ -4388,6 +4389,9 @@ int wmain(int argc, wchar_t** argv)
     aswim::Run(game);
     // SceneClockCarry (selftest_sceneclock.h): S-116 / #66, the old engine's scene-clock adds, then the stub on a test clock.
     sceneclock::Run(game);
+
+    // ListRowStaleHighlightFix (selftest_rowsel.h): a list row reset while shown as selected tells its entry.
+    rowsel::Run(game);
     // CloudEmptyLayerFix (selftest_cloudlayer.h): the parameter block's function, the rule on a made set, install.
     cloudlayer::Run(game);
     // CompassMountedHeadingFix (selftest_compass.h): the compass setter, bridge, offset function and HUD heading; maths; install.

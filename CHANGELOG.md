@@ -9,6 +9,17 @@ Downloads, checksums and build attestations: https://github.com/LTSharpe/Oblivio
 Bug fixes say whose bug it was: **game bug** = also happens without OblivionPerfFix (in the game, its engine or a
 driver library); **our bug** = caused by an earlier version of OblivionPerfFix.
 
+## Unreleased
+
+### Game bug fixes
+- **A list no longer shows leftover lit rows when it is opened again** (`ListRowStaleHighlightFix`; **game bug**, also
+  with every fix of the mod switched off, #112; default on). Seen with a gamepad in the Alchemy menu's ingredient
+  Filters: close the panel on a row further down, open it again, and besides the first row other rows were lit, each
+  until the selection had passed over it. A list reuses the widgets that draw its rows; when it is emptied, the engine
+  puts the current row's widget away without telling it that it no longer is the current row, so it kept its highlight
+  for whichever entry it drew next. Now a row that is put away while it is the current one gets that message first (the
+  engine's own, the one it gets when you move off it). Other rows are put away as before. Start-up install, then live.
+
 ## 2.0.2
 2026-12-18. For Oblivion Remastered, Steam build 19115871 (also Xbox / PC Game Pass; a few fixes switch themselves off there).
 

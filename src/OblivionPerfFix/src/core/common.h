@@ -344,6 +344,9 @@ struct Config {
                                        // old engine's float32 scene clock advanced in double precision from 2^17 s (game bug: doors
                                        // and other old-engine animations stop after ~145 h of in-world time); default off until a
                                        // release (lab builds: always installed); start-up install, then live
+    bool listRowStaleHighlightFix = true;  // ListRowStaleHighlightFix (game bug fix): menus/list_row_release.cpp, a list row
+                                       // reset while it is the selected one tells its entry "not selected" (the entry kept its
+                                       // highlight for its next item: Alchemy's Filters reopened with a gamepad); start-up, then live
     int horseTurnDeadBand = 2;        // HorseTurnDeadBand (s105deadband 2026-12-02, S-105): guards/horse_turn_deadband.cpp, degrees
     int horseTurnDeadBandRead = 0;    // ... the value as read (outside 0-10 it is taken as 0, with a log line)
                                        // (0-10) of the ridden horse's turn dead band on the stick's angle (game bug: the horse
@@ -3568,6 +3571,31 @@ void LogSceneClockCarryStats();                    // one line when the clock wa
 bool SceneClockCarryDiscover(const GameModule& game, SceneClockCarryInfo* out);  // self-test (no writes)
 size_t SceneClockCarryBuildStub(uint8_t* code, void* data, float* t);  // a site's stub (131 bytes; called, ends in ret)
 bool SceneClockCarryInstalledInfo(uint8_t** sites, uint8_t** stub, float** t, void** data);
+// menus/list_row_release.cpp (ListRowStaleHighlightFix; game bug fix): the engine's list rows clear their "shown as
+// selected" byte at a reset without telling the entry widget, so an entry put away while selected comes back lit for its
+// next item (Alchemy's Filters reopened with a gamepad: stale lit rows). The reset now sends such an entry the engine's
+// own "selection changed: no" first.
+struct ListRowReleaseSites {
+    uint8_t* clear;    // the reset's `mov byte ptr [row+shown],0`
+    uint8_t* release;  // the engine's "entry released" notifier the reset goes on to
+    uint8_t* notify;   // the engine's "selection changed" notifier (entry widget, selected)
+    uint32_t shownOff, widgetOff;
+};
+struct ListRowReleaseInfo {
+    uint8_t* site;     // the instruction, now `call stub` + a 2-byte nop
+    uint8_t* stub;
+    void* shared;      // the on flag and the counter the stub uses
+    uint8_t* notify;
+    uint32_t shownOff, widgetOff;
+    bool enabled;
+    uint64_t told;     // "not selected" sent at a reset
+};
+bool ListRowReleaseDiscover(const GameModule& game, ListRowReleaseSites* out, const char** why = nullptr);  // patterns and checks only
+bool ApplyListRowStaleHighlightFix();                // start-up (one instruction in the rows' reset)
+void SetListRowStaleHighlightFixEnabled(bool enabled);  // switchable live; off = the reset as the game has it
+void LogListRowStaleHighlightFixStats();             // one line when the count changed
+bool ListRowStaleHighlightFixInfo(ListRowReleaseInfo* out);
+bool ListRowReleaseSetNotifierForTest(void* notify); // self-test: a fake notifier in the stub (nullptr = the engine's)
 // guards/cloud_empty_layer.cpp (CloudEmptyLayerFix, S-118): the clouds' second layer with a coverage of 0 stays empty
 bool InstallCloudEmptyLayerFix(bool beforeGameCode);  // start-up only (installed off; SetCloudEmptyLayerFix switches it)
 void SetCloudEmptyLayerFix(int mode);                 // live: 0 = the game's values, bit for bit; 1; 2 (for tests)
