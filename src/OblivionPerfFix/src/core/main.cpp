@@ -220,6 +220,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetWeaponCameraStateFix(cfg.weaponCameraStateFix);  // WeaponCameraStateFix: no-op unless installed at start-up
         SetArmsAfterSwimFix(cfg.armsAfterSwimFix);  // ArmsAfterSwimFix: no-op unless installed at start-up
         SetSceneClockCarry(cfg.sceneClockCarry);  // SceneClockCarry: no-op unless installed at start-up
+        SetListRowStaleHighlightFixEnabled(cfg.listRowStaleHighlightFix);  // ListRowStaleHighlightFix: no-op unless installed at start-up
         SetCloudEmptyLayerFix(cfg.cloudEmptyLayerFix);  // CloudEmptyLayerFix: no-op unless installed at start-up
         CloudEmptyLayerTick();  // CloudEmptyLayerFix: a few log lines per session (not the stats interval)
         SetCompassMountedHeadingFix(cfg.compassMountedHeadingFix);  // CompassMountedHeadingFix: no-op unless installed at start-up
@@ -611,6 +612,7 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogWeaponCameraStateStats();    // WeaponCameraStateFix (no line unless the camera was reset)
             LogArmsAfterSwimStats();        // ArmsAfterSwimFix (no line unless an after-swim arm blend ran)
             LogSceneClockCarryStats();      // SceneClockCarry (a line when the clock was taken from the game's value)
+            LogListRowStaleHighlightFixStats();  // ListRowStaleHighlightFix (no line unless the count changed)
             LogCompassMountedHeadingStats();  // CompassMountedHeadingFix (a line when the counts changed)
             LogHorseTurnDeadBandStats();      // HorseTurnDeadBand (a line when the counts changed)
             LogInventoryScriptWalkStats();  // InventoryScriptWalkFix (no line unless a walk was restarted)
@@ -1405,6 +1407,13 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     if (sceneClockInstall) {
         if (OPF_INSTALL("SceneClockCarry", InstallSceneClockCarry(beforeGameCode))) SetSceneClockCarry(cfg.sceneClockCarry);
     } else Log("[sceneclock] SceneClockCarry off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // ListRowStaleHighlightFix (a game bug fix: a list entry put away while selected kept its highlight for its next item,
+    // e.g. stale lit rows in Alchemy's Filters reopened with a gamepad). One instruction in the engine's list row
+    // reset, start-up only; then live.
+    if (cfg.listRowStaleHighlightFix) {
+        if (!beforeGameCode) Log("[rowsel] can only be installed at start-up (loaded late here), not installed");
+        else if (OPF_INSTALL("ListRowStaleHighlightFix", ApplyListRowStaleHighlightFix())) SetListRowStaleHighlightFixEnabled(cfg.listRowStaleHighlightFix);
+    } else Log("[rowsel] ListRowStaleHighlightFix off in OblivionPerfFix.ini (takes a restart to switch on)");
     // CloudEmptyLayerFix (S-118; game bug; default 0 until a release): an entry jump in the engine's function that fills a
     // material's parameter block, written only before the game's code runs; installed off, then switched (live) by the key.
     // Lab builds install it always (live A/B).

@@ -161,6 +161,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.furnitureStandUpFix = get(L"Fixes", L"FurnitureStandUpFix", c.furnitureStandUpFix) != 0;
     c.armsAfterSwimFix = get(L"Fixes", L"ArmsAfterSwimFix", c.armsAfterSwimFix) != 0;
     c.sceneClockCarry = get(L"Fixes", L"SceneClockCarry", c.sceneClockCarry) != 0;
+    c.listRowStaleHighlightFix = get(L"Fixes", L"ListRowStaleHighlightFix", c.listRowStaleHighlightFix) != 0;
     c.weaponCameraStateFix = get(L"Fixes", L"WeaponCameraStateFix", c.weaponCameraStateFix) != 0;
     c.compassMountedHeadingFix = get(L"Fixes", L"CompassMountedHeadingFix", c.compassMountedHeadingFix) != 0;
     c.cloudEmptyLayerFix = get(L"Fixes", L"CloudEmptyLayerFix", c.cloudEmptyLayerFix);

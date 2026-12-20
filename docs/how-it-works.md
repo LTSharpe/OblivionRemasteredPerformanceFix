@@ -5580,6 +5580,34 @@ them). On by default since 1.6.0; in the ini's "Game bug fixes" as `ArrowHitSoun
 then switchable live).
 
 ---
+<a id="listrowstalehighlightfix"></a>
+
+### A list no longer shows leftover lit rows when it is opened again (`ListRowStaleHighlightFix`, game bug, GitHub #112)
+
+**What you saw.** With a gamepad, in the Alchemy menu's ingredient Filters: close the panel while a row further down is
+the current one ("Cure Poison", say) and open it again. The first row is lit, as it should be, and one or more other
+rows are lit as well. Each of them stays lit until you have moved onto it and off again.
+
+**Why.** A list does not build a widget for every entry; it keeps a handful and reuses them for whichever entries are on
+screen. Each of them shows the highlight when it is told "you are the current row" and hides it when it is told "you no
+longer are". When the list is emptied (the panel closes, or its contents are replaced), the engine puts the row widgets
+away and forgets which one was the current row, but it does not tell that widget. So it is put away still lit, and comes
+back lit for whichever entry it is given next. Nothing clears it until the selection has been on it and left again.
+That is why the leftover rows seemed to follow no pattern: the lit widget is handed another entry each time.
+
+**The fix.** Where the engine resets a row and forgets that it was the current one, the row's widget is now told "you
+are no longer the current row" first, with the same engine function that tells it whenever you move off it. One
+instruction of that reset becomes a call to a small stub. Measured with a virtual gamepad, closing the panel on the
+4th, 6th, 3rd and 8th row and opening it again: only the first row is lit; with the key at 0 (live), the widget of the
+row the panel was closed on is lit as well.
+
+**What changes.** Only a row that is put away while it is the list's current row, and only by the one message it was
+missing. Rows that are not the current one are put away exactly as before. It applies to every list of the menus that
+is built this way; the inventory's lists looked the same with the key at 1 and at 0. The engine has a second kind of
+row with the same gap; the game's menus were not seen to use it, so it is left alone. On by default; in the ini's "Game
+bug fixes" as `ListRowStaleHighlightFix` (start-up, then live; 0 = as the game).
+
+---
 <a id="sceneclockcarry"></a>
 
 ### Doors, gates and levers keep working on a very long save (`SceneClockCarry`, game bug)
