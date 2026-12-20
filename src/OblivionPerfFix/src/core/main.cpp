@@ -209,6 +209,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetStarlightWorldChangeFixEnabled(cfg.starlightWorldChangeFix);  // StarlightWorldChangeFix: no-op unless installed at start-up
         SetStarlightLoadFixEnabled(cfg.starlightLoadFix);  // StarlightLoadFix: no-op unless installed at start-up
         SetPersuasionSubtitleFixEnabled(cfg.persuasionSubtitleFix);  // PersuasionSubtitleFix: no-op unless installed at start-up
+        SetGhostRemainsFixEnabled(cfg.ghostRemainsFix);  // GhostRemainsFix: no-op unless installed at start-up
         SetPersuasionWheelResetFixEnabled(cfg.persuasionWheelResetFix);  // PersuasionWheelResetFix: no-op unless installed at start-up
         SetMapTitleFix(cfg.mapTitleFix);  // MapTitleFix: no-op unless installed at start-up
         SetRiddenHorseRemovalFix(cfg.riddenHorseRemovalFix);  // RiddenHorseRemovalFix: no-op unless installed at start-up
@@ -532,6 +533,7 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogStarlightOthersStats();
             LogStarlightLoadFixStats();
             LogPersuasionSubtitleFixStats();
+            LogGhostRemainsFixStats();
             LogPersuasionWheelResetFixStats();
             LogMapTitleFixStats();
             LogBowSneakAttackFixStats();
@@ -1326,6 +1328,11 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         if (!beforeGameCode) Log("[persub] can only be installed at start-up (loaded late here), not installed");
         else OPF_INSTALL("PersuasionSubtitleFix", ApplyPersuasionSubtitleFix(g_pacingHooked));
     } else Log("[persub] PersuasionSubtitleFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // GhostRemainsFix (a game bug fix: a dead ghost's ectoplasm puddle drawn beside its remains until a menu was opened):
+    // the ghost blueprint's OnDeathVFX runs through the fix, which starts the remains effect again once where the body
+    // came to rest. Needs NpcCreationPacing's frame hook; no game code is patched.
+    if (cfg.ghostRemainsFix) OPF_INSTALL("GhostRemainsFix", ApplyGhostRemainsFix(g_pacingHooked));
+    else Log("[ghostfx] GhostRemainsFix off in OblivionPerfFix.ini (takes a restart to switch on)");
     // PersuasionWheelResetFix (S-130, a game bug fix: the persuasion wheel stuck grey after a round that left the disposition
     // unchanged): Send_Wheel_Initialize_Data_Handler's call to the view model's setter goes to a hook that lets unchanged
     // round data take the setter's own "changed" path. Lab builds install it always (live A/B); public: only if on at

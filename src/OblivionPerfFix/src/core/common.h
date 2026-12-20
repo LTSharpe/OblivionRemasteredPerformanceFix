@@ -110,6 +110,8 @@ struct Config {
                                    // loaded (game bug, #58; on since 2.0.0)
     bool persuasionSubtitleFix = true;  // PersuasionSubtitleFix: the persuasion reaction line drawn once, not twice, while the
                                         // in-game Subtitle Visibility option is on (game bug, #57; on since 2.0.0)
+    bool ghostRemainsFix = true;  // GhostRemainsFix: a dead ghost's ectoplasm puddle is drawn where its remains came to
+                                  // rest, not a metre beside them (game bug)
     bool taskMapReadGuard = true;  // TaskMapReadGuard: the old engine's task maps read or replace a node's task only while
                                    // the node is not being removed (game bug, S-109; on since 2.0.0); start-up
     bool pairedRefLoadedGuard = true;  // PairedRefLoadedGuard: a released reference's "actor loaded" reply skips its write
@@ -1626,6 +1628,28 @@ bool StarlightLoadFixState(StarlightLoadFixInfo* out, StarlightLoadFixCounters* 
 void StarlightLoadFixTestRedirect(void* fakeStart, void* fakeAdd, void* fakeStop, void* fakeShaderTrigger = nullptr);  // self-test only: fake game functions (null = keep)
 void StarlightLoadFixTestNow(uint64_t ms);  // self-test only: the clock (0 = GetTickCount64)
 void StarlightLoadFixTestResetKinds();      // self-test only: forget the visual kinds seen per old-engine type
+// ghost_remains.cpp (GhostRemainsFix: a dead ghost's remains effect started again once where the body came to rest; game
+// bug). The engine's SpawnSystemAttached runs through the fix (its UFunction's Func, found by name); no game code patched.
+struct GhostRemainsInfo {
+    void* hook;             // the function set as SpawnSystemAttached's Func
+    uint8_t* func;          // NiagaraFunctionLibrary.SpawnSystemAttached once found, else null
+    uint8_t* processEvent;  // UObject::ProcessEvent
+    int32_t assetOffset;    // UNiagaraComponent::Asset, -1 until the first attached effect was looked at
+    bool namesReady;        // the ghost effect's names exist (it is loaded)
+    uint64_t deaths, redrawn, unmoved, gaveUp;
+    uint32_t walks;
+    bool broken;
+};
+bool ApplyGhostRemainsFix(bool frameHook);     // start-up only; frameHook: NpcCreationPacing's frame hook is installed
+void GhostRemainsFrameEnd();                   // game thread, once per frame (NpcCreationPacing's frame hook)
+void SetGhostRemainsFixEnabled(bool enabled);  // switchable live; off = the game's behaviour
+void LogGhostRemainsFixStats();
+bool GhostRemainsFixState(GhostRemainsInfo* out);
+// self-test only: fake FName constructor, GUObjectArray, ProcessEvent, the range ProcessInternal must be in and a clock;
+// all null = the real ones again. Resets the fix's state either way.
+void GhostRemainsTestSetup(void* fakeFName, uint8_t* fakeArray, void* fakeProcessEvent, const void* textBegin,
+                           const void* textEnd, uint64_t* clockMs);
+
 // subtitle_setting.cpp (the in-game Subtitle Visibility option: the cvar Altar.Subtitle.Visibility; PersuasionSubtitleFix)
 bool DiscoverSubtitleOption(const GameModule& game, const uint8_t** slot, const uint8_t** read);  // patterns only (read may be null)
 bool FindSubtitleOption();   // start-up, once (later calls return the first result)
