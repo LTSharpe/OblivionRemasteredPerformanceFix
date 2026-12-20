@@ -8880,6 +8880,10 @@ int wmain(int argc, wchar_t** argv)
             // a fake immediate list with a heap memory stack (the image's own list is not live in the self-test)
             alignas(16) static uint8_t fakeList[0x100];
             static uint8_t fakeChunk[0x1000];
+            // Written once before use: a page of the test exe's own data that was never written is still copy-on-write
+            // (PAGE_WRITECOPY), which the fix rightly does not take for a command list's heap memory. Without this the
+            // checks below pass or fail with where the linker happens to put the array.
+            memset(fakeChunk, 0xCD, sizeof fakeChunk);
             const auto setStack = [&](const void* top, const void* end) { memcpy(fakeList + 0x98, &top, 8); memcpy(fakeList + 0xA0, &end, 8); };
             setStack(fakeChunk, fakeChunk + sizeof fakeChunk);
             ImmediateCommandListTestSet(fakeList);
