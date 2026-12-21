@@ -889,8 +889,7 @@ const char* OpName(D3D12_AUTO_BREADCRUMB_OP op)
     case D3D12_AUTO_BREADCRUMB_OP_DISPATCHRAYS: return "dispatch rays";
     case D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH: return "dispatch mesh";
     case D3D12_AUTO_BREADCRUMB_OP_WRITEBUFFERIMMEDIATE: return "write immediate";
-    case D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST: return "list start";
-    default: return "op";
+    default: return static_cast<int>(op) == kAutoBreadcrumbOpBeginCommandList ? "list start" : "op";
     }
 }
 
@@ -919,7 +918,7 @@ void DescribeOps(const D3D12_AUTO_BREADCRUMB_NODE1* n, UINT from, UINT to, int c
     int shown = 0;
     for (UINT i = from; i < to && i < n->BreadcrumbCount && shown < count; ++i) {
         const D3D12_AUTO_BREADCRUMB_OP op = n->pCommandHistory[i];
-        if (op == D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST) continue;
+        if (op == static_cast<D3D12_AUTO_BREADCRUMB_OP>(kAutoBreadcrumbOpBeginCommandList)) continue;
         if (shown++) Append(out, size, len, ", ");
         Append(out, size, len, OpName(op));
         if (op == D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT || op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER) {

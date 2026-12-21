@@ -103,7 +103,7 @@ void Make(Node& x, const wchar_t* queue, const void* queueKey, const D3D12_AUTO_
 void Report()
 {
     using O = D3D12_AUTO_BREADCRUMB_OP;
-    const O L = D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST, B = D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT, E = D3D12_AUTO_BREADCRUMB_OP_ENDEVENT,
+    const O L = static_cast<O>(opf::kAutoBreadcrumbOpBeginCommandList), B = D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT, E = D3D12_AUTO_BREADCRUMB_OP_ENDEVENT,
             D = D3D12_AUTO_BREADCRUMB_OP_DISPATCH, R = D3D12_AUTO_BREADCRUMB_OP_DISPATCHRAYS;
     static int q3d, qcs;
     static Node a, b, c, d, e;
