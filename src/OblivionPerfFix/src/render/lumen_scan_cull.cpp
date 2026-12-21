@@ -302,37 +302,39 @@ void Rebuild(LumenScanBlock& s, const uint8_t* pg, int32_t b0, int32_t b1, bool 
     float lo[3] = {FLT_MAX, FLT_MAX, FLT_MAX}, hi[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX}, ext = 0.0f, extFar = 0.0f;
     uint8_t flags = added ? kAdded : 0;
     int cand = 0;
-    for (int32_t g = b0; g < b1; ++g) {
-        if (!Allocated(pg, g)) continue;
-        const uint8_t* const e = data + static_cast<int64_t>(g) * kGStride;
-        if (Rd<int32_t>(e, kGRtGroup) != -1) { flags |= kMerged; continue; }
-        const int32_t mci = Rd<int32_t>(e, kGMeshCards);
-        if (mci >= 0) { flags |= kCards; continue; }
-        if (mci != -1 || Rd<uint8_t>(e, kGValid) == 0) continue;  // inert
-        float mn[3], mx[3];
-        memcpy(mn, e + kGMin, 12);
-        memcpy(mx, e + kGMax, 12);
-        bool ok = true;
-        for (int a = 0; a < 3; ++a) ok = ok && std::isfinite(mn[a]) && std::isfinite(mx[a]) && mn[a] <= mx[a];
-        if (!ok) { flags |= kBadBox; continue; }
-        for (int a = 0; a < 3; ++a) {
-            if (mn[a] < lo[a]) lo[a] = mn[a];
-            if (mx[a] > hi[a]) hi[a] = mx[a];
+    if (!(flags & kAlways)) {
+        for (int32_t g = b0; g < b1; ++g) {
+            if (!Allocated(pg, g)) continue;
+            const uint8_t* const e = data + static_cast<int64_t>(g) * kGStride;
+            if (Rd<int32_t>(e, kGRtGroup) != -1) { flags |= kMerged; break; }
+            const int32_t mci = Rd<int32_t>(e, kGMeshCards);
+            if (mci >= 0) { flags |= kCards; break; }
+            if (mci != -1 || Rd<uint8_t>(e, kGValid) == 0) continue;  // inert
+            float mn[3], mx[3];
+            memcpy(mn, e + kGMin, 12);
+            memcpy(mx, e + kGMax, 12);
+            bool ok = true;
+            for (int a = 0; a < 3; ++a) ok = ok && std::isfinite(mn[a]) && std::isfinite(mx[a]) && mn[a] <= mx[a];
+            if (!ok) { flags |= kBadBox; break; }
+            for (int a = 0; a < 3; ++a) {
+                if (mn[a] < lo[a]) lo[a] = mn[a];
+                if (mx[a] > hi[a]) hi[a] = mx[a];
+            }
+            // GetExtent().GetMax() as the stock computes it (float; y, x, z).
+            float x = (mx[1] - mn[1]) * 0.5f;
+            const float ex = (mx[0] - mn[0]) * 0.5f, ez = (mx[2] - mn[2]) * 0.5f;
+            if (ex > x) x = ex;
+            if (ez > x) x = ez;
+            if (Rd<uint8_t>(e, kGFar) != 0) {
+                flags |= kFar;
+                if (x > extFar) extFar = x;
+            } else {
+                flags |= kNear;
+                if (x > ext) ext = x;
+            }
+            if (Rd<uint8_t>(e, kGEmissive) != 0) flags |= kEmissive;
+            ++cand;
         }
-        // GetExtent().GetMax() as the stock computes it (float; y, x, z).
-        float x = (mx[1] - mn[1]) * 0.5f;
-        const float ex = (mx[0] - mn[0]) * 0.5f, ez = (mx[2] - mn[2]) * 0.5f;
-        if (ex > x) x = ex;
-        if (ez > x) x = ez;
-        if (Rd<uint8_t>(e, kGFar) != 0) {
-            flags |= kFar;
-            if (x > extFar) extFar = x;
-        } else {
-            flags |= kNear;
-            if (x > ext) ext = x;
-        }
-        if (Rd<uint8_t>(e, kGEmissive) != 0) flags |= kEmissive;
-        ++cand;
     }
     if (!cand && !(flags & kAlways)) flags |= kEmpty;
     memcpy(s.lo, lo, sizeof lo);
