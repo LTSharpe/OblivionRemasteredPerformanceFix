@@ -4269,6 +4269,8 @@ bool FenceEventDone(void* ev);                 // the RHI thread has run that fe
 void FenceEventRelease(void* ev);              // drops the reference QueueImmediateFence returned
 void SetRdgUseFrameFence(bool use);            // parallel_translate.cpp: [Fixes] RdgFrameFence
 // memory_monitor.cpp (the GPU crash report and MemoryRelief MemoryRelief)
+// D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST (46), missing in Windows SDK 10.0.22621.0.
+constexpr int kAutoBreadcrumbOpBeginCommandList = 46;
 bool InstallGpuCrashReport();         // a vectored exception handler (UE's GPU-crash exception 0x8000); safe at any time
 // For CrashReport / HangReport (crash_report.cpp): the GPU report's parts, written through the log's sink into the report file
 void GpuReportHistoryLines();         // memory_monitor's last 60 s, one line per second, and the extremes
