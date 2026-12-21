@@ -582,8 +582,13 @@ volatile LONG* RegisteredIntCvar(const wchar_t* text)
     for (uint8_t* r : FindAll(game.text, ParsePattern(kLeaRdxPattern))) {
         if (RipTarget(r, 3, 7) != name) continue;
         uint8_t* found = nullptr;
-        for (uint8_t* at = r - leaR8.size(); at >= r - kRegisterLookBack && !found; --at)
-            if (MatchesAt(at, leaR8)) found = RipTarget(at, 3, 7);
+        uint8_t* const lo = (static_cast<size_t>(r - game.text.begin) > kRegisterLookBack) ? (r - kRegisterLookBack) : game.text.begin;
+        if (static_cast<size_t>(r - lo) >= leaR8.size()) {
+            for (uint8_t* at = r - leaR8.size(); at >= lo && !found; --at) {
+                if (MatchesAt(at, leaR8)) found = RipTarget(at, 3, 7);
+                if (at == lo) break;
+            }
+        }
         if (!found) continue;
         global = found;
         ++n;
@@ -596,11 +601,17 @@ volatile LONG* RegisteredIntCvar(const wchar_t* text)
 
 bool IsResizeShrink(const uint8_t* f)
 {
-    if (!InText(f) || !MatchesAt(f, ParsePattern(kResizeShrinkEntry))) return false;
+    const Section& text = Game().text;
+    const Pattern entry = ParsePattern(kResizeShrinkEntry);
+    const Pattern movPat = ParsePattern(kMovRbxRcx);
+    if (!InText(f) || f + entry.size() > text.end || !MatchesAt(f, entry)) return false;
+    const size_t avail = static_cast<size_t>(text.end - f);
+    const size_t movLimit = avail < kMovRbxSearch ? avail : kMovRbxSearch;
     bool movRbx = false;
-    for (size_t i = 6; i + 3 <= kMovRbxSearch && !movRbx; ++i) movRbx = MatchesAt(f + i, ParsePattern(kMovRbxRcx));
+    for (size_t i = 6; i + movPat.size() <= movLimit && !movRbx; ++i) movRbx = MatchesAt(f + i, movPat);
     if (!movRbx) return false;
-    for (size_t i = 0; i + 4 <= kShrinkSlackSearch; ++i)
+    const size_t slackLimit = avail < kShrinkSlackSearch ? avail : kShrinkSlackSearch;
+    for (size_t i = 0; i + 4 <= slackLimit; ++i)
         if (f[i] == 0x00 && f[i + 1] == 0x40 && f[i + 2] == 0x00 && f[i + 3] == 0x00) return true;
     return false;
 }
@@ -645,9 +656,14 @@ bool FindLumen()
     if (grows.size() == 1) {
         uint8_t* const call = grows[0] + kLumenGrowCall;
         uint8_t* const target = RipTarget(call, 1, 5);
+        const Pattern growEntry = ParsePattern(kResizeGrowEntry);
+        const Pattern size80Pat = ParsePattern(kElementSize80);
         bool size80 = false;
-        if (InText(target) && MatchesAt(target, ParsePattern(kResizeGrowEntry)))
-            for (size_t i = 0; i + 6 <= kResizeGrowSearch && !size80; ++i) size80 = MatchesAt(target + i, ParsePattern(kElementSize80));
+        if (InText(target) && target + growEntry.size() <= game.text.end && MatchesAt(target, growEntry)) {
+            const size_t avail = static_cast<size_t>(game.text.end - target);
+            const size_t limit = avail < kResizeGrowSearch ? avail : kResizeGrowSearch;
+            for (size_t i = 0; i + size80Pat.size() <= limit && !size80; ++i) size80 = MatchesAt(target + i, size80Pat);
+        }
         if (size80) {
             g.lumenGrowCall = call;
             g.lumenGrowOriginal = target;
@@ -776,7 +792,11 @@ bool EnsureRegion(const char* tag)
 // some other target and is skipped).
 uint8_t* CallTo(uint8_t* from, size_t search, const void* fn)
 {
-    for (uint8_t* p = from; p < from + search; ++p)
+    const Section& text = Game().text;
+    if (!from || from < text.begin || from >= text.end) return nullptr;
+    const size_t avail = static_cast<size_t>(text.end - from);
+    const size_t limit = avail < search ? avail : search;
+    for (uint8_t* p = from; p + 5 <= from + limit; ++p)
         if (*p == 0xE8 && RipTarget(p, 1, 5) == fn) return p;
     return nullptr;
 }
@@ -808,17 +828,27 @@ bool FindGpuScene()
     }
     // the primitive and payload buffers: lea r9,[name] near each reserve site, then the call to the resize function
     const Pattern lea = ParsePattern(kLeaR9Pattern);
+    const Pattern resizeEntry = ParsePattern(kResizeStructuredEntry);
     uint8_t* resize = nullptr;
     int found = 0;
     for (int k = 1; k < kGpuSceneKinds && ok; ++k) {
         int n = 0;
         for (int i = 0; i < 2 && ok; ++i) {
-            for (uint8_t* p = hits[i] - kNameLeaSearch; p < hits[i] + kNameLeaSearch; ++p) {
+            uint8_t* const winLo = (static_cast<size_t>(hits[i] - game.text.begin) > kNameLeaSearch) ? (hits[i] - kNameLeaSearch) : game.text.begin;
+            const size_t tailAvail = static_cast<size_t>(game.text.end - hits[i]);
+            uint8_t* const winHi = hits[i] + (tailAvail < kNameLeaSearch ? tailAvail : kNameLeaSearch);
+            for (uint8_t* p = winLo; p + lea.size() <= winHi; ++p) {
                 if (!MatchesAt(p, lea) || RipTarget(p, 3, 7) != reinterpret_cast<const uint8_t*>(g.gsName[k])) continue;
-                if (!resize)
-                    for (uint8_t* q = p + lea.size(); q < p + lea.size() + kNameCallSearch && !resize; ++q)
-                        if (*q == 0xE8 && InText(RipTarget(q, 1, 5)) && MatchesAt(RipTarget(q, 1, 5), ParsePattern(kResizeStructuredEntry)))
-                            resize = RipTarget(q, 1, 5);
+                if (!resize) {
+                    uint8_t* const qFrom = p + lea.size();
+                    const size_t qAvail = (qFrom < game.text.end) ? static_cast<size_t>(game.text.end - qFrom) : 0;
+                    const size_t qLimit = qAvail < kNameCallSearch ? qAvail : kNameCallSearch;
+                    for (uint8_t* q = qFrom; q + 5 <= qFrom + qLimit && !resize; ++q) {
+                        uint8_t* const tgt = (*q == 0xE8) ? RipTarget(q, 1, 5) : nullptr;
+                        if (tgt && InText(tgt) && tgt + resizeEntry.size() <= game.text.end && MatchesAt(tgt, resizeEntry))
+                            resize = tgt;
+                    }
+                }
                 uint8_t* const call = resize ? CallTo(p + lea.size(), kNameCallSearch, resize) : nullptr;
                 if (!call || n >= 2 || found >= 4) { ok = false; break; }
                 g.gsResizeCall[found++] = call;

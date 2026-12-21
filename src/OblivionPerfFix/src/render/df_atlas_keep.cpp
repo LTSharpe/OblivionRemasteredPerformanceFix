@@ -231,7 +231,7 @@ bool Detour(uint8_t* fn, void* hook, uint8_t* region, bool beforeGameCode)
     memcpy(region + 32, jmpAbs, sizeof jmpAbs);
     memcpy(region + 38, &hook, sizeof hook);
     DWORD old;
-    VirtualProtect(region, 64, PAGE_EXECUTE_READ, &old);
+    if (!VirtualProtect(region, 64, PAGE_EXECUTE_READ, &old)) return false;
     FlushInstructionCache(GetCurrentProcess(), region, 64);
     const int64_t rel = (region + 32) - (fn + 5);
     if (rel != static_cast<int32_t>(rel)) return false;
