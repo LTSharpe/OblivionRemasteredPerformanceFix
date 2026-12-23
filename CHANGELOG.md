@@ -9,6 +9,20 @@ Downloads, checksums and build attestations: https://github.com/LTSharpe/Oblivio
 Bug fixes say whose bug it was: **game bug** = also happens without OblivionPerfFix (in the game, its engine or a
 driver library); **our bug** = caused by an earlier version of OblivionPerfFix.
 
+## Unreleased
+
+### Game bug fixes
+- **Chameleon: the bow and arrows no longer stay fully visible after a fast travel** (`SwitchLookApplyFix`; **game bug**,
+  also without the mod; issue #107; default off until a release). A Chameleon or Invisibility effect fades in over 0.2 s
+  and swaps an item's materials for the effect's only in the frame in which the fade passes its middle. One frame longer
+  than the rest of the fade (the arrival of a fast travel, a hitch) takes the fade from before the middle straight to its
+  end, and the swap is never made: the player's bow and the arrows in the quiver kept their own look until the ring was
+  taken off and on. When such a fade-in ends without the swap and the effect is still on, the game's own swap ("Apply
+  All MID Data" of the item's status-effect component) is now called once, at the end of the frame in which the fade
+  ended, and the effect's fade value is set to its end. Nothing is called when the game made the swap. The same miss on
+  the character itself (the whole body left visible) is covered too. It reads what `SwitchLookRestoreFix` sees, so it
+  needs that key on at start-up; it can be switched live.
+
 ## 2.0.2
 2026-12-18. For Oblivion Remastered, Steam build 19115871 (also Xbox / PC Game Pass; a few fixes switch themselves off there).
 

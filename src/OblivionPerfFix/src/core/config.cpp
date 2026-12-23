@@ -43,6 +43,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.bowSneakAttackFix = get(L"Fixes", L"BowSneakAttackFix", c.bowSneakAttackFix) != 0;
     c.stuckEffectLookFix = get(L"Fixes", L"StuckEffectLookFix", c.stuckEffectLookFix) != 0;
     c.switchLookRestoreFix = get(L"Fixes", L"SwitchLookRestoreFix", c.switchLookRestoreFix) != 0;
+    c.switchLookApplyFix = get(L"Fixes", L"SwitchLookApplyFix", c.switchLookApplyFix) != 0;
     c.mapTitleFix = get(L"Fixes", L"MapTitleFix", c.mapTitleFix) != 0;
     c.persuasionWheelResetFix = get(L"Fixes", L"PersuasionWheelResetFix", c.persuasionWheelResetFix) != 0;
     c.gateParentStateFix = get(L"Fixes", L"GateParentStateFix", c.gateParentStateFix) != 0;

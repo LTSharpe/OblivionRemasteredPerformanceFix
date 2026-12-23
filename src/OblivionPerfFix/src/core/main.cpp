@@ -216,6 +216,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetBowSneakAttackFixEnabled(cfg.bowSneakAttackFix);  // BowSneakAttackFix: no-op unless installed at start-up
         SetStuckEffectLookFix(cfg.stuckEffectLookFix);  // StuckEffectLookFix: no-op unless installed at start-up
         SetSwitchLookRestoreFix(cfg.switchLookRestoreFix);  // SwitchLookRestoreFix: no-op unless installed at start-up
+        SetSwitchLookApplyFix(cfg.switchLookApplyFix);  // SwitchLookApplyFix: no-op unless installed at start-up
         SetGateParentStateFix(cfg.gateParentStateFix);  // GateParentStateFix: no-op unless installed at start-up
         SetWeaponCameraStateFix(cfg.weaponCameraStateFix);  // WeaponCameraStateFix: no-op unless installed at start-up
         SetArmsAfterSwimFix(cfg.armsAfterSwimFix);  // ArmsAfterSwimFix: no-op unless installed at start-up
@@ -538,6 +539,7 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogGateParentStateStats();  // GateParentStateFix (a line when a gate chain was corrected)
             LogStuckEffectLookStats();
             LogSwitchLookRestoreStats();  // SwitchLookRestoreFix (a line once a status-effect switch was seen)
+            LogSwitchLookApplyStats();  // SwitchLookApplyFix (a line once a switch's start was watched)
             LogWorldSoundPositionStats();
             LogSwimSoundPositionStats();
             LogArrowHitSoundFixStats();
@@ -1318,6 +1320,13 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         if (!g_pacingHooked) Log("[switchlook] NpcCreationPacing's frame hook is not installed: SwitchLookRestoreFix not installed");
         else if (OPF_INSTALL("SwitchLookRestoreFix", InstallSwitchLookRestore(beforeGameCode))) SetSwitchLookRestoreFix(cfg.switchLookRestoreFix);
     } else Log("[switchlook] SwitchLookRestoreFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // SwitchLookApplyFix (GitHub #107; game bug; default 0 until a release): a switch effect's fade-in that ended without
+    // its material switch (one long frame during the 0.2 s fade) gets the blueprint's own "Apply All MID Data" called once.
+    // No patch of its own: it reads what SwitchLookRestoreFix's detours see, so it is installed with them and switched live.
+    if (switchLookInstall && g_pacingHooked && OPF_INSTALL("SwitchLookApplyFix", InstallSwitchLookApply())) {
+        SetSwitchLookApplyFix(cfg.switchLookApplyFix);
+        if (!cfg.switchLookApplyFix) Log("[switchapply] SwitchLookApplyFix off in OblivionPerfFix.ini (can be switched on live)");
+    } else if (cfg.switchLookApplyFix) Log("[switchapply] SwitchLookApplyFix needs SwitchLookRestoreFix installed at start-up: not installed");
     // PersuasionSubtitleFix (a game bug fix, #57: the persuasion reaction line shown once, the persuasion screen's, while the
     // in-game Subtitle Visibility option is on): nothing is written in the game's code; the HUD layer's widget function is
     // found from NpcCreationPacing's frame hook (a walk in slices once the HUD is loaded; without that hook the key is not

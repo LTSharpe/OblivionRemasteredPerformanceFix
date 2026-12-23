@@ -150,6 +150,11 @@ struct Config {
                                        // default 0 until a release): guards/switch_look_restore.cpp, the Chameleon /
                                        // Invisibility look left on a character after two such effects overlapped is
                                        // restored to the materials it had before (start-up, then live)
+    bool switchLookApplyFix = false;   // SwitchLookApplyFix (GitHub #107; game bug fix; default 0 until a release):
+                                       // guards/switch_look_restore.cpp, a Chameleon / Invisibility fade-in that ended
+                                       // without switching an actor's materials (one long frame during the fade: the
+                                       // player's bow and arrows fully visible after a fast travel) makes the switch
+                                       // once (live; needs SwitchLookRestoreFix's detours from start-up)
     bool worldSoundPositionFix = true;  // WorldSoundPositionFix (game bug fix GitHub #52; default off until it has been tested in play;
                                        // gh52build 2026-11-20): guards/world_sound_position.cpp, 15 sound containers the game's data
                                        // leaves without 3D panning (NPC torch lighting also without attenuation) get it at bank load
@@ -2095,6 +2100,18 @@ void SwitchLookRestoreFrameEnd();                        // game thread, once pe
 void LogSwitchLookRestoreStats();
 int SwitchLookRestoreAll();                              // game thread: every remembered slot and flag put back now (for a later
                                                          // world-restart trigger, S-124; not called yet); returns the writes
+// SwitchLookApplyFix (GitHub #107, in the same file): a switch effect's fade-in that ended without "Apply All MID Data"
+// (one long frame during the 0.2 s fade) has that function called once at the end of the frame that ended the fade
+struct SwitchLookApplyInfo {
+    bool installed;
+    uint8_t* processEvent;
+    uint8_t* tickFn;   // the blueprint's ReceiveTick once hooked (the class is loaded and a component of it called)
+    uint64_t fades, normal, calls, ended;
+};
+bool InstallSwitchLookApply();                          // start-up, after InstallSwitchLookRestore (no code patch of its own)
+void SetSwitchLookApplyFix(bool on);                    // live
+void LogSwitchLookApplyStats();
+void SwitchLookApplyState(SwitchLookApplyInfo* out);
 int SwitchLookRestoreTestLogic();                       // self-test: the rules on fake objects through the hook (0 = pass, else the failed check)
 // guards/weapon_camera_state.cpp (WeaponCameraStateFix, S-078): the player camera's state machine (it lives through save
 // loads) left in State.Camera.DrawingWeapon while the player's weapon is away (a load restores it put away without a

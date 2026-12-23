@@ -71,6 +71,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <windows.h>
 
@@ -275,6 +276,10 @@ std::atomic<uint64_t> g_applies{0}, g_corrected{0}, g_aliased{0}, g_normal{0}, g
 std::atomic<uint64_t> g_bitCaptured[kBits], g_bitRestored[kBits], g_bitCorrected[kBits], g_bitLeft[kBits], g_bitOther[kBits],
     g_capFull{0};
 std::atomic<DWORD> g_testGt{0};  // self-test: the thread that counts as the game thread (0: the game's own only)
+// SwitchLookApplyFix (below, GitHub #107): what the detours tell it
+std::atomic<bool> g_missOn{false};
+using PeFn = void (*)(void* obj, void* fn, void* parms);
+void MissSeeCall(const uint8_t* stack, bool start);
 
 bool Fail(const char* why)
 {
@@ -957,7 +962,9 @@ void NewGen()
 
 void ExecHook(uint8_t* context, uint8_t* stack, void* result)
 {
-    if (g_on.load(std::memory_order_relaxed) && context && OnGt()) {
+    const bool on = g_on.load(std::memory_order_relaxed);
+    if (context && g_missOn.load(std::memory_order_relaxed) && OnGt()) MissSeeCall(stack, false);  // SwitchLookApplyFix
+    if (on && context && OnGt()) {
         NewGen();
         const Call c = ReadCall(stack);
         if (c.kind == kApply) {
@@ -1247,6 +1254,7 @@ BitCall ReadBitCall(int k, uint8_t* stack)
 void BitHook(int k, uint8_t* comp, uint8_t* stack, void* result)
 {
     const ExecFn orig = g.bitOrig[k];
+    if (comp && g_missOn.load(std::memory_order_relaxed) && OnGt()) MissSeeCall(stack, k != kRt);  // SwitchLookApplyFix (a start's sign)
     if (!g_on.load(std::memory_order_relaxed) || !comp || !OnGt()) {
         orig(comp, stack, result);
         return;
@@ -1594,6 +1602,367 @@ int IdleSweep()
     return n;
 }
 
+// ---- SwitchLookApplyFix (GitHub #107, 2026-12-23): a material switch whose fade-in ended without its switch ----
+// The stock blueprint fades a switch effect in over 0.2 s inside the component's own tick (ReceiveTick, enabled only while
+// an effect fades), and puts the effect's instances on the meshes ("Apply All MID Data") only in the tick in which the fade
+// passes its middle. One frame longer than the rest of the fade (a fast travel's arrival, a load, any hitch) takes the fade
+// from before the middle straight to its end: the fade finishes (MaterialSwitchFadeFinished), the switch is never made, and
+// the actor shows its own materials for as long as the effect lasts (seen on the player's bow and arrows after a fast
+// travel with Chameleon on: fully visible; stock game too).
+// What is watched (kMissWatch components at once), from two signs that a switch effect's fade begins:
+//  - a tick of the component that begins with `MaterialSwitchIsFading` set. Func of ReceiveTick (a script function the
+//    engine calls through ProcessEvent, which reads Func) is ours, for the blueprint class and for any child class that
+//    has its own ReceiveTick (none in build 19115871: every component seen is of the blueprint class itself); a class
+//    is looked at the first time a component of it is seen calling SetMaterial or a flag setter;
+//  - a SetRenderCustomDepth / SetDoDither call from the component's "Create Invisibility Data For Component" (a start that
+//    builds its data anew, just before the fade).
+// A SetMaterial call from the component's "Apply All MID Data" seen by the detour above marks the watch (the game made the
+// switch); one from "Remove Material Switch" unmarks it. At each frame's end a watched component that is neither
+// `MaterialSwitch_EffectIsStarting` nor fading, after it was seen fading (or kMissLateMs after the start's sign without
+// ever being seen so), has ended its fade: only if the watch is not marked, the fade was a fade-in
+// (`MaterialSwitchFade in(T) Fade Out(F)`), `ApplyMaterialSwitch` is set, `form` is a live object and the component, its
+// actor and their outers are alive, the component's own "Apply All MID Data" is called once through ProcessEvent: the call
+// the middle tick makes, with SwitchLookRestoreFix following its SetMaterial calls as usual; then its "Set Fade Value On
+// All Material Switch MIDs" with 1.0, the fade's end (the fade ticks write the fade's progress into the effect's
+// instances, and the tick that ends the fade writes none: after the long frame the instances hold the value of the last
+// tick before it, 0 when that was the first, and the effect's material alone looks like the item's own). (The end is looked for at
+// the frame's end, not in the tick: the player's own component ends its fade outside its tick.) Every other end drops the
+// watch without a call (also kMissGiveUpMs without an end). A fade already running when the key is switched on (or when
+// the table was full) is not judged: for kMissBlindMs after either, a tick begins no watch (a fade lasts 0.2 s).
+// The same end without the switch is also reached with no long frame at all when one switch effect replaces another on
+// the player's own component (Invisibility cast with Chameleon on, and its end: the old effect's fade-out, then a fade-in
+// that ends 0.16 s later without the call, and the body keeps the old effect's instances while the weapons get the new
+// one's at once); it is put right the same way.
+// Cost: status-effect components tick only while an effect fades (per such tick one flag read); per frame one load while
+// nothing is watched.
+constexpr int kMissWatch = 32, kMissClasses = 16;
+constexpr int64_t kMissBlindMs = 1000, kMissLateMs = 500, kMissGiveUpMs = 30000;
+constexpr size_t kStructChildren = 0x48, kFieldNextObj = 0x28;  // UStruct::Children, UField::Next
+constexpr size_t kFnFlags = 0xB0, kFnNumParms = 0xB4, kFnParmsSize = 0xB6, kFnFunc = 0xD8;  // UFunction (as guards/persuasion_subtitle.cpp)
+constexpr uint32_t kFuncNative = 0x400;
+struct MissWatch {
+    Ref bpc;
+    bool applied = false;    // the game's own switch was seen
+    bool sawFading = false;  // seen starting or fading at a tick's begin or a frame's end
+    int64_t since = 0;
+};
+struct MissTick {            // a class looked at; its own ReceiveTick when it has one (Func now ours)
+    const uint8_t* cls = nullptr;
+    uint8_t* fn = nullptr;
+    ExecFn orig = nullptr;
+};
+struct MissState {
+    bool installed = false;
+    PeFn pe = nullptr;
+    int count = 0;
+    BitLoc fadeIn, apply;  // the component's two bools next to g_idle.loc (fading, starting)
+    FieldAt form;
+    const uint8_t* cls = nullptr;       // the blueprint class (BPC_StatusEffect_C)
+    const uint8_t* applyFn = nullptr;   // its "Apply All MID Data"
+    const uint8_t* fadeFn = nullptr;    // its "Set Fade Value On All Material Switch MIDs" (one float)
+    bool applyBad = false;              // either is not the script function expected: nothing is ever hooked or called
+    MissTick tick[kMissClasses];
+    int ticks = 0;
+    bool readLogged = false, classFull = false;
+    bool test = false;                  // self-test: a Func outside the game's code is accepted, the class lines not logged
+    int64_t blindUntil = 0;             // a tick begins no watch before this (ms clock)
+    const uint8_t* calling = nullptr;   // the component our call is running for
+    int wroteNow = 0;                   // its SetMaterial calls seen during our call
+};
+MissWatch g_miss[kMissWatch];
+MissState g_ms;
+std::atomic<uint64_t> g_missFades{0}, g_missNormal{0}, g_missCalls{0}, g_missWrote{0}, g_missEnded{0}, g_missGaveUp{0},
+    g_missFull{0}, g_missUnknown{0}, g_missBroken{0};
+
+void MissDrop(MissWatch* w)
+{
+    *w = g_miss[--g_ms.count];
+    g_miss[g_ms.count] = MissWatch{};
+}
+MissWatch* MissFind(const uint8_t* bpc)
+{
+    for (int i = 0; i < g_ms.count; ++i)
+        if (g_miss[i].bpc.p == bpc) {
+            if (Alive(g_miss[i].bpc)) return &g_miss[i];
+            MissDrop(&g_miss[i]);  // gone since (another object at its address now)
+            return nullptr;
+        }
+    return nullptr;
+}
+MissWatch* MissAdd(uint8_t* bpc, int64_t now)
+{
+    if (g_ms.count >= kMissWatch) {
+        g_ms.blindUntil = now + kMissBlindMs;  // (a fade not seen from its start is not judged)
+        if (g_missFull++ == 0 && !g_ms.test)
+            Log("[switchapply] %d status-effect components fading at once: more are left as the game does them", kMissWatch);
+        return nullptr;
+    }
+    const Ref r = MakeRef(bpc);
+    if (!r.p) return nullptr;
+    MissWatch* const w = &g_miss[g_ms.count++];
+    *w = MissWatch{};
+    w->bpc = r;
+    w->since = now;
+    ++g_missFades;
+    return w;
+}
+// SetMaterial's detour saw a call from this component's "Apply All MID Data" (apply) or "Remove Material Switch"
+void MissNoteSwitch(const uint8_t* bpc, bool apply)
+{
+    if (apply && g_ms.calling == bpc) ++g_ms.wroteNow;
+    if (!g_ms.count) return;
+    if (MissWatch* const w = MissFind(bpc)) w->applied = apply;
+}
+// Bit 0: `MaterialSwitchIsFading`, bit 1: `MaterialSwitch_EffectIsStarting` (`both` false: the first only); -1: not readable
+int MissBusy(const uint8_t* bpc, bool both)
+{
+    if (!g.boolName.valid()) g.boolName = Lookup(L"BoolProperty");
+    const uint8_t* const cls = Ptr(bpc, kObjClass);
+    if (!cls || !g.boolName.valid()) return -1;
+    int r = 0;
+    for (int k = 0; k < (both ? kIdleBools : 1); ++k) {
+        const NameId n = Lookup(kIdleName[k]);
+        uint8_t b = 0;
+        if (!n.valid() || !BoolOf(g_idle.loc[k], cls, n) || !Rd(bpc + g_idle.loc[k].byte, &b)) return -1;
+        if (b & g_idle.loc[k].mask) r |= 1 << k;
+    }
+    return r;
+}
+// The fade that ended was a fade-in, the switch is wanted and the effect's form is a live object (-1: not readable)
+int MissWanted(const uint8_t* bpc)
+{
+    if (!g.objName.valid()) g.objName = Lookup(L"ObjectProperty");
+    const uint8_t* const cls = Ptr(bpc, kObjClass);
+    const NameId nIn = Lookup(L"MaterialSwitchFade in(T) Fade Out(F)"), nApply = Lookup(L"ApplyMaterialSwitch"), nForm = Lookup(L"form");
+    uint8_t a = 0, b = 0;
+    if (!cls || !g.objName.valid() || !nIn.valid() || !nApply.valid() || !nForm.valid() || !BoolOf(g_ms.fadeIn, cls, nIn) ||
+        !BoolOf(g_ms.apply, cls, nApply) || !FieldOf(g_ms.form, cls, nForm, g.objName) || !Rd(bpc + g_ms.fadeIn.byte, &a) ||
+        !Rd(bpc + g_ms.apply.byte, &b))
+        return -1;
+    const uint8_t* const form = Ptr(bpc, g_ms.form.off);
+    return (a & g_ms.fadeIn.mask) && (b & g_ms.apply.mask) && form && !Gone(form) ? 1 : 0;
+}
+bool MissCall(uint8_t* bpc, const uint8_t* fn, float value)
+{
+    uint8_t parms[16] = {};
+    memcpy(parms, &value, sizeof value);  // (the first function has no parameter, the second one float)
+    __try {
+        g_ms.pe(bpc, const_cast<uint8_t*>(fn), parms);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+// Game thread, each frame's end while a component is watched
+void MissFrameEnd()
+{
+    if (!g_missOn.load(std::memory_order_relaxed)) {
+        for (int i = 0; i < g_ms.count; ++i) g_miss[i] = MissWatch{};
+        g_ms.count = 0;
+        return;
+    }
+    const int64_t now = IdleNowMs();
+    for (int i = g_ms.count - 1; i >= 0; --i) {
+        MissWatch& w = g_miss[i];
+        if (!Alive(w.bpc) || ChainGone(w.bpc.p)) {
+            MissDrop(&w);
+            continue;
+        }
+        const int busy = MissBusy(w.bpc.p, true);
+        if (busy < 0) {
+            if (g_missUnknown++ == 0 && !g_ms.readLogged) {
+                g_ms.readLogged = true;
+                Log("[switchapply] the status-effect component's fade state could not be read: a missed switch is left as the game leaves it");
+            }
+            MissDrop(&w);
+            continue;
+        }
+        if (busy) {
+            w.sawFading = true;
+            if (now - w.since > kMissGiveUpMs) {
+                ++g_missGaveUp;
+                MissDrop(&w);
+            }
+            continue;
+        }
+        if (!w.sawFading && !w.applied && now - w.since < kMissLateMs) continue;  // the start's sign only: its fade may still come
+        // its fade has ended
+        uint8_t* const bpc = w.bpc.p;
+        const bool applied = w.applied;
+        MissDrop(&w);  // before the call: its SetMaterial calls come back through the detour
+        if (applied) {
+            ++g_missNormal;
+            continue;
+        }
+        const int wanted = MissWanted(bpc);
+        if (wanted < 0) {
+            if (g_missUnknown++ == 0 && !g_ms.readLogged) {
+                g_ms.readLogged = true;
+                Log("[switchapply] the status-effect component's fade direction, switch flag or form could not be read: a missed "
+                    "switch is left as the game leaves it");
+            }
+            continue;
+        }
+        if (!wanted || !g_ms.applyFn || !g_ms.fadeFn || !HasSuper(Ptr(bpc, kObjClass), g_ms.cls)) {
+            ++g_missEnded;
+            continue;
+        }
+        g_ms.calling = bpc;
+        g_ms.wroteNow = 0;
+        const bool ok = MissCall(bpc, g_ms.applyFn, 0.0f) && MissCall(bpc, g_ms.fadeFn, 1.0f);
+        g_ms.calling = nullptr;
+        if (!ok) {
+            if (g_missBroken++ == 0 && !g_ms.test) Log("[switchapply] the call of the component's switch functions raised an exception (caught)");
+            continue;
+        }
+        const uint64_t n = ++g_missCalls;
+        if (g_ms.wroteNow) ++g_missWrote;
+        if (!g_ms.test && (n <= 20 || (n & (n - 1)) == 0))
+            Log("[switchapply] a switch effect's fade-in on component %p ended without its switch: \"Apply All MID Data\" called "
+                "once (%d slots switched) and the fade value set to its end (%llu so far)", bpc, g_ms.wroteNow,
+                static_cast<unsigned long long>(n));
+    }
+}
+// Func of a ReceiveTick of the blueprint class or of a child class (game thread, inside ProcessEvent): a tick that
+// begins with the fading flag set puts the component on the watch
+void MissTickHook(uint8_t* context, uint8_t* stack, void* result)
+{
+    const uint8_t* const node = Ptr(stack, kFrameNode);
+    ExecFn orig = nullptr;
+    for (int i = 0; i < g_ms.ticks; ++i)
+        if (g_ms.tick[i].fn == node) {
+            orig = g_ms.tick[i].orig;
+            break;
+        }
+    if (!orig) orig = g_ms.ticks ? g_ms.tick[0].orig : nullptr;  // (every script function's Func is the same script runner)
+    if (!orig) return;
+    if (context && g_missOn.load(std::memory_order_relaxed) && OnGt() && MissBusy(context, false) == 1) {
+        MissWatch* w = MissFind(context);
+        const int64_t now = IdleNowMs();
+        if (!w && now >= g_ms.blindUntil) w = MissAdd(context, now);
+        if (w) w->sawFading = true;
+    }
+    orig(context, stack, result);
+}
+// A function of the class by name (its own Children only)
+uint8_t* MissFnNamed(const uint8_t* cls, const wchar_t* text)
+{
+    const NameId name = Lookup(text);
+    uint8_t* f = name.valid() ? Ptr(cls, kStructChildren) : nullptr;
+    for (int k = 0; f && k < 4096; ++k) {
+        if (NameOf(f) == name && Ptr(f, kObjOuter) == cls) return f;
+        f = Ptr(f, kFieldNextObj);
+    }
+    return nullptr;
+}
+// A status-effect component (of class `cls`, `bpc` the blueprint class in its parents) called SetMaterial or a flag setter,
+// so its classes are loaded. Once per class from `cls` up to `bpc`: its own ReceiveTick, if it has one (a script function
+// whose Func is in the game's code), gets MissTickHook as Func. Once: the blueprint's "Apply All MID Data" (a script
+// function without parameters) and "Set Fade Value On All Material Switch MIDs" (a script function with one parameter, a
+// float); if either is not so, nothing is hooked or called, one log line.
+void MissSeeClass(const uint8_t* cls, const uint8_t* bpc)
+{
+    if (!g_ms.installed || g_ms.applyBad) return;
+    if (!g_ms.applyFn) {
+        const uint8_t* const apply = MissFnNamed(bpc, L"Apply All MID Data");
+        uint32_t flags = 0;
+        uint8_t parms = 0xFF;
+        uint16_t size = 0xFFFF;
+        if (!apply || !Rd(apply + kFnFlags, &flags) || !Rd(apply + kFnNumParms, &parms) || !Rd(apply + kFnParmsSize, &size) ||
+            (flags & kFuncNative) || parms != 0 || size != 0) {
+            g_ms.applyBad = true;
+            if (!g_ms.test)
+                Log("[switchapply] the status-effect blueprint's \"Apply All MID Data\" not found as a script function without "
+                    "parameters: SwitchLookApplyFix does nothing");
+            return;
+        }
+        const uint8_t* const fade = MissFnNamed(bpc, L"Set Fade Value On All Material Switch MIDs");
+        const NameId nValue = Lookup(L"Value"), nFloat = Lookup(L"FloatProperty");
+        const uint8_t* owner = nullptr;
+        const uint8_t* const value = fade && nValue.valid() ? FieldIn(fade, nValue, &owner) : nullptr;
+        flags = 0;
+        parms = 0xFF;
+        size = 0xFFFF;
+        if (!fade || !Rd(fade + kFnFlags, &flags) || !Rd(fade + kFnNumParms, &parms) || !Rd(fade + kFnParmsSize, &size) ||
+            (flags & kFuncNative) || parms != 1 || size != 4 || !value || !nFloat.valid() || !FieldClassIs(value, nFloat) ||
+            OffsetOf(value) != 0) {
+            g_ms.applyBad = true;
+            if (!g_ms.test)
+                Log("[switchapply] the status-effect blueprint's \"Set Fade Value On All Material Switch MIDs\" not found as a "
+                    "script function with one float parameter: SwitchLookApplyFix does nothing");
+            return;
+        }
+        g_ms.fadeFn = fade;
+        g_ms.applyFn = apply;
+        g_ms.cls = bpc;
+    }
+    for (int depth = 0; cls && depth < 8; ++depth, cls = Ptr(cls, kStructSuper)) {
+        bool seen = false;
+        for (int i = 0; i < g_ms.ticks; ++i)
+            if (g_ms.tick[i].cls == cls) seen = true;
+        if (!seen) {
+            if (g_ms.ticks >= kMissClasses) {
+                if (!g_ms.classFull && !g_ms.test)
+                    Log("[switchapply] more than %d status-effect component classes: the ticks of further ones are not watched", kMissClasses);
+                g_ms.classFull = true;
+                return;
+            }
+            MissTick& t = g_ms.tick[g_ms.ticks];
+            t = MissTick{};
+            t.cls = cls;
+            uint8_t* const tick = MissFnNamed(cls, L"ReceiveTick");
+            uint32_t flags = kFuncNative;
+            uint8_t* func = nullptr;
+            const bool ok = tick && Rd(tick + kFnFlags, &flags) && !(flags & kFuncNative) && Rd(tick + kFnFunc, &func) && func &&
+                            func != reinterpret_cast<uint8_t*>(&MissTickHook) && (g_ms.test || Game().text.Contains(func));
+            if (ok) {
+                t.orig = reinterpret_cast<ExecFn>(func);
+                t.fn = tick;
+            }
+            ++g_ms.ticks;  // (the row is complete before Func can reach the hook)
+            if (ok && !Wr(tick + kFnFunc, reinterpret_cast<void*>(&MissTickHook))) t.fn = nullptr;
+            if (!g_ms.test) {
+                NameId cn = NameOf(cls);
+                if (t.fn)
+                    Log("[switchapply] class %p (name index %u): its ReceiveTick %p now runs through our check (Func was exe+0x%llX)",
+                        cls, cn.index, tick, static_cast<unsigned long long>(func - Game().base));
+                else if (tick)
+                    Log("[switchapply] class %p (name index %u): its ReceiveTick is not a script function as expected: not watched by its tick",
+                        cls, cn.index);
+            }
+        }
+        if (cls == bpc) break;
+    }
+}
+// From the detours (game thread, the key on): who calls? A status-effect component's own function: its classes are looked
+// at once; a flag setter (`start`: custom depth, dither) called from "Create Invisibility Data For Component" begins a
+// watch; a call from "Apply All MID Data" / "Remove Material Switch" marks / unmarks that component's watch
+void MissSeeCall(const uint8_t* stack, bool start)
+{
+    uint8_t* const obj = Ptr(stack, kFrameObject);
+    const uint8_t* const node = Ptr(stack, kFrameNode);
+    if (!obj || !node || !BpcName()) return;
+    const uint8_t* const cls = Ptr(obj, kObjClass);
+    const uint8_t* const bpc = ClassNamed(cls, g.bpcName);
+    if (!bpc || Ptr(node, kObjOuter) != bpc) return;
+    bool known = false;
+    for (int i = 0; i < g_ms.ticks; ++i)
+        if (g_ms.tick[i].cls == cls) known = true;
+    if (!known && !g_ms.classFull) MissSeeClass(cls, bpc);
+    if (!g_ms.applyFn) return;  // (not installed, or the blueprint's function is not as expected: nothing is watched)
+    const NameId fn = NameOf(node);
+    if (start) {
+        const NameId create = Lookup(L"Create Invisibility Data For Component");
+        if (create.valid() && fn == create && !MissFind(obj)) MissAdd(obj, IdleNowMs());
+        return;
+    }
+    if (!g_ms.count && g_ms.calling != obj) return;
+    if (!g.applyName.valid()) g.applyName = Lookup(L"Apply All MID Data");
+    if (!g.removeName.valid()) g.removeName = Lookup(L"Remove Material Switch");
+    if (g.applyName.valid() && fn == g.applyName) MissNoteSwitch(obj, true);
+    else if (g.removeName.valid() && fn == g.removeName) MissNoteSwitch(obj, false);
+}
+
 // The pre-collection delegate's exit (our stub ran its epilogue and jumped here; this returns to the delegate's broadcast,
 // before the collection's reachability analysis): kept originals of a world, level or character being destroyed are
 // released now, so the collection frees them with it
@@ -1830,6 +2199,7 @@ void SetSwitchLookRestoreFix(bool on)
 
 void SwitchLookRestoreFrameEnd()
 {
+    if (g_ms.count && OnGt()) MissFrameEnd();  // SwitchLookApplyFix: components whose switch effect is starting or fading
     const bool on = g_on.load(std::memory_order_relaxed);
     if (!g.installed || (!g.rooted && !g.anyShown && !(on && g.count)) || !OnGt()) return;
     if ((++g.frame & 15) == 0 || !on) {
@@ -1843,6 +2213,61 @@ void SwitchLookRestoreFrameEnd()
 }
 
 uint64_t SwitchLookRestorePreGcCalls() { return g_preGcCalls.load(); }
+
+// SwitchLookApplyFix: needs SwitchLookRestoreFix's SetMaterial detour (the game's own switch is seen there) and
+// ProcessEvent; the blueprint's ReceiveTick is hooked once a status-effect component is seen calling (MissSeeClass)
+bool InstallSwitchLookApply()
+{
+    if (g_ms.installed) return true;
+    if (!g.installed) {
+        Log("[switchapply] SwitchLookRestoreFix's detours are not installed (SwitchLookRestoreFix=1 at start-up is needed): "
+            "SwitchLookApplyFix not installed");
+        return false;
+    }
+    uint8_t* const pe = FindProcessEvent();
+    if (!pe) {
+        Log("[switchapply] UObject::ProcessEvent not found: SwitchLookApplyFix not installed");
+        return false;
+    }
+    g_ms.pe = reinterpret_cast<PeFn>(pe);
+    g_ms.installed = true;
+    Log("[switchapply] installed (ProcessEvent exe+0x%llX; the status-effect blueprint's ticks are hooked once its classes are loaded)",
+        static_cast<unsigned long long>(pe - Game().base));
+    return true;
+}
+void SetSwitchLookApplyFix(bool on)
+{
+    if (on && !g_ms.installed) return;
+    if (g_missOn.load() == on) return;
+    if (on) g_ms.blindUntil = IdleNowMs() + kMissBlindMs;  // a fade already running is not judged (read on the game thread;
+                                                           // a torn read only shortens or lengthens the blind second)
+    g_missOn.store(on);
+    Log("[switchapply] SwitchLookApplyFix %s", on ? "on" : "off");
+}
+void LogSwitchLookApplyStats()
+{
+    if (!g_ms.installed || !g_missFades.load()) return;
+    Log("[switchapply] stats: %llu fades watched, %llu with the game's own switch, %llu fade-ins ended without it (\"Apply All "
+        "MID Data\" called; %llu of the calls switched a slot), %llu ended otherwise (a fade-out, the effect gone: no call), "
+        "%llu given up after %lld s, %llu state not readable, %llu not watched (table full), %llu calls raised an exception; "
+        "%d classes looked at",
+        static_cast<unsigned long long>(g_missFades.load()), static_cast<unsigned long long>(g_missNormal.load()),
+        static_cast<unsigned long long>(g_missCalls.load()), static_cast<unsigned long long>(g_missWrote.load()),
+        static_cast<unsigned long long>(g_missEnded.load()), static_cast<unsigned long long>(g_missGaveUp.load()),
+        static_cast<long long>(kMissGiveUpMs / 1000), static_cast<unsigned long long>(g_missUnknown.load()),
+        static_cast<unsigned long long>(g_missFull.load()), static_cast<unsigned long long>(g_missBroken.load()), g_ms.ticks);
+}
+void SwitchLookApplyState(SwitchLookApplyInfo* out)
+{
+    if (!out) return;
+    out->installed = g_ms.installed;
+    out->processEvent = reinterpret_cast<uint8_t*>(g_ms.pe);
+    out->tickFn = g_ms.ticks ? g_ms.tick[0].fn : nullptr;
+    out->fades = g_missFades.load();
+    out->normal = g_missNormal.load();
+    out->calls = g_missCalls.load();
+    out->ended = g_missEnded.load();
+}
 
 void LogSwitchLookRestoreStats()
 {
@@ -1940,6 +2365,16 @@ NameId* TestFName(NameId* out, const wchar_t* name, int)
     for (uint32_t i = 0; i < sizeof names / sizeof names[0]; ++i)
         if (!wcscmp(name, names[i])) out->index = 61 + i;
     if (!wcscmp(name, L"/Engine/Transient")) out->index = 300;  // the transient package (s124b)
+    // SwitchLookApplyFix: the blueprint's tick and start function (the fake fnCreate's name), the component's two more
+    // bools and its form
+    if (!wcscmp(name, L"ReceiveTick")) out->index = 313;
+    if (!wcscmp(name, L"Set Fade Value On All Material Switch MIDs")) out->index = 314;
+    if (!wcscmp(name, L"Value")) out->index = 315;
+    if (!wcscmp(name, L"FloatProperty")) out->index = 316;
+    if (!wcscmp(name, L"Create Invisibility Data For Component")) out->index = 91;
+    if (!wcscmp(name, L"MaterialSwitchFade in(T) Fade Out(F)")) out->index = 310;
+    if (!wcscmp(name, L"ApplyMaterialSwitch")) out->index = 311;
+    if (!wcscmp(name, L"form")) out->index = 312;
     return out;
 }
 // Phase B: the fake components' flags (ray tracing +0x100 bit 0x01, custom depth +0x101 bit 0x40, dither +0x102 a whole bool)
@@ -1982,6 +2417,32 @@ void TestSetMaterial(uint8_t* comp, int32_t idx, uint8_t* mat)
     int32_t i = 0;
     memcpy(&i, comp + kObjIndex, 4);
     if (idx >= 0 && idx < kTSlots) g_tSlots[i][idx] = mat;
+}
+// SwitchLookApplyFix: ProcessEvent's and the tick's script runner's stand-ins (what they were called with; the test's
+// "Apply All MID Data" and tick body)
+int g_tPeCalls = 0, g_tTickCalls = 0;
+uint8_t *g_tPeObj = nullptr, *g_tPeFn = nullptr;
+std::function<void(uint8_t*)>* g_tPeDo = nullptr;
+std::function<void(uint8_t*)>* g_tTickDo = nullptr;
+uint8_t* g_tFadeFn = nullptr;  // calls of this one are counted apart, with the value passed
+int g_tFadeCalls = 0;
+float g_tFadeValue = -1.0f;
+void TestMissPe(void* obj, void* fn, void* parms)
+{
+    if (fn == g_tFadeFn) {
+        ++g_tFadeCalls;
+        memcpy(&g_tFadeValue, parms, 4);
+        return;
+    }
+    ++g_tPeCalls;
+    g_tPeObj = static_cast<uint8_t*>(obj);
+    g_tPeFn = static_cast<uint8_t*>(fn);
+    if (g_tPeDo && *g_tPeDo) (*g_tPeDo)(g_tPeObj);
+}
+void TestMissTick(uint8_t* context, uint8_t*, void*)
+{
+    ++g_tTickCalls;
+    if (g_tTickDo && *g_tTickDo) (*g_tTickDo)(context);
 }
 DWORD WINAPI TestPreGcOff(void*)
 {
@@ -3305,6 +3766,334 @@ int SwitchLookRestoreTestLogic()
             fresh();
             g_idle = IdleState{};
             reset();
+        }
+        // 110-121: SwitchLookApplyFix (GitHub #107): a switch effect's fade-in that ended without "Apply All MID Data"
+        {
+            static uint8_t mp[5][0x80];
+            memset(mp, 0, sizeof mp);
+            auto mprop = [&](int k, uint32_t name, uint8_t* fc, int32_t off, uint8_t* next, uint8_t mask) {
+                uint8_t* const p = mp[k];
+                memcpy(p + kFieldClass, &fc, 8);
+                memcpy(p + kFieldNext, &next, 8);
+                const NameId n{name, 0};
+                memcpy(p + kFieldName, &n, 8);
+                memcpy(p + kPropOffset, &off, 4);
+                p[kBoolByteMask] = mask;
+                p[kBoolFieldMask] = mask;
+                return p;
+            };
+            auto setFlags = [&](int i, int32_t f) { memcpy(items + kItemSize * i + kItemFlags, &f, 4); };
+            // the component: fading +0x180, starting +0x181, fade-in +0x182 (bit 2), switch wanted +0x183, form +0x188
+            uint8_t* const pForm2 = mprop(4, 312, fieldClasses[1], 0x188, nullptr, 0);
+            uint8_t* const pWant = mprop(3, 311, bfc[0], 0x183, pForm2, 1);
+            uint8_t* const pIn = mprop(2, 310, bfc[0], 0x182, pWant, 2);
+            uint8_t* const pStart2 = mprop(1, 86, bfc[0], 0x181, pIn, 1);
+            uint8_t* const pFade2 = mprop(0, 85, bfc[0], 0x180, pStart2, 1);
+            memcpy(clsBpc + kStructProps, &pFade2, 8);
+            // the blueprint class's functions: remove, apply, the tick; the child class (fxP's) has its own tick.
+            // Func = the stand-in script runner
+            uint8_t* const fnTick = make(63, nullptr, clsBpc);
+            setName(fnTick, 313);
+            uint8_t* const fnTickChild = make(61, nullptr, clsChild);
+            setName(fnTickChild, 313);
+            const void* const runner = reinterpret_cast<void*>(&TestMissTick);
+            memcpy(fnTick + kFnFunc, &runner, 8);
+            memcpy(fnTickChild + kFnFunc, &runner, 8);
+            memcpy(clsBpc + kStructChildren, &fnRemove, 8);
+            memcpy(fnRemove + kFieldNextObj, &fnApply, 8);
+            memcpy(fnApply + kFieldNextObj, &fnTick, 8);
+            memcpy(clsChild + kStructChildren, &fnTickChild, 8);
+            // the fade value setter: one float parameter `Value` at 0 (not in the fake object table: only its fields are read)
+            static uint8_t fnFadeBuf[0x100], fadeProp[0x80], floatClass[0x40];
+            memset(fnFadeBuf, 0, sizeof fnFadeBuf);
+            memset(fadeProp, 0, sizeof fadeProp);
+            memset(floatClass, 0, sizeof floatClass);
+            uint8_t* const fnFade = fnFadeBuf;
+            {
+                const NameId nFn{314, 0}, nVal{315, 0}, nFloat{316, 0};
+                uint8_t* const fcp = floatClass;
+                uint8_t* const pp = fadeProp;
+                memcpy(floatClass, &nFloat, 8);
+                memcpy(fadeProp + kFieldClass, &fcp, 8);
+                memcpy(fadeProp + kFieldName, &nVal, 8);
+                memcpy(fnFade + kObjName, &nFn, 8);
+                memcpy(fnFade + kObjOuter, &clsBpc, 8);
+                memcpy(fnFade + kStructProps, &pp, 8);
+                fnFade[kFnNumParms] = 1;
+                const uint16_t four = 4;
+                memcpy(fnFade + kFnParmsSize, &four, 2);
+                memcpy(fnTick + kFieldNextObj, &fnFade, 8);
+            }
+            g_tFadeFn = fnFade;
+            uint8_t* const form = make(62, clsOther);
+            uint8_t* const actor = O3;  // (any live object; the fake table has no free row left)
+            memcpy(fxP + kObjOuter, &actor, 8);  // (before the first watch: the component's identity includes its outer)
+            const MissState msKeep = g_ms;
+            const bool missWas = g_missOn.load();
+            g_idle = IdleState{};
+            g_ms = MissState{};
+            g_ms.pe = &TestMissPe;
+            g_ms.test = true;
+            for (MissWatch& w : g_miss) w = MissWatch{};
+            s.count = 0;
+            s.caps = 0;
+            g_tIdleMs = 100000;
+            std::function<void(uint8_t*)> peDo, tickDo;
+            g_tPeDo = &peDo;
+            g_tTickDo = &tickDo;
+            auto state = [&](uint8_t* fx, bool fading, bool starting, bool in, bool want, uint8_t* f) {
+                fx[0x180] = fading;
+                fx[0x181] = starting;
+                fx[0x182] = in ? 2 : 0;
+                fx[0x183] = want;
+                memcpy(fx + 0x188, &f, 8);
+            };
+            auto zero = [&] {
+                g_missFades = 0; g_missNormal = 0; g_missCalls = 0; g_missWrote = 0; g_missEnded = 0; g_missGaveUp = 0;
+                g_missFull = 0; g_missUnknown = 0; g_missBroken = 0;
+                g_tPeCalls = 0;
+                g_tFadeCalls = 0;
+                g_tFadeValue = -1.0f;
+                g_tTickCalls = 0;
+                for (MissWatch& w : g_miss) w = MissWatch{};
+                g_ms.count = 0;
+                g_ms.blindUntil = 0;
+                g_tSlots[idx(w1)][0] = O1;
+                s.count = 0;
+                s.caps = 0;
+                tickDo = nullptr;
+                peDo = nullptr;
+                state(fxP, false, false, false, false, nullptr);
+                state(fxH, false, false, false, false, nullptr);
+            };
+            auto funcOf = [&](uint8_t* fn) { void* f = nullptr; memcpy(&f, fn + kFnFunc, 8); return f; };
+            void* const hook = reinterpret_cast<void*>(&MissTickHook);
+            // a tick as the engine runs it: through the function's Func, the frame's node = that function
+            auto tick = [&](uint8_t* fx, uint8_t* fn) {
+                memset(frame, 0, sizeof frame);
+                memcpy(frame + kFrameNode, &fn, 8);
+                memcpy(frame + kFrameObject, &fx, 8);
+                reinterpret_cast<ExecFn>(funcOf(fn))(fx, frame, nullptr);
+            };
+            auto create = [&](uint8_t* fx) {  // the start's custom depth and dither on a mesh
+                bcall(kCd, fx, fnCreate, w1, bc[1]);
+                bcall(kDither, fx, fnCreate, w1, bc[1]);
+            };
+            // 110: not installed: a component's call leaves the ticks alone; installed: the horse's component (the
+            // blueprint class) hooks that class's tick, the player's (a child class) its own too; the ticks still reach
+            // the script runner; a tick without the fading flag begins no watch
+            zero();
+            g_missOn.store(true);
+            call(kApply, fxH, w1, 0, C1);
+            check(110, funcOf(fnTick) == runner && g_ms.ticks == 0);
+            g_ms.installed = true;
+            call(kApply, fxH, w1, 0, C1);
+            check(110, g_ms.ticks == 1 && funcOf(fnTick) == hook && funcOf(fnTickChild) == runner && g_ms.applyFn == fnApply &&
+                           g_ms.fadeFn == fnFade);
+            call(kApply, fxP, w1, 0, C1);
+            check(110, g_ms.ticks == 2 && funcOf(fnTickChild) == hook && g_ms.tick[1].fn == fnTickChild && g_ms.tick[1].orig == &TestMissTick);
+            call(kApply, fxP, w1, 0, C1);
+            check(110, g_ms.ticks == 2);
+            zero();
+            tick(fxP, fnTickChild);
+            tick(fxH, fnTick);
+            check(110, g_tTickCalls == 2 && g_ms.count == 0);
+            // 111: a normal fade-in: watched from its first tick, the game's apply in a middle tick, ended at a frame's
+            // end: no call
+            zero();
+            state(fxP, true, false, true, true, form);
+            tick(fxP, fnTickChild);
+            check(111, g_ms.count == 1 && g_missFades.load() == 1);
+            MissFrameEnd();
+            tickDo = [&](uint8_t* c) { call(kApply, c, w1, 0, fxMid); };
+            tick(fxP, fnTickChild);
+            MissFrameEnd();
+            check(111, g_ms.count == 1 && g_tPeCalls == 0);
+            state(fxP, false, false, true, true, form);
+            MissFrameEnd();
+            check(111, g_tTickCalls == 2 && g_ms.count == 0 && g_tPeCalls == 0 && g_tFadeCalls == 0 && g_missNormal.load() == 1 &&
+                           g_missCalls.load() == 0);
+            // 112: the fade-in ends without the apply (the long frame): the component's own function called once at that
+            // frame's end, its SetMaterial call followed as the game's; nothing more at the next
+            zero();
+            state(fxP, true, false, true, true, form);
+            tick(fxP, fnTickChild);
+            MissFrameEnd();
+            tickDo = [&](uint8_t* c) { c[0x180] = 0; };
+            tick(fxP, fnTickChild);
+            peDo = [&](uint8_t* c) { call(kApply, c, w1, 0, fxMid); };
+            MissFrameEnd();
+            check(112, g_tPeCalls == 1 && g_tPeObj == fxP && g_tPeFn == fnApply && g_missCalls.load() == 1 && g_missWrote.load() == 1 &&
+                           g_ms.count == 0 && slot(idx(w1), 0) == fxMid && s.count == 1);
+            check(112, g_tFadeCalls == 1 && g_tFadeValue == 1.0f);  // then the fade value's end, once
+            MissFrameEnd();
+            check(112, g_tPeCalls == 1 && g_tFadeCalls == 1);
+            // 113: the fade's first tick is its last (start and end inside one long frame), on the blueprint class's own tick
+            zero();
+            state(fxH, true, false, true, true, form);
+            tickDo = [&](uint8_t* c) { c[0x180] = 0; };
+            tick(fxH, fnTick);
+            MissFrameEnd();
+            check(113, g_tPeCalls == 1 && g_tPeObj == fxH && g_missCalls.load() == 1 && g_missWrote.load() == 0);
+            // 114: the fade that ended was a fade-out, the switch is not wanted, or no form: no call
+            for (int v = 0; v < 3; ++v) {
+                zero();
+                state(fxP, true, false, v != 0, v != 1, v != 2 ? form : nullptr);
+                tick(fxP, fnTickChild);
+                fxP[0x180] = 0;
+                MissFrameEnd();
+                check(114, g_tPeCalls == 0 && g_tFadeCalls == 0 && g_missEnded.load() == 1 && g_ms.count == 0);
+            }
+            // 115: the form is being destroyed: no call; the component's actor is: the watch dropped
+            zero();
+            state(fxP, true, false, true, true, form);
+            tick(fxP, fnTickChild);
+            fxP[0x180] = 0;
+            kill(62);
+            MissFrameEnd();
+            setFlags(62, 0);
+            check(115, g_tPeCalls == 0 && g_missEnded.load() == 1);
+            state(fxP, true, false, true, true, form);
+            tick(fxP, fnTickChild);
+            fxP[0x180] = 0;
+            kill(idx(O3));
+            MissFrameEnd();
+            setFlags(idx(O3), 0);
+            check(115, g_tPeCalls == 0 && g_ms.count == 0);
+            // 116: an apply seen, then a restore (the fade turned into a fade-out and back): the restore unmarks it, a
+            // fade-in ending after that without a new apply gets the call
+            zero();
+            state(fxP, true, false, true, true, form);
+            tickDo = [&](uint8_t* c) { call(kApply, c, w1, 0, fxMid); };
+            tick(fxP, fnTickChild);
+            tickDo = [&](uint8_t* c) { call(kRemove, c, w1, 0, O1); };
+            tick(fxP, fnTickChild);
+            fxP[0x180] = 0;
+            MissFrameEnd();
+            check(116, g_tPeCalls == 1);
+            // 117: the start's sign (custom depth / dither from Create Invisibility Data): watched while starting; a fade
+            // that came and went between two frame ends without a tick is judged kMissLateMs after the sign, not before
+            zero();
+            state(fxP, false, true, true, true, form);
+            create(fxP);
+            check(117, g_ms.count == 1 && g_missFades.load() == 1);
+            MissFrameEnd();
+            state(fxP, false, false, true, true, form);
+            MissFrameEnd();
+            check(117, g_tPeCalls == 1);
+            zero();
+            state(fxP, false, false, true, true, form);
+            create(fxP);
+            MissFrameEnd();
+            g_tIdleMs += kMissLateMs - 1;
+            MissFrameEnd();
+            check(117, g_tPeCalls == 0 && g_ms.count == 1);
+            g_tIdleMs += 2;
+            MissFrameEnd();
+            check(117, g_tPeCalls == 1 && g_ms.count == 0);
+            // the same calls from another function of the blueprint, from another blueprint, and the ray-tracing setter: no sign
+            zero();
+            bcall(kCd, fxP, fnUber, w1, bc[1]);
+            bcall(kCd, otherBp, fnCreate, w1, bc[1]);
+            bcall(kRt, fxP, fnCreate, w1, bc[1]);
+            check(117, g_ms.count == 0 && g_missFades.load() == 0);
+            // 118: the key switched on during a fade, or the table full: that fade's ticks begin no watch for a second
+            zero();
+            g_missOn.store(false);
+            state(fxP, true, false, true, true, form);
+            tick(fxP, fnTickChild);
+            check(118, g_ms.count == 0 && g_tTickCalls == 1);
+            g_ms.blindUntil = g_tIdleMs + kMissBlindMs;  // (what the live switch sets)
+            g_missOn.store(true);
+            tick(fxP, fnTickChild);
+            fxP[0x180] = 0;
+            MissFrameEnd();
+            check(118, g_tPeCalls == 0 && g_missFades.load() == 0);
+            g_tIdleMs += kMissBlindMs + 1;
+            zero();
+            for (int i = 0; i < kMissWatch; ++i) {
+                g_miss[i].bpc = MakeRef(form);  // (any live object: the table's rows are in use)
+                g_miss[i].since = g_tIdleMs;
+            }
+            g_ms.count = kMissWatch;
+            state(fxP, true, false, true, true, form);
+            tick(fxP, fnTickChild);
+            check(118, g_missFull.load() == 1 && g_ms.count == kMissWatch && g_ms.blindUntil == g_tIdleMs + kMissBlindMs);
+            // 119: off the game thread: the tick passes straight through, a start's sign is not taken; the key off while
+            // watched: the watch emptied, no call
+            zero();
+            state(fxP, true, false, true, true, form);
+            g_testGt.store(GetCurrentThreadId() + 1);
+            tick(fxP, fnTickChild);
+            create(fxP);
+            g_testGt.store(GetCurrentThreadId());
+            check(119, g_tTickCalls == 1 && g_ms.count == 0);
+            tick(fxP, fnTickChild);
+            fxP[0x180] = 0;
+            g_missOn.store(false);
+            MissFrameEnd();
+            g_missOn.store(true);
+            MissFrameEnd();
+            check(119, g_ms.count == 0 && g_tPeCalls == 0);
+            // 120: a watched component gone and another object at its address: not taken for it; still fading after
+            // kMissGiveUpMs: given up
+            zero();
+            state(fxP, true, false, true, true, form);
+            tick(fxP, fnTickChild);
+            setName(fxP, 97);
+            fxP[0x180] = 0;
+            MissFrameEnd();
+            setName(fxP, 0);
+            check(120, g_tPeCalls == 0 && g_ms.count == 0);
+            state(fxP, true, false, true, true, form);
+            tick(fxP, fnTickChild);
+            g_tIdleMs += kMissGiveUpMs + 1;
+            MissFrameEnd();
+            fxP[0x180] = 0;
+            MissFrameEnd();
+            check(120, g_tPeCalls == 0 && g_ms.count == 0 && g_missGaveUp.load() == 1);
+            // 121: "Apply All MID Data" with a parameter (an update changed it): nothing hooked, nothing called
+            zero();
+            memcpy(fnTick + kFnFunc, &runner, 8);
+            memcpy(fnTickChild + kFnFunc, &runner, 8);
+            g_ms = MissState{};
+            g_ms.pe = &TestMissPe;
+            g_ms.test = true;
+            g_ms.installed = true;
+            fnApply[kFnNumParms] = 1;
+            create(fxP);
+            state(fxP, false, false, true, true, form);
+            g_tIdleMs += kMissLateMs + 1;
+            MissFrameEnd();
+            check(121, g_ms.applyBad && g_ms.ticks == 0 && funcOf(fnTick) == runner && funcOf(fnTickChild) == runner && g_tPeCalls == 0);
+            fnApply[kFnNumParms] = 0;
+            // the same when the fade value setter's parameter is not a float
+            g_ms = MissState{};
+            g_ms.pe = &TestMissPe;
+            g_ms.test = true;
+            g_ms.installed = true;
+            floatClass[0] ^= 1;
+            create(fxP);
+            g_tIdleMs += kMissLateMs + 1;
+            MissFrameEnd();
+            check(121, g_ms.applyBad && g_ms.ticks == 0 && funcOf(fnTick) == runner && g_tPeCalls == 0 && g_tFadeCalls == 0);
+            floatClass[0] ^= 1;
+            g_tFadeFn = nullptr;
+            memcpy(fnTick + kFieldNextObj, &none0, 8);
+            zero();
+            g_tPeDo = nullptr;
+            g_tTickDo = nullptr;
+            memcpy(fxP + kObjOuter, &none0, 8);
+            memcpy(clsBpc + kStructProps, &none0, 8);
+            memcpy(clsBpc + kStructChildren, &none0, 8);
+            memcpy(clsChild + kStructChildren, &none0, 8);
+            memcpy(fnRemove + kFieldNextObj, &none0, 8);
+            memcpy(fnApply + kFieldNextObj, &none0, 8);
+            g_tSlots[idx(w1)][0] = O1;
+            g_ms = msKeep;
+            g_missOn.store(missWas);
+            g_idle = IdleState{};
+            g_tIdleMs = -1;
         }
         memcpy(rMat + kFieldNext, &none, 8);
         g_tSlots[idx(w1)][0] = nullptr;
