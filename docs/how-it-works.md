@@ -5676,6 +5676,26 @@ ini's "Game bug fixes" as `SwitchLookRestoreFix` (installed when the game starts
 `NpcCreationPacing`).
 
 ---
+### Chameleon: the bow and arrows no longer stay visible after a fast travel (`SwitchLookApplyFix`, game bug)
+
+**The problem.** A bug in the game's own effect code (issue #107; it also happens without this mod). With a Chameleon
+ring on, the bow and the arrows in the quiver can be fully visible after a fast travel, in first and third person, while
+the rest of the character has the Chameleon look; taking the ring off and on, or re-equipping the bow, puts it right.
+Each item has its own copy of the effect code. When the effect starts on an item, that code fades it in over a fifth of a
+second, and it swaps the item's materials for the effect's in exactly one step of that fade: the one in which the fade
+passes its middle. If one frame is longer than the rest of the fade, as on the arrival of a fast travel, the fade goes
+from before the middle straight to its end. The fade finishes, the swap is never made, and nothing makes it later.
+
+**The fix.** The mod already watches this effect code for `SwitchLookRestoreFix`. It now also notes each item on which a
+swap effect starts, and whether the game makes the swap. When an item's fade-in has ended without the swap and the effect
+is still on, the mod calls the game's own swap for that item once, at the end of the frame in which the fade ended, and
+sets the effect to its faded-in strength (the fade's steps also set how strongly the effect shows, and the skipped ones
+never did). When the game made the swap itself, nothing is called. The same can happen to the character's own body and
+clothes (then all of it stays visible), and is put right the same way. The materials the item wore before are remembered
+as for any other swap, so the effect's end puts them back. In the ini's "Game bug fixes" as `SwitchLookApplyFix` (off by
+default for now; switchable live; needs `SwitchLookRestoreFix` on when the game starts, and `NpcCreationPacing`).
+
+---
 ### A spell's look no longer stays on your weapons (`StuckEffectLookFix`, game bug)
 
 **The problem.** A bug in the game's own effect code (issue #48). When an effect with a look hits a character (fire,

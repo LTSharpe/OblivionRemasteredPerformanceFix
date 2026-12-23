@@ -48,6 +48,16 @@ static void Run(const GameModule& game)
                       "is listed, fading or starting, the originals and flags back on the third idle sweep, a late restore "
                       "of the instance corrected, a slot showing another material, a gone original or form, a missing name, "
                       "the key off and off the game thread: nothing written");
+    Check(logic == 0 || logic < 110 || logic > 121,
+          "SwitchLookApplyFix: the blueprint class's and a child class's ticks hooked at a component's first call and still "
+          "run; a normal fade-in (the game's apply seen, no call); a fade-in ended without the apply = the component's own "
+          "function called once through ProcessEvent at that frame's end, its SetMaterial call followed, then the fade "
+          "value set to 1.0; the same when "
+          "the first tick is the last; a fade-out, the switch not wanted, no form, a form or actor being destroyed = no "
+          "call; a restore after an apply unmarks it; the start's sign watched, judged 0.5 s later when no fade was seen; "
+          "other calls are no sign; the key switched on mid-fade and a full table: no watch; off the game thread and key "
+          "off; another object at the component's address; 30 s of fading given up; the function with a parameter = "
+          "nothing hooked or called");
     SwitchLookRestoreInfo si{};
     const bool found = FindSwitchLookRestore(&si);
     Check(found, "SwitchLookRestoreFix: SetMaterial / GetMaterial exec functions (by name and shape), FName, GUObjectArray found");
@@ -102,6 +112,17 @@ static void Run(const GameModule& game)
             } else {
                 Check(false, "SwitchLookRestoreFix: the private copy's level counters are not zero (handler not run)");
             }
+        }
+        // SwitchLookApplyFix: no code patch of its own (ProcessEvent found; the tick is hooked in game, once the class is loaded)
+        if (Installed(InstallSwitchLookApply(), "SwitchLookApplyFix (a missed material switch applied)")) {
+            SwitchLookApplyInfo ai{};
+            SwitchLookApplyState(&ai);
+            Check(ai.installed && ai.processEvent && ai.processEvent == FindProcessEvent() && game.text.Contains(ai.processEvent) &&
+                      !ai.tickFn && !ai.fades,
+                  "SwitchLookApplyFix: installed with UObject::ProcessEvent found in the game's code, nothing hooked yet");
+            Check(InstallSwitchLookApply(), "SwitchLookApplyFix: a second install finds it in place");
+            SetSwitchLookApplyFix(true);
+            SetSwitchLookApplyFix(false);
         }
         SetSwitchLookRestoreFix(false);
     }
