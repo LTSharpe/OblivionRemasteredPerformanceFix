@@ -9,6 +9,15 @@ Downloads, checksums and build attestations: https://github.com/LTSharpe/Oblivio
 Bug fixes say whose bug it was: **game bug** = also happens without OblivionPerfFix (in the game, its engine or a
 driver library); **our bug** = caused by an earlier version of OblivionPerfFix.
 
+## Unreleased
+
+### Fixes of our own bugs
+- **Crash at start-up when the game's main thread starts late** (`CloudEmptyLayerFix`, our bug, 2.0.2; #128). Started through
+  `obse64_loader.exe` with other loaders on a slow disk, the game's main thread can begin seconds after our monitor thread's
+  first pass. That pass looked up the cloud material's parameter names with the game's name constructor before the game's
+  C runtime existed: an access violation 1-2 s after "fixes set up". The names are now looked up only once the game's name
+  table is there (found by reading memory, as the compass and horse fixes do). The clouds' fix itself is unchanged.
+
 ## 2.0.2
 2026-12-18. For Oblivion Remastered, Steam build 19115871 (also Xbox / PC Game Pass; a few fixes switch themselves off there).
 

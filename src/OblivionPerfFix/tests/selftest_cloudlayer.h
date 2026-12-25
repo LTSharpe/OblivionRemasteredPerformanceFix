@@ -1,14 +1,41 @@
 // CloudEmptyLayerFix self-test (worker cloudfix 2026-12-16, S-118), included by selftest.cpp: the function that fills a
 // material's parameter block found once on the mapped exe with the places of its data; the fingerprint of a made set against
 // the number of the offline script; the rule on that set's buffer (key 0 bit for bit, an empty layer, a storm, coverages above 0,
-// a material that is not the known one, a moved place); the entry jump, its stub and trampoline.
+// a material that is not the known one, a moved place); the entry jump, its stub and trampoline; the monitor tick before
+// and after the game's name table exists.
 #pragma once
 
 namespace cloudlayer {
 
+// The monitor tick calls the game only once the name table exists. The mapped exe has none (its main thread never ran, as in
+// a start through obse64_loader whose other loaders take long); then one is made in its .data and taken away again.
+static void Tick()
+{
+    using namespace opf;
+    Check(!FindFNamePool(Game()), "cloudlayer: the mapped exe has no name table (the game has not started)");
+    Check(CloudLayerTestTickCalls() == 0, "cloudlayer: a tick before the name table exists does not call the game");
+    static uint8_t block[16] = {0, 1, 'N', 'o', 'n', 'e'};  // the entry "None": header 0x0100 = length 4 << 6
+    const uint64_t none = reinterpret_cast<uint64_t>(block);
+    const uint64_t made[5] = {0, 1 | 2ull << 32, none, none, 0};  // lock, {block 1, cursor 2}, Blocks[0..2]
+    uint8_t* const at = const_cast<uint8_t*>(Game().data.begin);
+    uint8_t kept[sizeof made];
+    DWORD old = 0;
+    if (!VirtualProtect(at, sizeof made, PAGE_READWRITE, &old)) {
+        Check(false, "cloudlayer: the mapped .data can be written");
+        return;
+    }
+    memcpy(kept, at, sizeof made);
+    memcpy(at, made, sizeof made);
+    Check(FindFNamePool(Game()) == at, "cloudlayer: the made name table is found");
+    Check(CloudLayerTestTickCalls() > 0, "cloudlayer: a tick with the name table looks the names up");
+    memcpy(at, kept, sizeof made);
+    VirtualProtect(at, sizeof made, old, &old);
+}
+
 static void Run(const GameModule& game)
 {
     using namespace opf;
+    Tick();
     uint8_t* fill = nullptr;
     const char* const why = CloudLayerFind(game, &fill);
     printf("  cloudlayer: %s\n", why ? why : "found");

@@ -3575,6 +3575,7 @@ void CloudEmptyLayerTick();                           // monitor thread, every s
 const char* CloudLayerFind(const GameModule& game, uint8_t** fill);  // nullptr = found (no writes)
 uint64_t CloudLayerTestFingerprint();                 // self-test: of a set made in the test
 int CloudLayerTestLogic();                            // self-test: the rule on that set; 0 = all passed
+int CloudLayerTestTickCalls();                        // self-test: one monitor tick; how often it called FName's constructor
 // guards/compass_heading.cpp (CompassMountedHeadingFix, S-105): mounted in third person, the HUD compass's heading is taken
 // from the camera at the moment the controller sets the compass offset (the game mixes the old engine's horse heading with
 // the Unreal horse's yaw, two samples of a turning horse: the compass shook).

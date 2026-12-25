@@ -510,10 +510,14 @@ void CloudEmptyLayerTick()  // monitor thread, every second
 {
     static uint32_t reported = 0;
     static int step = 0;
-    static bool odd = false, fault = false, other = false, none = false, names = false;
+    static bool odd = false, fault = false, other = false, none = false, names = false, pool = false;
     static const uint64_t start = GetTickCount64();
     if (!g_installed.load()) return;
-    if (!names && NamesReady()) {  // looked up here until they exist; then other materials are looked at too
+    // The first ticks can come before the game's main thread has run (obse64_loader keeps it suspended until every loader is
+    // done): the exe's C runtime and the name table do not exist yet, and a call of FName's constructor ends in an access
+    // violation. The pool is looked for by reading only, as CompassMountedHeadingTick does.
+    if (!pool) pool = FindFNamePool(Game()) != nullptr;
+    if (pool && !names && NamesReady()) {  // looked up here until they exist; then other materials are looked at too
         names = true;
         g_others = kOthers;
     }
@@ -624,6 +628,23 @@ struct FakeSet {
     }
 };
 }  // namespace
+
+// One monitor tick with a counting FName constructor (it finds no name): how often the tick called it.
+int CloudLayerTestTickCalls()
+{
+    static int calls;
+    calls = 0;
+    const FNameFn fname = g_fname;
+    const bool installed = g_installed.exchange(true);
+    uint64_t names[kNames];
+    for (int i = 0; i < kNames; ++i) names[i] = g_names[i].exchange(0);
+    g_fname = [](uint64_t* out, const wchar_t*, int) { ++calls; *out = 0; return out; };
+    CloudEmptyLayerTick();
+    g_fname = fname;
+    for (int i = 0; i < kNames; ++i) g_names[i] = names[i];
+    g_installed = installed;
+    return calls;
+}
 
 uint64_t CloudLayerTestFingerprint()  // of the made set: compared with the number the offline script gives for the same one
 {
