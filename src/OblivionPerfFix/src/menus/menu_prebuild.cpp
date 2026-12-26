@@ -1032,6 +1032,7 @@ void* MenuPrebuildShellSeen()
 }
 void MenuPrebuildTestShellSeen(void* shell) { g_testSeenShell = shell; }
 uint32_t MenuPrebuildSettingsEpoch() { return g_settingsEpoch; }
+void MenuPrebuildTestSettingsTake() { ++g_settingsEpoch; }
 bool MenuPrebuildHoldsTree() { return g.held.ctrl != nullptr; }
 void MenuPrebuildServePageAhead(bool on) { g_pageAheadWants.store(on, std::memory_order_relaxed); }
 void* MenuPrebuildTakeFn() { return g.installed ? reinterpret_cast<void*>(g.takeWidget) : nullptr; }

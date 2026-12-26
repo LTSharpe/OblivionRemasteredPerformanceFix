@@ -2454,7 +2454,11 @@ uint64_t CreateExecHook(void* cmd)
     // CreateAhead (create_ahead.cpp): the command's reference and base form ids for the spawner's SpawnActor call (no-op
     // unless installed)
     CreateAheadCreateBegin(*reinterpret_cast<const uint32_t*>(c + 0x78), *reinterpret_cast<const uint32_t*>(c + 0x70));
-    const uint64_t us = TimeUnit(kCreate, distant, nullptr, 0, [&] { r = g.origCreate(cmd); });
+    ClothFarCreateBegin();  // ClothBuildFar (cloth_far.cpp): the old mesh cloth of a far character waits (no-op unless on)
+    const uint64_t us = TimeUnit(kCreate, distant, nullptr, 0, [&] {
+        r = g.origCreate(cmd);
+        ClothFarCreateEnd();
+    });
     CreateAheadCreateEnd();
     Account(kCreate, us);
     return r;
@@ -2789,10 +2793,17 @@ void MaxTickRateHook(void* engine)
         const uint64_t pictures = MapLocalCaptureEdge(true);  // MapLocalCaptureInsideLater: the set-up's pictures, first as in the open
         if (pictures) LedgerSleepWork(pictures);
         MapOpenSplitEdgeReplay(PreviewRefreshFrameEdge(), pictures);  // (MenuPreviewRefreshLater: the menu character's, as the open had it, first)
+        if (const uint64_t figure = MenuFigurePageEdge()) LedgerSleepWork(figure);  // TabPageAhead: the figure's refresh of this frame's page change
     }
     // MapPageAheadIdle: the spare map page of an open menu, where the wait absorbs it; HitchLedger books a build as work
     if (OnGameThread())
         if (const uint64_t built = MenuPageAheadFrameEdge()) LedgerSleepWork(built);
+    // SettingsPagesSpread: rows of settings pages, in the same spare time (nothing unless the settings menu is open or rows of a closed page are still held)
+    if (OnGameThread())
+        if (const uint64_t rows = SettingsPagesFrameEdge()) LedgerSleepWork(rows);
+    // SlateCloseFast: a closed menu's drawing data handed to the renderer, a few a frame
+    if (OnGameThread())
+        if (const uint64_t handed = SlateCloseFrameEdge()) LedgerSleepWork(handed);
     const uint64_t t0 = NowUs();
     if (g_capSkipInstalled && OnGameThread()) CapSkipDecide(t0);  // CapSleepSkip: the wait below may be shortened (one call)
     if (g_menuCapInstalled && OnGameThread()) MenuCapDecide(t0);  // MenuCloseCapSkip: no wait before a closing menu's last step
@@ -2810,6 +2821,8 @@ void MaxTickRateHook(void* engine)
     SwitchLookRestoreFrameEnd();  // SwitchLookRestoreFix: releases kept originals of characters going away / when off (no-op unless any are kept)
     WeaponCameraStateFrameEnd();  // WeaponCameraStateFix: the camera's weapon state after a load (no-op unless installed and on)
     PersuasionSubtitleFrameEnd();  // PersuasionSubtitleFix: the HUD layer's subtitle function, set when persuasion opens (no-op unless installed and on)
+    GhostRemainsFrameEnd();  // GhostRemainsFix: a dead ghost's remains effect at the body's place of rest (no-op unless installed and on)
+    PauseOpenPageFrameEnd();  // PauseOpenPageFirst: an early page its pause or help message did not follow (no-op unless installed)
     MenuLoadKeepFrame();   // MenuLoadPreload: behind the first loading screen (no-op unless on)
     MapLocalShadersAheadFrame();  // MapLocalShadersAhead: behind a loading screen into an interior (no-op unless installed and on)
     CmdMemPregrowFrame();  // CmdMemPregrow: its pass waits for the first loading screen (reads the freeze state only while it waits)
@@ -2828,13 +2841,19 @@ void MaxTickRateHook(void* engine)
         DoorDiagFrameEnd();  // diagnostic DoorDiag's loading-screen timeline (no-op unless installed)
         StreamBehindLoadingFrameEnd();  // StreamBehindLoadingScreen (no-op unless installed and on)
     }
+    DeepWaterBedFrameEnd();  // DeepWaterBedSkip (render/deep_water_bed.cpp): no-op unless installed
+    GpuWasteSkipFrame();   // SkyCaptureSpread, LandscapeRtRefitSkip, EngineAsyncComputeOff (render/gpu_waste_skip.cpp): no-op while all are 0
     BodySpreadFrame();     // BodyRemovalSpread (physics/body_spread.cpp): no-op unless installed
     ImpactPreloadFrame();  // ImpactPreload (loading/impact_preload.cpp): no-op unless installed and on
     RowPreloadGtFrame();   // RowPreload (streaming/row_preload.cpp): the menu / loading freeze for the OT (no-op unless installed)
     const uint64_t sleep = t1 - t0, period = g.lastPaceEnd ? t1 - g.lastPaceEnd : 0;
     {  // CreateAhead (create_ahead.cpp): one SpawnActor half after a frame with slack, while nothing is held (no-op unless on)
         const uint8_t* const tesNow = g.tes ? *g.tes : nullptr;
-        CreateAheadFrame(sleep, g.count != 0 || g.aheadDeferred, tesNow && tesNow[kTesTravelPending]);
+        const bool travelNow = tesNow && tesNow[kTesTravelPending];
+        // ClothBuildFar (cloth_far.cpp): one held cloth, before a build ahead (one piece of work a frame between the two)
+        bool clothPiece = false;
+        const double clothMs = ClothFarFrame(sleep, travelNow, &clothPiece);
+        CreateAheadFrame(sleep, g.count != 0 || g.aheadDeferred, travelNow, clothMs, clothPiece);
         g.aheadDeferred = false;
         // CellObjectPreload (streaming/cell_preload.cpp): the files of objects in cells loaded ahead (no-op unless on)
         CellObjectPreloadFrame(tesNow && tesNow[kTesTravelPending]);
@@ -2883,6 +2902,7 @@ uint8_t FrameRun(void* manager)
     LedgerPreActorTick();  // HitchLedger: OnWorldPreActorTick (no-op unless recording)
     MapLocalCaptureEdge(false);  // MapLocalCaptureInsideLater: the same fallback
     PreviewRefreshFrameEdge();  // MenuPreviewRefreshLater: the same fallback
+    MenuFigurePageEdge();  // TabPageAhead's: the same fallback
     MapOpenSplitFrameStart();  // MapOpenSplit: a held marker attach the cap hook did not run (fallback), before anything else
     if (g.frame) EndFrameStats();  // the previous frame, including the delegate units after its post-tick
     for (int& n : g.frameTypes) n = 0;
@@ -3686,6 +3706,26 @@ bool NpcPacingPlayerPos(double* x, double* y, double* z)
     return true;
 }
 
+// ClothBuildFar: an actor's position (UE units; false: no actor, or not readable)
+bool NpcPacingActorPos(const void* actor, double* x, double* y, double* z)
+{
+    return g.installed && OnGameThread() && ActorLocationGuarded(static_cast<const uint8_t*>(actor), x, y, z);
+}
+// ClothBuildFar: 0 pacing off (or not installed), 1 on, 2 on and this frame may hold work back
+int NpcPacingState()
+{
+    if (!g.installed || !g.enabled.load(std::memory_order_relaxed)) return 0;
+    return g.allowDefer ? 2 : 1;
+}
+// ClothBuildFar: UPrimitiveComponent::LastRenderTimeOnScreen's offset (0: not found)
+uint32_t FindLastRenderTimeOnScreen(const GameModule& game)
+{
+    const auto hits = FindAll(game.text, ParsePattern(kCompRendered));
+    if (hits.size() != 1) return 0;
+    const uint32_t last = Disp32(hits[0] + kCompLastAt);
+    return last > 0x1000 || last % 4 ? 0 : last + 4;
+}
+
 // CreateAheadDueMs: the engine's frame-rate cap period (0 = uncapped or not known)
 double NpcPacingCapPeriodUs() { return g.installed ? g.capPeriodUs : 0.0; }
 uint64_t NpcPacingLastSleepUs() { return g.installed ? g_lastCapSleepUs.load(std::memory_order_relaxed) : 0; }
@@ -3695,6 +3735,18 @@ int64_t NpcPacingSinceCapEndUs()
     if (!g.installed) return -1;
     const uint64_t e = g_lastCapEndUs.load(std::memory_order_relaxed), now = NowUs();
     return e && now >= e ? static_cast<int64_t>(now - e) : -1;
+}
+
+// LoadPeakUploadPoolsStay: the current play world (behind a loading screen once a frame: another one = the old place has gone), or null
+const void* NpcPacingPlayWorld()
+{
+    if (!g.installed || !OnGameThread() || !g.gEngine || !g.getWorld) return nullptr;
+    __try {
+        void* const engine = *g.gEngine;
+        return engine ? g.getWorld(engine, nullptr) : nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
 }
 
 // WeaponCameraStateFix: the play world's first player controller (the same engine getters as ReadPlayer), or null

@@ -30,7 +30,7 @@ function Test-Runner($st) {
 function Get-Verdict($st) {
     if (-not $st) { return @{ code = 7; text = "no benchmark status yet ($file)" } }
     $age = ((Get-Date) - [datetime]$st.updatedAt).TotalSeconds
-    $game = Get-Process 'OblivionRemastered-Win64-Shipping' -ErrorAction SilentlyContinue | Select-Object -First 1
+    $game = Get-Process (Get-OblivionProcessNames) -ErrorAction SilentlyContinue | Select-Object -First 1
     $gameText = if ($game) { "game pid $($game.Id) running" } else { 'no game process' }
     if ($st.state -eq 'done') {
         $code = @{ ok = 0; partial = 1 }[[string]$st.outcome]; if ($null -eq $code) { $code = 2 }

@@ -97,7 +97,6 @@ struct State {
     bool installed = false;
     std::atomic<bool> on{false};
     std::atomic<const uint8_t*> pool{nullptr};
-    int poolTries = 0;
     // the note from the offset function (game thread): a sequence lock (odd = being written)
     std::atomic<uint32_t> seq{0};
     void* noteVm = nullptr;
@@ -463,15 +462,7 @@ void CompassMountedHeadingTick()
 {
     if (!s.installed) return;
     const bool want = s.on.load();
-    if (want && !s.pool.load() && s.poolTries < 120) {
-        ++s.poolTries;
-        if (const uint8_t* p = FindFNamePool(Game())) {
-            s.pool.store(p, std::memory_order_release);
-            Log("[compass] the name pool found: mounted is told from the pawn's class");
-        } else if (s.poolTries == 120) {
-            Log("[compass] the name pool not found: the compass keeps the game's heading");
-        }
-    }
+    if (want && TakeGameNames(s.pool)) Log("[compass] the name pool found: mounted is told from the pawn's class");
 }
 
 // Monitor thread (stats interval): one line when the counts changed.
@@ -484,6 +475,13 @@ void LogCompassMountedHeadingStats()
     s.loggedNotes = n;
     Log("[compass] mounted third-person headings %llu of %llu posted, from %llu camera readings",
         static_cast<unsigned long long>(r), static_cast<unsigned long long>(s.posted.load()), static_cast<unsigned long long>(n));
+}
+
+bool CompassHeadingTestTick()  // self-test: true = one round without the name table has taken it
+{
+    const uint8_t* const kept = s.pool.exchange(nullptr);
+    CompassMountedHeadingTick();
+    return s.pool.exchange(kept) != nullptr;
 }
 
 bool CompassHeadingInstalledInfo(uint8_t** stub)

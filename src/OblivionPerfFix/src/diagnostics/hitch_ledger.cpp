@@ -151,6 +151,7 @@ std::atomic<uint64_t> g_gridUs{0}, g_gridN{0};  // the OT's grid changes, taken 
 double g_cycleUs = 0;                           // FPlatformTime cycles (QPC ticks) -> us
 LARGE_INTEGER g_freq{};
 std::wstring g_path;
+const wchar_t* FileName() { return g_path.c_str() + g_path.find_last_of(L'\\') + 1; }  // for the log: the folders may hold a user name
 uint64_t (*g_testClock)() = nullptr;
 
 // game thread
@@ -389,7 +390,7 @@ bool OpenFile()
     g_file = _wfsopen(g_path.c_str(), L"w", _SH_DENYWR);
     if (!g_file) {
         g_fileFailed = true;
-        Log("[ledger] could not create %ls: no ledger this session", g_path.c_str());
+        Log("[ledger] could not create %ls: no ledger this session", FileName());
         return false;
     }
     char head[1024];
@@ -403,7 +404,7 @@ bool OpenFile()
                            st.psoTasks != nullptr, st.gpu != nullptr, g_pacing, kFrameColumns, kSummaryColumns);
     WriteLine(head, n);
     fflush(g_file);
-    Log("[ledger] writing slow frames (>= %.0f ms) to %ls", g_thresholdUs.load() / 1000.0, g_path.c_str());
+    Log("[ledger] writing slow frames (>= %.0f ms) to %ls, in the folder of this log", g_thresholdUs.load() / 1000.0, FileName());
     return true;
 }
 

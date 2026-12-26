@@ -9,6 +9,12 @@
 // adopted actor's CreationTime is the world's time at the adoption; a build's fault keeps the key off.
 #pragma once
 
+namespace cfar {  // selftest_clothfar.h: the component whose cloth registers
+void Setup(bool ahead);
+void At(int i, double metres);
+bool Register(int i);
+}  // namespace cfar
+
 namespace cah {
 
 struct FakeObj {            // enough of a UObject / AActor for the fix's reads
@@ -49,6 +55,9 @@ inline int clsA = 0, clsB = 0, clsC = 0, clsD = 0;
 inline int gcClass = 0;    // 0xB1's class: 0 clsA, 1 collected (the lookup finds nothing), 2 loaded again as clsD
 inline int purgeFlag = 0;  // != 0: a GC purge is pending
 inline double lastScale = 0;
+inline bool (*clothFn)() = nullptr;        // the spawned actor's old mesh cloth registers; true = ClothBuildFar held it (else 6 ms)
+inline int clothHeld = 0, clothMade = 0;
+inline double msA = 0, msB = 0, msC = 0;  // what a SpawnActor of clsA / clsB / clsC takes on the fake clock
 inline int broadcasts = 0;
 inline uint8_t* broadcastActor = nullptr;
 inline uintptr_t broadcastOrder = 0;  // the delegates' addresses in call order, two hex digits each
@@ -86,6 +95,12 @@ inline FakeObj* NewObj(void* cls)
 inline uint8_t* FakeSpawn(uint8_t* world, uint8_t* cls, const uint8_t* xf, const uint8_t*)
 {
     ++spawns;
+    clockS += (cls == reinterpret_cast<uint8_t*>(&clsA) ? msA : cls == reinterpret_cast<uint8_t*>(&clsB) ? msB
+                                                            : cls == reinterpret_cast<uint8_t*>(&clsC) ? msC : 0.0) / 1000.0;
+    if (clothFn) {
+        if (clothFn()) ++clothHeld;
+        else ++clothMade, clockS += 0.006;
+    }
     lastScale = reinterpret_cast<const double*>(xf)[8];
     uint8_t* const a = reinterpret_cast<uint8_t*>(NewObj(cls));
     reinterpret_cast<FakeObj*>(a)->creation = 777.0f;   // PostSpawnInitialize: the world's time at the build
@@ -172,7 +187,7 @@ inline void CreateAheadSelfTest(const opf::GameModule& game)
     bool ok = CreateAheadTestParams(tmpl, p) == 0;
     p[0x32] = 0xE4;  // the padding bits above the five flags are not compared
     ok = ok && CreateAheadTestParams(tmpl, p) == 0;
-    static const int kFields[] = {0x00, 0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x31, 0x33, 0x34, 0x38, 0x40};
+    static const int kFields[] = {0x00, 0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x31, 0x33, 0x34, 0x40};
     for (int o : kFields) {
         memcpy(p, tmpl, sizeof p);
         p[o] ^= 2;
@@ -184,7 +199,36 @@ inline void CreateAheadSelfTest(const opf::GameModule& game)
         ok = ok && CreateAheadTestParams(tmpl, p) == 0x33;
     }
     Check(ok, "createahead: parameters compare field by field (name, template, owner, instigator, level, parent, collision, scale "
-              "method, the five flags, name mode, object flags, no pre-spawn function: its callable and its storage)");
+              "method, the five flags, name mode, object flags, no pre-spawn function: its callable)");
+    {   // padfix (S-005, our bug): +0x38 and +0x48 are alignment padding that the game never writes (leftovers of the stack); an
+        // unbound function's storage (+0x50 on) is not looked at either
+        alignas(16) uint8_t a[0x80], b[0x80];
+        memcpy(a, tmpl, sizeof a);
+        memset(a + 0x38, 0xCD, 8);
+        memset(a + 0x48, 0xCD, 8);
+        memcpy(b, tmpl, sizeof b);
+        memset(b + 0x38, 0x5A, 8);
+        memset(b + 0x48, 0x5A, 0x38);
+        Check(CreateAheadTestParams(a, tmpl) == 0 && CreateAheadTestParams(tmpl, a) == 0 && CreateAheadTestParams(a, b) == 0 &&
+                  CreateAheadTestParams(b, a) == 0,
+              "createahead (padfix): leftovers in the parameters' alignment padding neither refuse nor tell two sets apart");
+        b[0x40] = 1;  // a bound pre-spawn function
+        Check(CreateAheadTestParams(b, b) == -1 && CreateAheadTestParams(a, b) == 0x41,
+              "createahead (padfix): a bound pre-spawn function (callable at +0x40) is still refused");
+    }
+    if (game.timeDateStamp == 0xF19077A4u) {
+        // UWorld::SpawnActor's one test of the pre-spawn function: mov r14,[rdi+40h]; test r14,r14; je; mov rax,[rdi+50h];
+        // lea rcx,[rdi+60h]
+        static const uint8_t kRead[] = {0x4C, 0x8B, 0x77, 0x40, 0x4D, 0x85, 0xF6, 0x74, 0x25, 0x48, 0x8B, 0x47, 0x50, 0x48, 0x8D, 0x4F, 0x60};
+        // the constructor, whole: writes +0x00..+0x37, +0x40 and +0x50, not +0x38 or +0x48
+        static const uint8_t kCtor[] = {0x33, 0xC0, 0x48, 0x89, 0x01, 0x80, 0x61, 0x32, 0xE0, 0x48, 0x89, 0x41, 0x08, 0x48, 0x89,
+                                        0x41, 0x10, 0x48, 0x89, 0x41, 0x18, 0x48, 0x89, 0x41, 0x20, 0x48, 0x89, 0x41, 0x28, 0x88,
+                                        0x41, 0x33, 0x48, 0x89, 0x41, 0x40, 0x48, 0x89, 0x41, 0x50, 0x48, 0x8B, 0xC1, 0x66, 0xC7,
+                                        0x41, 0x30, 0x00, 0x01, 0xC7, 0x41, 0x34, 0x08, 0x00, 0x00, 0x00, 0xC3};
+        Check(memcmp(game.base + 0x332DF77, kRead, sizeof kRead) == 0 && memcmp(game.base + 0x384E8B0, kCtor, sizeof kCtor) == 0,
+              "createahead (padfix): build 19115871's SpawnActor reads the pre-spawn callable at +0x40, and the parameters' constructor "
+              "leaves +0x38 and +0x48 unwritten");
+    }
     memcpy(p, tmpl, sizeof p);
     p[0x10] = 1;  // an owner
     alignas(16) uint8_t notDeferred[0x80] = {};
@@ -202,7 +246,9 @@ inline void CreateAheadSelfTest(const opf::GameModule& game)
     Check(s09 * (1.0 / s09) != 1.0 && !CreateAheadTestScale(r09, s09),
           "createahead: a scale whose reciprocal does not multiply back to exactly 1 is not adopted (UE's re-place would not be exact)");
 
-    // the flow with fakes
+    // the flow with fakes; every create below comes with leftovers in the padding, as the game's do (padfix)
+    memset(tmpl + 0x38, 0xCD, 8);
+    memset(tmpl + 0x48, 0xCD, 8);
     memset(arrayMem, 0, sizeof arrayMem);
     void* const chunks = chunkTable;
     memcpy(arrayMem + 0x10, &chunks, 8);
@@ -270,6 +316,7 @@ inline void CreateAheadSelfTest(const opf::GameModule& game)
 
     // adoption: exact class, parameters and scale only
     const int sp0 = spawns;
+    memset(tmpl + 0x38, 0x5A, 8);  // other leftovers than at the create the parameters were taken from
     Stock(world, 0x1001, 0xB1, &clsA, 1.0, tmpl, &got, &took);
     Check(took && spawns == sp0 && got == reinterpret_cast<uint8_t*>(&objs[2]) && destroys == 0,
           "createahead: the create of a reference with a held actor takes it (no SpawnActor)");
@@ -403,6 +450,7 @@ inline void CreateAheadSelfTest(const opf::GameModule& game)
         CreateAheadFrame(8000, false, false);
         return CreateAheadTestRead().held;
     };
+    for (int i = 0; i < 4; ++i) CreateAheadFrame(8000, false, false);  // the clock's jump of 21 s was a frame without room (S-005)
     const int ha = one(&ra);
     const int d3 = destroys;
     CreateAheadDropAll(0);
@@ -441,7 +489,8 @@ inline void CreateAheadSelfTest(const opf::GameModule& game)
     clockS += 15.0;                                                  // the first 7 forms idle 25 s, 0xC8 15 s
     Stock(world, 0xFF000201, 0xC7, &clsC, 1.0, tmpl, &got, &took);   // another new form
     const int dE0 = destroys, sE0 = spawns;
-    CreateAheadFrame(1000, false, false);                            // no slack: nothing
+    for (int i = 0; i < 3; ++i) CreateAheadFrame(1000, false, false);  // no slack: nothing (the first is the clock's jump of 15 s:
+                                                                     // 4 frames without room, S-005)
     CreateAheadFrame(8000, true, false);                             // pacing busy: nothing
     const bool quiet = destroys == dE0 && spawns == sE0;
     CreateAheadFrame(8000, false, false);                            // slack: one destroy, no build in the same frame
@@ -764,13 +813,13 @@ inline void CreateAheadSelfTest(const opf::GameModule& game)
         frames(20, 18.0);
         c = CreateAheadTestRead();
         const bool off = c.built == 0 && c.dueBuilt == 0;
-        // (b) key 25: work 18 + estimate 4 (no build timed yet) <= 25: built once, by the due rule; its create takes it
+        // (b) key 25: work 18 + estimate 3 (its form was timed by the create above: the 3 ms floor) <= 25: built once, by the due rule; its create takes it
         SetCreateAheadDue(25);
         frames(1, 18.0);
         c = CreateAheadTestRead();
         const bool dOne = c.built == 1 && c.dueBuilt == 1 && c.held == 1;
         Check(off && dOne, "createahead due: with CreateAheadDueMs=0 nothing is built after frames without slack; with 25 a noted "
-                          "reference is built after one (work 18 ms + estimate 4 ms within 25)");
+                          "reference is built after one (work 18 ms + estimate 3 ms within 25)");
         Stock(world, 0x1501, 0xB1, &clsA, 1.0, tmpl, &got, &took);
         c = CreateAheadTestRead();
         Check(took && c.dueAdopted == 1 && c.adopted >= 1, "createahead due: the create of a reference built by the due rule takes its actor "
@@ -1094,6 +1143,138 @@ inline void CreateAheadSelfTest(const opf::GameModule& game)
         freeze = 0;
         SetCreateAheadMenuKeep(0);
         SetCreateAheadPool(0);
+    }
+    // Room (goblin 2026-12-24, S-005): a build after a frame with slack needs room for its own form's cost
+    {
+        CreateAheadTestSetup(&fakes);
+        SetCreateAheadPool(24);
+        SetCreateAheadDue(0);
+        if (nObjs > 100) nObjs = 1;
+        clockS = 30000.0;
+        gcClass = purgeFlag = 0;
+        freeze = 0;
+        static FakeForm formR2{nullptr, 0, 0xB2};
+        const auto frame = [&](double workMs, uint64_t sleepUs) {
+            clockS += workMs / 1000.0 + static_cast<double>(sleepUs) / 1e6;
+            CreateAheadFrame(sleepUs, false, false);
+        };
+        const auto lastCls = [&] { return objs[nObjs - 1].cls; };
+        // the costs
+        const bool cold = CreateAheadTestCost(0xB1, &clsA) == 4.0;
+        const auto near1 = [](double a, double b) { return std::fabs(a - b) < 0.01; };
+        msA = 9.0;
+        Stock(world, 0x980, 0xB1, &clsA, 1.0, tmpl, &got, &took);
+        msB = 2.0;
+        Stock(world, 0x981, 0xB2, &clsB, 1.0, tmpl, &got, &took);
+        msC = 7.0;
+        Stock(world, 0x982, 0xC0, &clsC, 1.0, tmpl, &got, &took);
+        Check(cold && near1(CreateAheadTestCost(0xB1, &clsA), 9.0) && near1(CreateAheadTestCost(0xB2, nullptr), 2.0) &&
+                  near1(CreateAheadTestCost(0xC5, &clsC), 7.0) && CreateAheadTestCost(0xC5, nullptr) == 4.0,
+              "createahead room: a form's cost is its SpawnActor time in the game's own creates; never timed: its class's largest, else 4 ms");
+        msC = 1.0;
+        for (int i = 0; i < 3; ++i) Stock(world, 0x983, 0xC0, &clsC, 1.0, tmpl, &got, &took);
+        const bool three = near1(CreateAheadTestCost(0xC0, &clsC), 7.0);
+        Stock(world, 0x983, 0xC0, &clsC, 1.0, tmpl, &got, &took);
+        Check(three && near1(CreateAheadTestCost(0xC0, &clsC), 1.0), "createahead room: the largest of a form's last 4 times");
+        // references: the dear one (noted first) waits, the cheap one goes ahead; the dear one after 4 lighter frames
+        for (int i = 0; i < 5; ++i) frame(14.0, 5000);
+        const int bR = CreateAheadTestRead().built;
+        note(0x1701, formB1, 1.0f);
+        note(0x1702, formR2, 1.0f);
+        frame(14.0, 5000);
+        c = CreateAheadTestRead();
+        const bool cheap = c.built == bR + 1 && lastCls() == &clsB;
+        for (int i = 0; i < 8; ++i) frame(14.0, 5000);
+        c = CreateAheadTestRead();
+        const bool dearWaits = c.built == bR + 1 && c.roomSkipped >= 8;
+        for (int i = 0; i < 3; ++i) frame(10.0, 6000);
+        const bool still = CreateAheadTestRead().built == bR + 1;
+        frame(10.0, 6000);
+        c = CreateAheadTestRead();
+        Check(cheap && dearWaits && still && c.built == bR + 2 && lastCls() == &clsA,
+              "createahead room: work 14 + cost 9 ms is over 22: it waits, the next one that fits is built; after 4 frames of 10 ms it is built");
+        frame(10.0, 0);
+        c = CreateAheadTestRead();
+        Check(c.afterFrames == 2 && c.after22 == 0, "createahead room: the frames after a build are timed with it (none at 22 ms or more)");
+        // spares: only those that fit
+        CreateAheadTestSetup(&fakes);
+        SetCreateAheadPool(24);
+        clockS = 30100.0;
+        Stock(world, 0xFF000801, 0xB1, &clsA, 1.0, tmpl, &got, &took);
+        Stock(world, 0xFF000802, 0xB2, &clsB, 1.0, tmpl, &got, &took);
+        const int spB = spawns;
+        for (int i = 0; i < 10; ++i) frame(14.0, 5000);
+        bool onlyB = spawns > spB;
+        for (int k = nObjs - (spawns - spB); k < nObjs; ++k) onlyB = onlyB && objs[k].cls == &clsB;
+        for (int i = 0; i < 5; ++i) frame(10.0, 6000);
+        Check(onlyB && lastCls() == &clsA, "createahead room: a spare is built only when its form's cost fits");
+        // a cloth of ClothBuildFar was this frame's piece: nothing built in it, and its time is not the next frame's work
+        CreateAheadTestSetup(&fakes);
+        clockS = 30200.0;
+        Stock(world, 0x984, 0xB1, &clsA, 1.0, tmpl, &got, &took);
+        for (int i = 0; i < 5; ++i) frame(10.0, 6000);
+        note(0x1703, formB1, 1.0f);
+        const int bC = CreateAheadTestRead().built;
+        clockS += 0.016 + 0.006;  // 10 ms of work, 6 ms of sleep, then a cloth of 6 ms just before this step
+        CreateAheadFrame(6000, false, false, 6.0, true);
+        const bool noneC = CreateAheadTestRead().built == bC;
+        frame(10.0, 6000);
+        Check(noneC && CreateAheadTestRead().built == bC + 1,
+              "createahead room: a cloth piece (ClothBuildFar) is its frame's one piece of work and not the next frame's own work");
+        // a spare and its old mesh cloth (ClothBuildFar): 3 ms of its own, 6 ms of cloth
+        {
+            static int comp = 0;
+            clothFn = [] { return cfar::Register(comp++); };
+            const auto fill = [&](double createM, double workMs) {  // a create of the form, so far from the player; then its spares
+                CreateAheadTestSetup(&fakes);
+                SetCreateAheadPool(24);
+                clockS += 10.0;
+                cfar::Setup(true);
+                comp = clothHeld = clothMade = 0;
+                msB = 3.0;
+                cfar::At(0, createM);
+                ClothFarCreateBegin();
+                Stock(world, 0xFF000810, 0xB2, &clsB, 1.0, tmpl, &got, &took);
+                ClothFarCreateEnd();
+                for (int i = 0; i < 4; ++i) frame(workMs, 1000);  // no slack: only the work is learnt
+                clothHeld = clothMade = 0;
+                for (int i = 0; i < 12; ++i) frame(workMs, 5000);
+            };
+            fill(10.0, 10.0);
+            const bool keeps = clothMade > 0 && clothHeld == 0 && near1(CreateAheadTestCost(0xB2, nullptr), 3.0);  // 10 + 3 + 6
+            const int spares = clothMade;
+            note(0x1707, formR2, 1.0f);
+            for (int i = 0; i < 3; ++i) frame(10.0, 6000);
+            const bool refHeld = clothHeld == 1 && clothMade == spares;  // a reference's place is known: its cloth waits
+            fill(10.0, 14.0);
+            const bool noRoom = clothMade == 0 && clothHeld == spares;  // 14 + 3 fits, 14 + 3 + 6 does not: as many spares, without it
+            fill(100.0, 10.0);
+            const bool unknown = clothMade == 0 && clothHeld == spares;  // only created far away: its cloth was never timed
+            clothFn = nullptr;
+            msB = 2.0;
+            ClothFarTestSetup(nullptr, nullptr, nullptr);
+            Check(keeps && refHeld && noRoom && unknown,
+                  "createahead room: with ClothBuildFar a spare keeps its cloth when form + cloth fit the room rule; no room, never timed or a placed "
+                  "reference: held");
+        }
+        // the due rule: each form's own cost (one dear build no longer holds the cheap ones back)
+        CreateAheadTestSetup(&fakes);
+        clockS = 30300.0;
+        SetCreateAheadDue(25);
+        player[0] = 14336.0 * (100.0 / 70.0), player[1] = -14336.0 * (100.0 / 70.0);  // the middle of a cell, standing
+        Stock(world, 0x985, 0xB1, &clsA, 1.0, tmpl, &got, &took);
+        Stock(world, 0x986, 0xB2, &clsB, 1.0, tmpl, &got, &took);
+        for (int i = 0; i < 160; ++i) frame(18.0, 0);
+        note(0x1704, formB1, 1.0f);
+        note(0x1705, formR2, 1.0f);
+        const int bD = CreateAheadTestRead().dueBuilt;
+        for (int i = 0; i < 30; ++i) frame(18.0, 0);
+        c = CreateAheadTestRead();
+        Check(c.dueBuilt == bD + 1 && lastCls() == &clsB && c.dueSkipFit > 0,
+              "createahead room: the due rule takes each form's own cost: 18 + 3 ms goes, 18 + 9 ms does not");
+        SetCreateAheadDue(0);
+        msA = msB = msC = 0.0;
+        player[0] = 1000.0, player[1] = 2000.0, player[2] = 300.0;
     }
     gcClass = purgeFlag = 0;
     CreateAheadTestSetup(nullptr);

@@ -218,7 +218,8 @@ void StartPluginPrefetch(int key)
     }
     if (HANDLE t = CreateThread(nullptr, 0, PrefetchThread, nullptr, 0, nullptr)) {
         CloseHandle(t);
-        Log("[prefetch] PluginPrefetch: reading the active plugin files of %ls once (low priority thread)", g_dataDir.c_str());
+        Log("[prefetch] PluginPrefetch: reading the active plugin files of %ls once (low priority thread)",
+            InsideGameFolder(std::wstring(exe, n), g_dataDir).c_str());
     } else {
         Log("[prefetch] PluginPrefetch not started: no thread (error %lu)", GetLastError());
     }

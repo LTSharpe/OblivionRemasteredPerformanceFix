@@ -5,8 +5,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting! First, please check whether the problem also happens **without** the fix: set every switch in
-        `OblivionPerfFix.ini` to 0 (or remove `version.dll`) and try again. That tells us whether it's the fix or the game.
+        Thanks for reporting! First, please check whether the problem also happens **without** the fix: remove
+        `version.dll` (OBSE64: `OblivionPerfFix.dll`) and try again. That tells us whether it's the fix or the game.
 
         Did the game **crash or hang**? Please use the "Crash or hang" form instead: it has a report tool that collects the details for you.
   - type: textarea
@@ -31,6 +31,11 @@ body:
       render: text
     validations:
       required: true
+  - type: textarea
+    id: ledger
+    attributes:
+      label: For stutter or low FPS, OblivionPerfFix-ledger.csv
+      description: Set `HitchLedger=1` in `OblivionPerfFix.ini`, start the game, play until it stutters, close the game, then drag `OblivionPerfFix-ledger.csv` (same folder as the log) in here; zip it first if it is larger than 20 MB. It says where each slow frame's time went. Not needed for other problems.
   - type: input
     id: version
     attributes:

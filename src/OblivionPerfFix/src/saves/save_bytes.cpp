@@ -358,7 +358,9 @@ bool TryBulkRead(void* self, void* slot, void* value, const void* defaults, int 
     const uint64_t t0 = Ticks();
     {
         FlagFlip flip(ar);  // restored when the call returns
+        void* const copyScope = SaveReaderCopyBegin(ar);  // SaveInflateParallel: the big reader copy on several threads
         g_arrayOrig(self, slot, value, defaults);
+        SaveReaderCopyEnd(copyScope);
     }
     (void)mode;
     // The size notice the per-element path makes and the game's bulk branch skips.

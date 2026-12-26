@@ -34,6 +34,14 @@ static void InstallOrderRun()
         {"g_pacingHooked = OPF_INSTALL(\"NpcCreationPacing\", InstallNpcPacing(", "InstallMenuCloseCapSkip(", "MenuCloseCapSkip after NpcCreationPacing (its frame-rate cap hook)"},
         {"g_pacingHooked = OPF_INSTALL(\"NpcCreationPacing\", InstallNpcPacing(", "InstallBodyRemovalSpread(", "BodyRemovalSpread after NpcCreationPacing (its frame hooks)"},
         {"g_npcBodies = OPF_INSTALL(\"NpcBodiesOneLock\", InstallNpcBodiesOneLock(", "InstallSceneLockWaitProbe(", "SceneLockWaitProbe after NpcBodiesOneLock (the scene lock)"},
+        {"InstallOldWindowNullShowSkip(", "InstallShowWindowProbe(", "ShowWindowProbe (lab) after OldWindowNullShowSkip (it chains behind its patched call)"},
+        {"InstallHdrMenu(", "InstallCharPageAhead(", "CharPageAhead after HdrMenuRows (it reads the call CharPageAhead redirects)"},
+        {"InstallMenuPageAhead(", "InstallCharPageAhead(", "CharPageAhead after MenuPageAhead (its hook of the page's create)"},
+        {"InstallClothRegisterSkip(", "InstallAppearanceRefreshCloth(", "AppearanceRefreshCloth after ClothRegisterLite (g_clothRegHooked)"},
+        {"InstallClothRegisterSkip(", "InstallMenuFigure(", "MenuFigureKeepCloth after ClothRegisterLite (g_clothRegHooked)"},
+        {"InstallAppearanceRefreshCloth(", "InstallMenuFigure(", "MenuFigureKeepCloth after AppearanceRefreshCloth (the same call)"},
+        {"InstallMenuFileCache(", "InstallOldRowsSlim(", "OldRowsSlim after MenuFileCache (its hook of the menu files' loader)"},
+        {"InstallPairRace(", "InstallLoadMove(", "LoadingScreenKeepsMoving after the other fixes (PairReleaseOnce, one of the last)"},
         {"InstallMenuPrebuildLoad(", "InstallMenuPageAhead(", "MenuPageAhead after MenuPrebuildLoad (its TakeWidget_Private detour: the open, settings takes)"},
     };
     const size_t init = text.find("void Init(");

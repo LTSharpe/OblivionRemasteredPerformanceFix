@@ -545,6 +545,25 @@ static void PerclosCapture(const GameModule& game)
     PerceptionLosTestGuardSites(game, &g_perclos.eye, &g_perclos.lwi);
 }
 
+// A stub's unwind info (PutStubFrame): an address inside the stub's frame finds an entry of the stub, and one virtual
+// unwind from there with `frame` bytes on the stack arrives at the caller's return address.
+static bool StubUnwinds(const uint8_t* pc, size_t frame)
+{
+    DWORD64 image = 0;
+    const PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(pc), &image, nullptr);
+    if (!fe || image + fe->BeginAddress > reinterpret_cast<DWORD64>(pc) || image + fe->EndAddress <= reinterpret_cast<DWORD64>(pc)) return false;
+    alignas(16) uint64_t stack[64] = {};
+    stack[frame / 8] = 0x1122334455667788ull;
+    CONTEXT c{};
+    c.ContextFlags = CONTEXT_FULL;
+    c.Rip = reinterpret_cast<DWORD64>(pc);
+    c.Rsp = reinterpret_cast<DWORD64>(stack);
+    void* handlerData = nullptr;
+    DWORD64 establisher = 0;
+    RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, c.Rip, fe, &c, &handlerData, &establisher, nullptr);
+    return c.Rip == 0x1122334455667788ull && c.Rsp == reinterpret_cast<DWORD64>(stack + frame / 8 + 1);
+}
+
 // A fix whose code was not found (e.g. on another game build) leaves its hooks unset. Its remaining checks call
 // through those hooks, so they are skipped with one FAIL line instead of crashing the self-test.
 static bool Installed(bool ok, const char* fix)
@@ -586,6 +605,9 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_savebytes.h"     // SaveBytesBulk's sites and the game's array serialization vs the hook; SaveThumbnailAsync
 #include "selftest_saverefid.h"     // SaveRefIdIndex's sites and the helper vs the linear search
 #include "selftest_savedata.h"      // SaveDataBulk's sites and the thunk / FName writer vs the game's way
+#include "selftest_saveinflate.h"   // SaveInflateParallel's sites and the parallel unpacking vs UE 5.3's loop
+#include "selftest_customini.h"     // OblivionPerfFixCustom.ini: overrides, fallback, encodings, comments, warnings, live reload
+#include "selftest_iniround.h"      // the once-a-second look at both settings files: our copy vs Windows' reads, unusable files, changes
 #include "selftest_rigsetup.h"      // RigVmHashMemo / RigLogicMapCache: sites, memo and map replay with fakes
 #include "selftest_rigtmpl.h"       // RigImportTemplate: discovery, offsets, the RemoveElement guard, cap and table with fakes
 #include "selftest_farpawn.h"       // FarPawnMoveHalfRate / FarHorseMove: discovery, cadence, root motion, input mean, fakes
@@ -602,6 +624,8 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_poolspare.h"     // GpuPoolSpareAhead: CreateNewPool and its vtable slot, the spare hook and thread on fake allocators
 #include "selftest_namepool.h"      // S-103: the shared FName pool scan rejects false candidates without an access violation
 #include "selftest_resfresh.h"      // ResidencyFreshNew: BeginTrackingObject replaced; the LRU insert and the spare stamp on fakes
+#include "selftest_copyshare.h"    // CopyAllocatorShare: the counting, the checks, two threads and a random card, the hooks (S-106)
+#include "selftest_loadmove.h"      // LoadingScreenKeepsMoving: sites, the rules, the hooks on fake engine objects
 #include "selftest_rtbatch.h"       // RayTracingBuildBatch: sites, patch and the queue decision
 #include "selftest_nanite.h"        // NaniteInitialRootPages (lab: NaniteStreamProbe / Nanite*MinMB with a fake resize)
 #include "selftest_waterinfo.h"     // the water-info capture keys (lab: and WaterInfoProbe): sites and patches
@@ -610,11 +634,15 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_readback.h"     // ScreenshotReadbackConvert's site and the game's conversion vs the fast one
 #include "selftest_parallel.h"     // ScreenshotParallel's sites, stubs and row bands
 #include "selftest_slotclick.h"    // SlotClickPayloadCopy's sites and stubs (S-085)
+#include "selftest_questpad.h"     // QuestMenuGamepadAFix: discovery, fail closed, install, the hook with fake objects
+#include "selftest_bowzoom.h"      // BowZoomReturnFix: discovery, fail closed, install, the stub run with fake values
+#include "selftest_hudweapon.h"    // HudWeaponIconFix: discovery, fail closed, install, the hooks with fake functions
 #include "selftest_oscache.h"      // OsPageCache's sites and the cache core with fake OS functions
 #include "selftest_pso.h"          // PsoPrecompileFast's sites, trampoline and mode choices with fakes
 #include "selftest_destroybatch.h" // PhysicsDestroyBatch: sites and the wrapper with fakes
 #include "selftest_clothreg.h"    // ClothRegisterLite: sites, lite builds and their completion with fakes
 #include "selftest_unfreeze.h"    // UnfreezeClothSkip: sites, install, the walk decision and the watch with fakes
+#include "selftest_clothfar.h"    // ClothBuildFar: sites, the hold rule and the later builds with fakes
 #include "selftest_onespawn.h"    // EquipRefreshOneSpawn: sites, install with ClothRegisterLiteRefresh on, the skip guard with fakes
 #include "selftest_clothdefer.h"     // ClothBuildDefer: sites, hooks and the defer rule (after ClothRegisterLite)
 #include "selftest_bodyspread.h"   // BodyRemovalSpread: sites on the mapped exe, the queue / drain / drop logic with fakes
@@ -643,9 +671,14 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_nativecache.h"     // MonitorNativeCache: the preferred-mode keep / ask-again rules with fakes, the real look-up
 #include "selftest_oldmenufix.h"        // ItemSortMemo: the container list build sites by pattern on the mapped exe, logic with a fake
 #include "selftest_mapopenpage.h"       // MapOpenPageFirst: discovery, fail closed, the three hooks with a fake view model and the game's setter
+#include "selftest_pauseopenpage.h"  // PauseOpenPageFirst: the rule, the six calls with fakes, both install orders with MapIconBuildOnce
 #include "selftest_mapbuildonce.h"      // MapIconBuildOnce: the map marker build sites by pattern on the mapped exe, logic with fakes
 #include "selftest_capshadow.h"         // CaptureShadowPoolKeep: the call and field by pattern on the mapped exe, the wrapper on a fake pool
 #include "selftest_maplocal3.h"         // ScreenshotReadbackKeep, CaptureFsrCopySkip, TransientHeapKeepMB: sites by pattern, logic with fakes
+#include "selftest_waterfog.h"          // WaterReflectionFogFix: sites by pattern, installed call, logic with fakes
+#include "selftest_leaf_decode.h"       // RayTracedLeavesFix: Nanite root pages made by the test, damaged ones, the rule's limits
+#include "selftest_leaf_crown.h"        // RayTracedLeavesFix: crowns for made-up trees, damaged input
+#include "selftest_leaves.h"            // RayTracedLeavesFix: the whole hook on fake meshes, code patterns and install on the mapped exe
 #include "selftest_previewonce.h"       // MenuPreviewRefreshOnce: sites by pattern on the mapped exe, the stub, the holding rule
 #include "selftest_mapopensplit.h"      // MapOpenSplit: sites by pattern on the mapped exe, patch shapes, the split with the pacing fakes
 #include "selftest_mapcapture.h"         // MapLocalCapture keys: native-table entries and globals on the mapped exe, logic with fakes
@@ -658,8 +691,10 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_bufferfloor.h"   // InstanceBufferFloor: gate, the reserve (lab SceneBufferFloorMiB: sites, stub, hook, patches)
 #include "selftest_pairrace.h"      // PairReleaseOnce: discovery, the fix's writes and counting stubs (lab PairRaceProbe: a fake pool)
 #include "selftest_otframe.h"       // OtFrameTrim: discovery, install, the consumer and timer with fakes
+#include "selftest_oldwinshow.h"    // OldWindowNullShowSkip: the old loop's ShowWindow call, the NULL answer vs Windows, fakes
 #include "selftest_loosemiss.h"     // LooseMissCache: discovery, install, the finder's checks with a fake _access
 #include "selftest_menufile.h"     // MenuFileCache: discovery, install, the hook with a fake loader and operator new
+#include "selftest_oldrows.h"      // OldRowsSlim: the game's own container_menu.xml through the loader's own strip code and the hook
 #include "selftest_poweranim.h"     // PowerAttackAnimKeep: discovery, fakes, the hook, the game's release through the patch
 #include "selftest_flowonce.h"      // FlowOverlapsOnce: discovery, install, the hook with a fake adoption and UpdateOverlaps
 #include "selftest_preplaced.h"     // PrePlacedRecordGuard: discovery (also after FlowOverlapsOnce), install, the stub
@@ -669,11 +704,25 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_starlight.h"     // StarlightWorldChangeFix: discovery, fail-closed copies, install, the hook with fakes
 #include "selftest_starlightload.h" // StarlightLoadFix: discovery, fail-closed copies, install, the hooks with fakes (#58)
 #include "selftest_persub.h"        // PersuasionSubtitleFix: discovery, fail closed, install, the override with fakes
+#include "selftest_ghostfx.h"       // GhostRemainsFix: install, the spawn function found and set, the restart rules with fakes
 #include "selftest_maptitle.h"       // MapTitleFix: discovery, fail closed, install, the game's page setter on a fake view model
 #include "selftest_perswheel.h"      // PersuasionWheelResetFix: discovery, fail closed, install, the hook with fakes (S-130)
+#include "selftest_wshadow.h"        // DialogueWeaponShadowFix: discovery, fail closed, install, the hooks with fakes
+#include "selftest_persline.h"       // PersuasionReturnLineFix: discovery, fail closed, install, the stub with fake setters
+#include "selftest_charpage.h"       // CharPageAhead: its call sites, both install orders with HdrMenuRows, the settings rule, the set with fakes (S-051)
+#include "selftest_tabpage.h"         // TabPageAhead: its two places, a changed byte, live without the hook, the page change with fakes (S-051)
 #include "selftest_menupageahead.h"  // MenuPageAhead: CreateInstanceInternal pattern, schedule and hand-out rules (S-051 stage 2)
+#include "selftest_settingspages.h"  // SettingsPagesSpread: sites, install, the page logic on a fake settings menu (S-051 / S-071)
+#include "selftest_qualitycustom.h"  // QualityCustomFix: the rule, the call, both install orders with SettingsPagesSpread (S-051 / S-071)
+#include "selftest_slateclose.h"     // SlateCloseFast: sites, install, the panel lists against the game's walk, the object list, the drawing data (S-051)
 #include "selftest_menuprebuild.h"   // MenuPrebuildLoad: discovery, the loading-screen state machine with fakes (S-051 P2)
 #include "selftest_gpuwarm.h"        // MenuGpuWarm: discovery, the counting stubs on fakes, the state machine with a fake cvar (S-108)
+#include "selftest_gpuwaste.h"      // LandscapeRtRefitSkip, EngineAsyncComputeOff, SkyCaptureSpread: places on the exe, rules and the ground's check on fakes
+#include "selftest_gpucopy.h"       // FgCopySkip, NaniteReadbackTrim: sites, conditions, ways back, the stubs, install
+#include "selftest_gpunext.h"       // WaterRaySortGroups, RtDeadInstanceTrim, LightShaftZeroSkip: places, rules on fakes, install
+#include "selftest_rayhitcloud.h"   // RayHitCloudShade: places, numbers by hand, every rule on a made-up renderer, install
+#include "selftest_sunreach.h"      // RayHitSunReach: places, the ray's length, what the shaders make of an entry, install beside RayHitCloudShade
+#include "selftest_bedskip.h"      // DeepWaterBedSkip: the hooked function and the names on the exe, the rules, the camera and the sheets on a fake engine
 #include "selftest_drywater.h"      // WaterVolumeDryGroundFix: discovery, pins, fail closed, install, the hook with fakes (S-122 / #64)
 #include "selftest_pairedref.h"     // PairedRefLoadedGuard: discovery, fail closed, install, the stub
 #include "selftest_gonecmd.h"       // GoneObjectCommandGuard: discovery, the #67 crash, fail closed, install, the stub
@@ -685,8 +734,13 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_gateparent.h"   // GateParentStateFix: discovery, fail closed, install, the hooks on fake gate chains (S-113)
 #include <limits>
 #include "selftest_armswim.h"      // ArmsAfterSwimFix: discovery, install, the stub on fakes
+#include "selftest_menuexp.h"      // MenuCloseExposureFix: discovery, fail closed, install, the hook with fakes (#40)
 #include "selftest_sceneclock.h"   // SceneClockCarry: discovery, fail closed, install, the stub on a test clock (S-116)
+#include "selftest_rowsel.h"       // ListRowStaleHighlightFix: discovery, fail closed, install, the stub with a fake notifier
+#include "selftest_gamestart.h"     // #128: the game starts late: no round of the monitor thread calls it before its name table exists
 #include "selftest_cloudlayer.h"   // CloudEmptyLayerFix: discovery, the rule on a made set, install (S-118)
+#include "selftest_crimeblock.h"   // CrimeBlockOverflowFix: discovery, blocks and lists of every size, fakes, install (S-149)
+#include "selftest_nomonitor.h"    // NoMonitorCrashFix: discovery, fail closed, both stubs run on fakes, install (#124)
 #include "selftest_compass.h"      // CompassMountedHeadingFix: discovery, the maths, install
 #include "selftest_horseturn.h"     // HorseTurnDeadBand: discovery, the decision on stick sequences, install
 #include "selftest_switchlook.h"    // SwitchLookRestoreFix: the rules on fakes through the hook, discovery, install (S-120)
@@ -695,6 +749,7 @@ static uint64_t HashWords(uint64_t seed, const void* data, size_t bytes)
 #include "selftest_cellbuf.h"      // CellBufferPacedEvict's shapes, the clamp stub and the buffer LRU with and without the fix
 #include "selftest_rowpreload.h"   // RowPreload: sites (CellBufferPacedEvict's too) and the preload logic with fakes
 #include "selftest_vramcounter.h"  // VramCounterFix: the Show VRAM counter
+#include "selftest_gamedevice.h"   // the game's own device from its renderer; nobody calls D3D12CreateDevice (S-160)
 #include "selftest_hangcapture.h"  // GpuPassMarkers and the GPU crash report's per-queue DRED / history lines
 #include "selftest_shaderscreen.h"  // ShaderScreenAfterDriverChange
 #include "selftest_doordiag.h"     // diagnostic DoorDiag: sites (locate only)
@@ -1078,6 +1133,7 @@ int Run(int n, bool isStatic = true, int withActor = -1, int transforms = -1)
 }
 }  // namespace sbt
 #include "selftest_pipebodies.h"  // PipelinedBodyCreation's sites and InitStaticBodies-flow model (uses pst's fakes)
+#include "selftest_padhover.h"     // GamepadListHoverFix: discovery, fail closed, install, the stub run with fake getters
 
 namespace fgc {
 // A view laid out as UE 5.3's FSceneView at the offsets the fix derived: ViewMatrix / InvViewMatrix / ViewOrigin in
@@ -1377,6 +1433,11 @@ int wmain(int argc, wchar_t** argv)
                 if (sscanf_s(l.c_str(), "%d-%d-%d %d:%d:%d.%d", &y, &mo, &d, &h, &mi, &s, &ms) != 7) return -1;
                 return ((static_cast<long long>(d) * 24 + h) * 60 + mi) * 60000LL + s * 1000LL + ms;
             };
+            auto clockMs = [] {  // now, counted as stampMs counts a line's time stamp
+                SYSTEMTIME t;
+                GetLocalTime(&t);
+                return ((static_cast<long long>(t.wDay) * 24 + t.wHour) * 60 + t.wMinute) * 60000LL + t.wSecond * 1000LL + t.wMilliseconds;
+            };
             auto lineOf = [](const std::vector<std::string>& v, const char* what) {
                 for (size_t i = 0; i < v.size(); ++i)
                     if (v[i].find(what) != std::string::npos) return static_cast<long long>(i);
@@ -1396,9 +1457,13 @@ int wmain(int argc, wchar_t** argv)
 
             // order and time stamps: lines queued while the writer is held keep their callers' times and order
             LogTestHoldWriter(true);
+            const long long beforeA = clockMs();
             Log("held A");
+            const long long afterA = clockMs();
             Sleep(60);
+            const long long beforeB = clockMs();
             Log("held B");
+            const long long afterB = clockMs();
             const bool queuedOnly = !has(read(l0), "held A");
             constexpr int kThreads = 4, kPer = 2000;
             std::vector<std::thread> threads;
@@ -1411,7 +1476,9 @@ int wmain(int argc, wchar_t** argv)
             std::vector<std::string> v = lines(text);
             const long long a = lineOf(v, "held A"), b = lineOf(v, "held B");
             Check(queuedOnly, "log writer: a held writer leaves the lines in the queue (the caller does not write them)");
-            Check(a >= 0 && b > a && stampMs(v[static_cast<size_t>(b)]) - stampMs(v[static_cast<size_t>(a)]) >= 50,
+            // each stamp lies between the clock before and after its call, however long the PC took over it; both were written later
+            const long long stampA = a >= 0 ? stampMs(v[static_cast<size_t>(a)]) : -1, stampB = b >= 0 ? stampMs(v[static_cast<size_t>(b)]) : -1;
+            Check(a >= 0 && b > a && stampA >= beforeA && stampA <= afterA && afterA < beforeB && stampB >= beforeB && stampB <= afterB,
                   "log writer: time stamps are taken at the call, not at the write");
             {
                 int next[kThreads] = {}, bad = 0;
@@ -1492,21 +1559,30 @@ int wmain(int argc, wchar_t** argv)
             LogTestSetCapacity(4096);
             LogGoAsync(nullptr);
             LogFlush();
-            LogTestHoldWriter(true);
-            LARGE_INTEGER f, t0, t1;
+            // A busy PC can hold this thread up inside any one call, so each of the 200 calls counts with its fastest time of up
+            // to five rounds. A wait in the code comes at the same call in every round and still shows.
+            LARGE_INTEGER f;
             QueryPerformanceFrequency(&f);
-            double worstUs = 0;
-            for (int i = 0; i < 200; ++i) {
-                QueryPerformanceCounter(&t0);
-                Log("fill %03d ..........................................................................", i);
-                QueryPerformanceCounter(&t1);
-                worstUs = std::max(worstUs, (t1.QuadPart - t0.QuadPart) * 1e6 / f.QuadPart);
-            }
-            LogTestHoldWriter(false);
-            LogFlush();
-            Log("after the drops");
-            LogFlush();
-            text = read(l0);
+            std::vector<double> fastestUs(200, 1e12);
+            auto fillRound = [&] {
+                LogTestHoldWriter(true);
+                for (int i = 0; i < 200; ++i) {
+                    LARGE_INTEGER t0, t1;
+                    QueryPerformanceCounter(&t0);
+                    Log("fill %03d ..........................................................................", i);
+                    QueryPerformanceCounter(&t1);
+                    double& us = fastestUs[static_cast<size_t>(i)];
+                    us = std::min(us, (t1.QuadPart - t0.QuadPart) * 1e6 / f.QuadPart);
+                }
+                LogTestHoldWriter(false);
+                LogFlush();
+                Log("after the drops");
+                LogFlush();  // the queue is empty again: the next round starts as this one did
+            };
+            auto slowestUs = [&] { return *std::max_element(fastestUs.begin(), fastestUs.end()); };
+            fillRound();
+            text = read(l0);  // the first round's lines
+            for (int round = 1; round < 5 && slowestUs() >= 5000; ++round) fillRound();
             v = lines(text);
             int kept = 0, firstMissing = -1;
             for (int i = 0; i < 200; ++i) {
@@ -1521,7 +1597,7 @@ int wmain(int argc, wchar_t** argv)
             const long long note = lineOf(v, "[log] queue full: "), after = lineOf(v, "after the drops");
             if (note >= 0) sscanf_s(v[static_cast<size_t>(note)].c_str() + v[static_cast<size_t>(note)].find("full: ") + 6, "%llu", &noted);
             Check(kept > 10 && kept < 200 && firstMissing == kept && noted == static_cast<unsigned long long>(200 - kept) &&
-                      note >= 0 && after == note + 1 && worstUs < 5000,
+                      note >= 0 && after == note + 1 && slowestUs() < 5000,
                   "log writer: a full queue drops the newest lines without waiting (< 5 ms per call), counts them in one note before the next line");
             LogClose();
         }
@@ -2192,17 +2268,22 @@ int wmain(int argc, wchar_t** argv)
         AtmosphereSentTestRelative(relNames);
         // S-B: a full class table reuses its least recently used entry that no fresh copy points to
         alignas(16) static uint8_t manyCls[40][0x100], manyObj[40][0x100], manyPre[0x100];
-        AtmosphereSentTestInfo(&si);
-        const uint64_t noClass0 = si.noClass;
         int firstNoRoom = -1;
-        for (int i = 0; i < 40; ++i) {
-            memcpy(manyCls[i], derived, sizeof derived);
-            *reinterpret_cast<uint8_t**>(manyObj[i] + 0x10) = manyCls[i];
-            memcpy(manyPre, manyObj[i], sizeof manyPre);
-            AtmosphereSentTestSet(manyObj[i], manyPre);
-            AtmosphereSentTestPostSet(manyObj[i], postSet);  // a fresh copy: the entry is in use
+        for (int attempt = 0; attempt < 5; ++attempt) {  // a copy is fresh for 0.5 s: on a busy PC the filling can take longer, then again
+            AtmosphereSentTestAge(600000);
             AtmosphereSentTestInfo(&si);
-            if (firstNoRoom < 0 && si.noClass > noClass0) firstNoRoom = i;
+            const uint64_t noClass0 = si.noClass, fillStart = GetTickCount64();
+            firstNoRoom = -1;
+            for (int i = 0; i < 40; ++i) {
+                memcpy(manyCls[i], derived, sizeof derived);
+                *reinterpret_cast<uint8_t**>(manyObj[i] + 0x10) = manyCls[i];
+                memcpy(manyPre, manyObj[i], sizeof manyPre);
+                AtmosphereSentTestSet(manyObj[i], manyPre);
+                AtmosphereSentTestPostSet(manyObj[i], postSet);  // a fresh copy: the entry is in use
+                AtmosphereSentTestInfo(&si);
+                if (firstNoRoom < 0 && si.noClass > noClass0) firstNoRoom = i;
+            }
+            if (GetTickCount64() - fillStart < 400) break;
         }
         Check(firstNoRoom > 0, "compare: a full table whose entries all have fresh copies: a new class rebuilds (no room)");
         AtmosphereSentTestAge(600000);
@@ -3313,13 +3394,26 @@ int wmain(int argc, wchar_t** argv)
     persub::Run(game);
     // PersuasionWheelResetFix (selftest_perswheel.h): S-130, the persuasion wheel readied after a net-zero round.
     perswheel::Run(game);
+    // DialogueWeaponShadowFix (selftest_wshadow.h): weapon shadows after a conversation in first person.
+    wshadow::Run(game);
+    // PersuasionReturnLineFix (selftest_persline.h): the line after a persuasion also hides the topic tile.
+    persline::Run(game);
     maptitle::Run(game);
+    // GhostRemainsFix (selftest_ghostfx.h): a dead ghost's remains effect started again where the body came to rest.
+    ghostfx::Run(game);
     // MenuGpuWarm (selftest_gpuwarm.h): S-108, the card kept busy while a player menu closes.
     gpuwarm::Run(game);
     // MenuPrebuildLoad (selftest_menuprebuild.h): S-051 P2, the player menu built behind a loading screen.
     menuprebuild::Run(game);
     // MenuPageAhead (selftest_menupageahead.h): S-051 stage 2, spare player-menu pages.
     menupageahead::Run(game);
+    // SettingsPagesSpread (selftest_settingspages.h): S-051 / S-071, settings pages' rows over several frames.
+    settingspages::Run(game);
+    // QualityCustomFix (selftest_qualitycustom.h): S-051 / S-071, "Quality Level" with "Custom".
+    qualitycustom::Run(game);
+    slateclose::Run(game);
+    charpage::Run(game);            // CharPageAhead (selftest_charpage.h): installed, run with fakes, taken out again
+    tabpage::Run(game);             // TabPageAhead (selftest_tabpage.h)
     // WaterVolumeDryGroundFix (selftest_drywater.h): S-122 / issue #64, PR #75.
     drywater::Run(game);
     // PairedRefLoadedGuard (selftest_pairedref.h): issue #65.
@@ -3470,6 +3564,12 @@ int wmain(int argc, wchar_t** argv)
         Check(InstallWeaponCameraStateFix(), "WeaponCameraStateFix: UObject::ProcessEvent and FName's constructor found by pattern");
         SetWeaponCameraStateFix(false);
     }
+
+    // GamepadListHoverFix (selftest_padhover.h): a list's move to the hovered row, left out with a gamepad.
+    padhover::Run(game);
+
+    // BowZoomReturnFix (selftest_bowzoom.h): the camera's field of view after a finished transition.
+    bowzoom::Run(game);
 
     // InventoryScriptWalkFix (S-080, GitHub #53): the walk's patterns on the mapped exe (and its path from the script call
     // to the restart, jump by jump), the call redirected to the stub, the stock-precise decision on fake lists, and the
@@ -4131,6 +4231,7 @@ int wmain(int argc, wchar_t** argv)
             HavokPickWarningGuardTestFunctions(nullptr, nullptr);
         }
     }
+#include "selftest_boxrecord.h"  // CrashReport's message box note and HavokPickWarningGuard on the same import (S-160)
 
     // DisplayModeCache: GetMonitorsInfo's display mode lists (graphics settings page).
     {
@@ -4302,6 +4403,10 @@ int wmain(int argc, wchar_t** argv)
     spar::Run(game);
     // SlotClickPayloadCopy: the slot click's payload copies on the same helpers (selftest_slotclick.h).
     sclick::Run(game);
+    // QuestMenuGamepadAFix (selftest_questpad.h): the Quests menu's key context shares the gamepad's A button.
+    questpad::Run(game);
+    // HudWeaponIconFix (selftest_hudweapon.h): the HUD's weapon icon messages handled out of order after a load.
+    hudweapon::Run(game);
     // OsPageCache: the OS page cache (selftest_oscache.h).
     osc::Run(game);
     // PsoPrecompileFast: the start-up PSO precompile's pace (selftest_pso.h).
@@ -4358,6 +4463,10 @@ int wmain(int argc, wchar_t** argv)
     RepathRun(game);
     // Start-up install order (selftest_installorder.h): core/main.cpp's Init installs each dependent key after its prerequisite.
     InstallOrderRun();
+    // OblivionPerfFixCustom.ini (selftest_customini.h): the player's overrides over the shipped ini, in a temporary folder.
+    customini::Run();
+    // The once-a-second look at both files (selftest_iniround.h): our copy's answers against Windows', what counts as a change.
+    iniround::Run();
 
     // PairReleaseOnce / lab PairRaceProbe (selftest_pairrace.h): rewrites the two early releases (no later test reads them).
     PairRaceRun(game);
@@ -4367,6 +4476,8 @@ int wmain(int argc, wchar_t** argv)
     LooseMissRun(game);
     // MenuFileCache (selftest_menufile.h): rewrites the file get's call of the menu XML loader (no later test calls it).
     MenuFileRun(game);
+    // OldRowsSlim (selftest_oldrows.h): in the same hook (after MenuFileRun: its fakes).
+    OldRowsSlimRun(game, exe);
     // PowerAttackAnimKeep (selftest_poweranim.h): rewrites 8 bytes of the animation release (no later test reads them).
     PowerAnimRun(game);
     // FlowOverlapsOnce (selftest_flowonce.h): patches the adoption's entry and one call; then fakes (no later test reads them).
@@ -4375,6 +4486,17 @@ int wmain(int argc, wchar_t** argv)
     PrePlacedRecordGuardRun(game);
     // HeadCancelNoWait (selftest_headcancel.h): patches one call inside the old engine's composite child loop.
     HeadCancelNoWaitRun(game);
+    // OldWindowNullShowSkip (selftest_oldwinshow.h): the old loop's ShowWindow call patched, run with a fake slot, put back
+    // (before the lab ShowWindowProbe's test, which then chains behind it).
+    OldWindowNullShowSkipRun(game);
+    // FgCopySkip and NaniteReadbackTrim (selftest_gpucopy.h): sites, install on the mapped exe (bytes put back), the rules on fakes.
+    GpuCopyRun(game);
+    // WaterRaySortGroups, RtDeadInstanceTrim, LightShaftZeroSkip (selftest_gpunext.h): the same way.
+    GpuNextRun(game);
+    // RayHitCloudShade (selftest_rayhitcloud.h): the same way.
+    RayHitCloudRun(game);
+    // RayHitSunReach (selftest_sunreach.h): the same way, on the same hook.
+    SunReachRun(game);
     // AnimTeardownParallel (lab prototype): dying NPC animation data's interpolators on helper threads (selftest_animpar.h).
     apar::Run(game);
     // RiderBindGuard (selftest_riderbind.h): two vtable slots and StoreTargets' calls, then fakes (after AnimTeardownParallel,
@@ -4384,10 +4506,19 @@ int wmain(int argc, wchar_t** argv)
     stup::Run(game);
     // GateParentStateFix (selftest_gateparent.h): S-113, SetDisabled, the HUD map-marker loop and its update; fakes.
     gateparent::Run(game);
+    // MenuCloseExposureFix (selftest_menuexp.h): issue #40.
+    menuexp::Run(game);
     // ArmsAfterSwimFix (selftest_armswim.h): the arm pitch's after-swim blend, then the stub on fakes.
     aswim::Run(game);
     // SceneClockCarry (selftest_sceneclock.h): S-116 / #66, the old engine's scene-clock adds, then the stub on a test clock.
     sceneclock::Run(game);
+
+    // ListRowStaleHighlightFix (selftest_rowsel.h): a list row reset while shown as selected tells its entry.
+    rowsel::Run(game);
+    // CrimeBlockOverflowFix (selftest_crimeblock.h): S-149 / #89, the save's crime block; fakes; fail closed; install.
+    crimeblock::Run(game);
+    // NoMonitorCrashFix (selftest_nomonitor.h): #124, the monitor list read without an index check (display asleep at start-up).
+    nomonitor::Run(game);
     // CloudEmptyLayerFix (selftest_cloudlayer.h): the parameter block's function, the rule on a made set, install.
     cloudlayer::Run(game);
     // CompassMountedHeadingFix (selftest_compass.h): the compass setter, bridge, offset function and HUD heading; maths; install.
@@ -7056,6 +7187,35 @@ int wmain(int argc, wchar_t** argv)
         Check(FindNavmeshBuildNoBusyWait(), "navmesh: found again after a toggle");
     }
 
+    // InventoryEffectsBoxFix: the inventory view model's list-hover setter (build 19115871: exe+0x49307C0, flag at +0x131),
+    // found through the reflected name "SetIsListViewHovered"; the compare's opcode byte becomes OR.
+    {  // fail closed: the setter stores another flag than it compares
+        uint8_t* const setter = game.base + 0x49307C0;
+        uint8_t before[64];
+        memcpy(before, setter, sizeof before);
+        const uint8_t orig[1] = {setter[28]}, changed[1] = {0x32};
+        const bool setUp = InventoryEffectsBoxLocate(game, nullptr) == setter + 4 && orig[0] == 0x31 && WriteCode(setter + 28, changed);
+        Check(setUp, "fxbox: test set-up, the setter's store moved to another flag");
+        if (setUp) {
+            const bool refused = !FindInventoryEffectsBoxFix();
+            SetInventoryEffectsBoxFix(true);  // not found: no write
+            WriteCode(setter + 28, orig);
+            Check(refused && !InventoryEffectsBoxSite() && memcmp(setter, before, sizeof before) == 0 &&
+                      LogContains("[fxbox] the compare and the store use different offsets: InventoryEffectsBoxFix unavailable"),
+                  "fxbox: a setter that stores another flag: unavailable, nothing written, one log line");
+        }
+    }
+    if (Installed(FindInventoryEffectsBoxFix(), "inventory list-hover setter found")) {
+        uint8_t* site = InventoryEffectsBoxSite();
+        Check(site == game.base + 0x49307C4, "fxbox: the compare at exe+0x49307C4");
+        Check(site[0] == 0x38 && site[1] == 0x91 && site[2] == 0x31 && site[3] == 0x01 && site[6] == 0x74, "fxbox: cmp [rcx+131h],dl; jz");
+        SetInventoryEffectsBoxFix(true);
+        Check(site[0] == 0x08 && site[1] == 0x91 && site[6] == 0x74, "fxbox on: or [rcx+131h],dl; jz (skips only false over false)");
+        SetInventoryEffectsBoxFix(false);
+        Check(site[0] == 0x38, "fxbox off: cmp again");
+        Check(FindInventoryEffectsBoxFix(), "fxbox: found again after a toggle");
+    }
+
     // BusyWaitFlagCheck: the busy-wait put-backs (build 19115871: four TryExecuteTaskFrom<..., true> instantiations, the global
     // queue's at exe+0xDB2684), each "test dil,dil; jne <movzx eax,dil>": the jne byte 0x85 becomes jno 0x81 and back.
     if (Installed(FindBusyWaitFlagCheck(), "busy-wait put-backs found")) {
@@ -7802,6 +7962,7 @@ int wmain(int argc, wchar_t** argv)
             Check(whyPregrow == nullptr, whyPregrow ? whyPregrow : "CmdMemPregrow: pool handling (fake pool: each wrapper back once, engine running, failures, stops, quit, cap) and gates");
             Check(why == nullptr, why ? why : "allocators: give-back safe against an obtain between the passes; off after an exception stays off; copy floor kept outside the over-budget mode");
         }
+        copyshare_test::Run();  // CopyAllocatorShare
     }
 
     // PhysicsTreeTimeSlicing: p.Chaos.AccelerationStructureTimeSlicingMaxQueueSizeBeforeForce (1000 in build 19115871).
@@ -7973,6 +8134,7 @@ int wmain(int argc, wchar_t** argv)
     clr::ClothRegSelfTest(game);  // ClothRegisterLite (lab: also ClothRegisterSkip, ClothRegisterVerify)
     ers::SelfTest(game);  // EquipRefreshOneSpawn (after ClothRegisterLiteRefresh's install: both on)
     ufz::SelfTest(game);  // UnfreezeClothSkip (dlgedge)
+    cfar::SelfTest(game);  // ClothBuildFar (goblin)
     cdf::ClothDeferSelfTest(game);  // ClothBuildDefer (its hooks run inside ClothRegisterLite's, as in the game)
 
     // ParallelStaticBodies: InitStaticBodies' call of CreateShapesAndActors (build 19115871), then the split against a fake.
@@ -8181,6 +8343,7 @@ int wmain(int argc, wchar_t** argv)
     svb::SaveBytesSelfTest(game);   // SaveBytesBulk / SaveThumbnailAsync
     srid::SaveRefIdSelfTest(game);  // SaveRefIdIndex
     sdb::SaveDataBulkSelfTest(game);  // SaveDataBulk
+    sinfl::SaveInflateSelfTest(game);  // SaveInflateParallel
     rsu::RigSetupSelfTest(game);    // RigVmHashMemo / RigLogicMapCache
     rtm::RigTmplSelfTest(game);     // RigImportTemplate
     fpm::FarPawnSelfTest(game);     // FarPawnMoveHalfRate / FarHorseMove
@@ -8195,6 +8358,7 @@ int wmain(int argc, wchar_t** argv)
     pkp::PoolKeepSelfTest(game);    // GpuPoolKeepMB
     psp::PoolSpareSelfTest(game);   // GpuPoolSpareAhead
     rfn::ResidencyFreshSelfTest(game);  // ResidencyFreshNew
+    lmv::LoadMoveSelfTest(game);    // LoadingScreenKeepsMoving (after the frame fence's own checks: it reads its EndFrame)
     upg::UploadPageSelfTest(game);  // UploadPagePreGrow / UploadPageScreenRelease (after poolspare: its end state reset)
     BufferFloorRun(game);           // InstanceBufferFloor / lab SceneBufferFloorMiB (after GpuSceneKeepCapacity's and RtSceneBufferKeep's tests)
     nsb::NaniteSelfTest(game);      // NaniteInitialRootPages (lab: NaniteStreamProbe / Nanite*MinMB)
@@ -8211,8 +8375,13 @@ int wmain(int argc, wchar_t** argv)
     MapBuildOnceRun(game);          // MapIconBuildOnce (selftest_mapbuildonce.h): discovery, patch shape, logic and thunk with fakes
     CaptureShadowPoolRun(game);     // CaptureShadowPoolKeep (selftest_capshadow.h)
     MapLocal3Run(game);             // ScreenshotReadbackKeep, CaptureFsrCopySkip, TransientHeapKeepMB (selftest_maplocal3.h)
+    WaterReflectionFogRun(game);    // WaterReflectionFogFix (selftest_waterfog.h)
+    leafdecode::Run();              // RayTracedLeavesFix (selftest_leaf_decode.h)
+    LeafCrownRun();                 // ... (selftest_leaf_crown.h)
+    leavestest::Run(game);          // ... (selftest_leaves.h): installed on the mapped exe, bytes put back
     PreviewRefreshOnceRun(game);    // MenuPreviewRefreshOnce (selftest_previewonce.h)
     mapopenpage::Run(game);         // MapOpenPageFirst (selftest_mapopenpage.h): installed, run with fakes, taken out again
+    pauseopenpage::Run(game);       // PauseOpenPageFirst (selftest_pauseopenpage.h): installed, run with fakes, taken out again (also MapIconBuildOnce for real)
     MapOpenSplitRun(game);          // MapOpenSplit (selftest_mapopensplit.h): discovery and patch shapes (nothing installed), logic
     MapCaptureRun(game);            // MapLocalCapture keys (selftest_mapcapture.h)
     MapAnimRun(game);               // MapCaptureAnimWakeFix (selftest_mapanim.h)
@@ -8337,6 +8506,10 @@ int wmain(int argc, wchar_t** argv)
         FadeVtFlushTestSetup(nullptr, nullptr, nullptr, nullptr, false);
     }
 
+    // LandscapeRtRefitSkip, EngineAsyncComputeOff, SkyCaptureSpread (selftest_gpuwaste.h): nothing installed
+    GpuWasteRun(game);
+    // DeepWaterBedSkip (selftest_bedskip.h): nothing installed
+    DeepWaterBedRun(game);
     // FoliageDetailTrim: the console variable's name in the exe; then the game-thread rules on fake variables with the
     // engine's two value copies (vtable: GetFlags +0x18, Set +0x80, GetFloat +0x98; Set writes both copies as the engine does
     // on the game thread): level 1 sets Min 0.5 at the variable's own priority (never raised), 2 or higher act as 1 (a fake HW-edge variable beside it is never written),
@@ -8880,6 +9053,10 @@ int wmain(int argc, wchar_t** argv)
             // a fake immediate list with a heap memory stack (the image's own list is not live in the self-test)
             alignas(16) static uint8_t fakeList[0x100];
             static uint8_t fakeChunk[0x1000];
+            // Written once before use: a page of the test exe's own data that was never written is still copy-on-write
+            // (PAGE_WRITECOPY), which the fix rightly does not take for a command list's heap memory. Without this the
+            // checks below pass or fail with where the linker happens to put the array.
+            memset(fakeChunk, 0xCD, sizeof fakeChunk);
             const auto setStack = [&](const void* top, const void* end) { memcpy(fakeList + 0x98, &top, 8); memcpy(fakeList + 0xA0, &end, 8); };
             setStack(fakeChunk, fakeChunk + sizeof fakeChunk);
             ImmediateCommandListTestSet(fakeList);
@@ -9175,10 +9352,14 @@ int wmain(int argc, wchar_t** argv)
 
     printf("\nCrashReport / HangReport: report file, exception handler and late check, owner registry, hang clock, stacks, ring\n");
     {
+        gamedev::Trap trap;  // counts every call of D3D12CreateDevice while the hang records are written
         const int crFails = CrashReportSelfTest(L".");
+        const int made = trap.End();
         printf("      (%d failure(s); the [crash] self-test lines are in selftest.log)\n", crFails);
         Check(crFails == 0, "CrashReport / HangReport self-test (handled AV dropped, AV in a slow handler written with its key, UE "
                             "fatal message, no recursion, exit writer, owners, hang clock, stack set, ring, report file kept / gone)");
+        Check(made == 0, "HangReport: no hang or crash record calls D3D12CreateDevice (S-160)");
+        gamedev::Run(game);
         Check(FindGFrameCounter() != nullptr, "HangReport: the engine's GFrameCounter found (ConditionalCollectGarbage's compare)");
         char alWhy[600];
         const int alFails = NpcPacingActorLocationSelfTest(alWhy, sizeof alWhy);
@@ -9525,6 +9706,7 @@ int wmain(int argc, wchar_t** argv)
             DeleteCriticalSection(Lock());
         }
     }
+    gamestart::Run();               // #128: after the installs of the fixes it looks at
     rtb::RtBatchSelfTest(game);     // RayTracingBuildBatch (last: it patches a call other searches might read)
     // obseparity review S2: no fix's search or install met a [hook] case on the clean exe (only the hook test's own)
     Check(ForeignHooksMet() == hooks_test::g_hooksAfterRun, "hooks: zero [hook] lines from the other fixes' searches and writes the self-test runs, on the clean exe");

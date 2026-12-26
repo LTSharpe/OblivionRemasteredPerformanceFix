@@ -101,10 +101,17 @@ bool FindCreatureAnimPreload()
 
 void SetCreatureAnimPreload(bool enabled)
 {
-    if (!g_site || g_on.load() == static_cast<int>(enabled)) return;
+    static std::atomic<int> refused{0};  // writes refused in a row: kLiveWriteTries, not one every second for ever
+    if (!g_site) return;
+    if (g_on.load() == static_cast<int>(enabled)) {
+        refused = 0;
+        return;
+    }
+    if (refused.load() >= kLiveWriteTries) return;
     // One byte of an immediate, written only by this function; the old-engine thread reads it each time a creature is queued.
     const uint8_t v = enabled ? 1 : 0;
     if (*g_site != v && !WriteCode(g_site, std::span<const uint8_t>(&v, 1))) {
+        ++refused;
         Log("[creatureanim] VirtualProtect failed: CreatureAnimPreload not switched");
         return;
     }

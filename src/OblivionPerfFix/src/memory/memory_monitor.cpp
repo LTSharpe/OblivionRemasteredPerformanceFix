@@ -43,8 +43,8 @@
 // RAM, and what the fixes keep on purpose (UploadMemoryKeep's upload pools up to ~0.5 GB, GpuSceneKeepCapacity's and
 // RtSceneBufferKeep's spare buffer capacity, LumenKeepArrayCapacity's spare array capacity, OsPageCache's 64 MB) then comes
 // out of the same RAM the game and Windows need. A player's ROG Ally (16 GB, Z1 Extreme) froze hard with 1.2.1 defaults.
-// So once the game's device exists, the monitor thread asks it once (D3D12CreateDevice on the game's adapter returns the
-// game's own device, a per-adapter singleton; CheckFeatureSupport D3D12_FEATURE_ARCHITECTURE1, else ..._ARCHITECTURE)
+// So once the game's device exists, the monitor thread asks it once (GameDevice(), the game's own from its renderer:
+// game_device.cpp; CheckFeatureSupport D3D12_FEATURE_ARCHITECTURE1, else ..._ARCHITECTURE)
 // and, on a UMA GPU, those fixes act as the game (through their stock paths: upload pools released over UploadMemoryKeep's
 // ramp, Lumen arrays and GPU scene buffers shrinking at their next resize, the TLAS buffer re-created as in the game,
 // OsPageCache off), RdgParallelTranslate's automatic mode stays off, and CommandAllocatorTrim counts as "tight" (spare
@@ -270,38 +270,31 @@ void SharedGpuReasons(int mode, GpuMemoryKind kind, const SharedGpuHost& host, c
                           : "(automatic) does not apply: 20 GB of RAM or more");
 }
 
-// Once, on the monitor thread, after OpenAdapter found the game's GPU (so the game's device exists). Under Wine not asked.
+// Once, on the monitor thread, after OpenAdapter found the game's GPU and GameDeviceTick its device (Pending while that still
+// looks; it gives up by itself). Under Wine not asked.
 void DetectGpuMemoryKind(int mode)
 {
     if (g_gpuKind.load() != static_cast<int>(GpuMemoryKind::Pending) || !g_adapter) return;
     const SharedGpuHost host = SharedGpuHostFacts();
+    if (!host.wine && GameDevicePending()) return;
+    ID3D12Device* const d = host.wine ? nullptr : GameDevice();
     DXGI_ADAPTER_DESC1 desc{};
     g_adapter->GetDesc1(&desc);
     DXGI_QUERY_VIDEO_MEMORY_INFO local{}, nonLocal{};
     g_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local);
     g_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonLocal);
-    HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
-    auto create = d3d12 ? reinterpret_cast<PFN_D3D12_CREATE_DEVICE>(GetProcAddress(d3d12, "D3D12CreateDevice")) : nullptr;
-    ID3D12Device* d = nullptr;
-    GpuMemoryKind kind = GpuMemoryKind::Unknown;
-    bool coherent = false, own = false;
-    if (!host.wine && create && SUCCEEDED(create(g_adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d))) && d) {
-        const ULONG refs = d->AddRef();
-        d->Release();
-        own = refs <= 2;  // only our reference: the runtime made a new device; asked all the same, then released
-        kind = QueryGpuMemoryKind(d, &coherent);
-        d->Release();
-    }
+    bool coherent = false;
+    const GpuMemoryKind kind = QueryGpuMemoryKind(d, &coherent);  // Unknown without a device
     g_gpuKind = static_cast<int>(kind);
     char reasons[200];
     SharedGpuReasons(mode, kind, host, reasons, sizeof reasons);
-    Log("[mem] the game's GPU memory: %s (D3D12 architecture%s%s); DXGI: dedicated %.2f GB, dedicated system %.2f GB, shared "
+    Log("[mem] the game's GPU memory: %s (D3D12 architecture%s); DXGI: dedicated %.2f GB, dedicated system %.2f GB, shared "
         "system %.2f GB, budget %.2f GB local / %.2f GB non-local; %s",
         kind == GpuMemoryKind::Shared      ? "system RAM (UMA)"
         : kind == GpuMemoryKind::Dedicated ? "its own video memory"
         : host.wine                        ? "not asked under Wine"
                                            : "not known (treated as a GPU with its own memory)",
-        kind == GpuMemoryKind::Unknown ? " not answered" : coherent ? ", cache-coherent" : "", own ? ", asked on a new device" : "",
+        kind != GpuMemoryKind::Unknown ? (coherent ? ", cache-coherent" : "") : d ? " not answered" : " not asked",
         desc.DedicatedVideoMemory / kGB, desc.DedicatedSystemMemory / kGB, desc.SharedSystemMemory / kGB, local.Budget / kGB,
         nonLocal.Budget / kGB, reasons);
 }
@@ -327,6 +320,14 @@ bool LatestGameVram(uint64_t* used, uint64_t* budget)
     *used = g_lastVram.load(std::memory_order_relaxed);
     *budget = g_lastVramBudget.load(std::memory_order_relaxed);
     return *budget != 0;
+}
+
+bool GameVramNow(uint64_t* used)
+{
+    DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+    if (!g_adapter || FAILED(g_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local))) return false;
+    *used = local.CurrentUsage;
+    return true;
 }
 
 bool LatestCommitRoom(uint64_t* room, uint64_t* available)
@@ -845,10 +846,16 @@ const char* DeviceStateName(D3D12_DRED_DEVICE_STATE s)
     }
 }
 
+// w as UTF-8, cut when it is too long: Windows then fills out without an end mark and returns 0
+void Utf8Cut(const wchar_t* w, char* out, int size)
+{
+    memset(out, 0, static_cast<size_t>(size));
+    if (!WideCharToMultiByte(CP_UTF8, 0, w, -1, out, size, nullptr, nullptr)) out[size - 1] = 0;
+}
 void Narrow(const wchar_t* w, const char* a, char* out, int size)
 {
     out[0] = 0;
-    if (w && *w) WideCharToMultiByte(CP_UTF8, 0, w, -1, out, size, nullptr, nullptr);
+    if (w && *w) Utf8Cut(w, out, size);
     else if (a && *a) strncpy_s(out, size, a, _TRUNCATE);
     else strcpy_s(out, size, "?");
 }
@@ -889,8 +896,7 @@ const char* OpName(D3D12_AUTO_BREADCRUMB_OP op)
     case D3D12_AUTO_BREADCRUMB_OP_DISPATCHRAYS: return "dispatch rays";
     case D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH: return "dispatch mesh";
     case D3D12_AUTO_BREADCRUMB_OP_WRITEBUFFERIMMEDIATE: return "write immediate";
-    case D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST: return "list start";
-    default: return "op";
+    default: return static_cast<int>(op) == kAutoBreadcrumbOpBeginCommandList ? "list start" : "op";
     }
 }
 
@@ -919,7 +925,7 @@ void DescribeOps(const D3D12_AUTO_BREADCRUMB_NODE1* n, UINT from, UINT to, int c
     int shown = 0;
     for (UINT i = from; i < to && i < n->BreadcrumbCount && shown < count; ++i) {
         const D3D12_AUTO_BREADCRUMB_OP op = n->pCommandHistory[i];
-        if (op == D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST) continue;
+        if (op == static_cast<D3D12_AUTO_BREADCRUMB_OP>(kAutoBreadcrumbOpBeginCommandList)) continue;
         if (shown++) Append(out, size, len, ", ");
         Append(out, size, len, OpName(op));
         if (op == D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT || op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER) {
@@ -1248,10 +1254,15 @@ void SnapshotKeys()
         for (const wchar_t* e = section; e < section + n && *e; e += wcslen(e) + 1) {
             if (*e == L';' || *e == L'#') continue;
             char kv[160];
-            WideCharToMultiByte(CP_UTF8, 0, e, -1, kv, sizeof kv, nullptr, nullptr);
+            Utf8Cut(e, kv, sizeof kv);
             Append(out, sizeof g_keys[0], len, " ");
             Append(out, sizeof g_keys[0], len, kv);
         }
+    }
+    static char custom[4096];  // the player's OblivionPerfFixCustom.ini overrides, which win over the keys above
+    if (CustomIniKeysText(custom, sizeof custom)) {
+        Append(out, sizeof g_keys[0], len, " | [OblivionPerfFixCustom.ini wins] ");
+        Append(out, sizeof g_keys[0], len, custom);
     }
     g_keysSeq.fetch_add(1);
 }
@@ -1404,6 +1415,7 @@ bool InstallGpuCrashReport()
 void UpdateMemory(const Config& cfg, MemoryRelief* relief)
 {
     OpenAdapter();
+    GameDeviceTick();
     DetectGpuMemoryKind(cfg.sharedMemoryGpu);
     Sample s = TakeSample();
     {
@@ -1587,26 +1599,36 @@ void GpuReportHistoryLines() { LogHistory(GetTickCount64()); }
 void GpuReportKeyLines() { LogKeys(); }
 void GpuReportContextLines() { LogCrashContext(GetTickCount64()); }
 
-// The game's device (D3D12CreateDevice on its adapter returns it, AddRef'd) and its removed reason; DRED when removed. Runs on
-// HangReport's helper thread (a stuck driver call blocks only that thread). False: the adapter or the device is not known.
+// The game's own device (GameDevice(): from its renderer) and its removed reason; DRED when removed. Runs on HangReport's helper
+// thread. Never makes a device: a second one, destroyed here while pipelines compiled, turned a slow load into an endless one
+// (S-160, #125). On a healthy device the question reads a flag and asks the Windows kernel once; no lock of the process, no call
+// into the graphics driver (two versions of D3D12Core read as files, not the reporter's). False: the device is not known.
 bool GpuReportDeviceState()
 {
-    if (!g_adapter) return false;
-    HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
-    auto create = d3d12 ? reinterpret_cast<PFN_D3D12_CREATE_DEVICE>(GetProcAddress(d3d12, "D3D12CreateDevice")) : nullptr;
-    ID3D12Device* d = nullptr;
-    if (!create || FAILED(create(g_adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d))) || !d) return false;
-    const ULONG refs = d->AddRef();
-    d->Release();
-    if (refs <= 2) {  // only our reference: a new device, not the game's
-        d->Release();
-        return false;
-    }
+    ID3D12Device* const d = GameDevice();
+    if (!d) return false;
     const HRESULT reason = d->GetDeviceRemovedReason();
     if (reason == S_OK) Log("[gpucrash] the game's D3D12 device is not removed (GetDeviceRemovedReason S_OK)");
     else if (!LogDredGuarded(d)) Log("[gpucrash] the game's D3D12 device is removed (0x%08X); reading DRED faulted", static_cast<uint32_t>(reason));
-    d->Release();
     return true;
+}
+
+// Self-test: a made-up adapter as the game's (code that would hand it to D3D12CreateDevice then does); the one before is returned.
+void* GameAdapterTestSet(void* dxgiAdapter3)
+{
+    IDXGIAdapter3* const before = g_adapter;
+    g_adapter = static_cast<IDXGIAdapter3*>(dxgiAdapter3);
+    return before;
+}
+// Self-test: the start-up check (GameAdapterTestSet, GameDeviceTestSet). Returns the kind it settled on.
+GpuMemoryKind GpuMemoryKindTestDetect()
+{
+    const int kind = g_gpuKind.load();
+    g_gpuKind = static_cast<int>(GpuMemoryKind::Pending);
+    DetectGpuMemoryKind(2);
+    const GpuMemoryKind got = GameGpuMemoryKind();
+    g_gpuKind = kind;
+    return got;
 }
 
 }  // namespace opf

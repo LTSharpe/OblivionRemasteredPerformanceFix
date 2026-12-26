@@ -1711,6 +1711,18 @@ void HudTick()
 
 }  // namespace
 
+// The one call in SpawnObject's exec function and, in *target, the game's function behind it (CharPageAhead may have put itself into
+// that call: char_page_sites.cpp); nullptr = not found
+uint8_t* SpawnObjectCallSite(uint8_t** target)
+{
+    uint8_t* const exec = FindNativeByName("SpawnObject", kSpawnObjectExec);
+    if (!exec) return nullptr;
+    uint8_t* const fn = SpawnObjectBehind(RipTarget(exec + kSpawnObjectCall, 1, 5));
+    if (!fn || !Game().text.Contains(fn) || !MentionsNewObject(fn)) return nullptr;
+    *target = fn;
+    return exec + kSpawnObjectCall;
+}
+
 // The padding on each side (Slate units) that leaves a centred box of `aspect` (width / height; 0 = Wide) in a viewport
 // of `w` x `h` pixels at Slate scale `scale`; 0 when the box would be as wide as the screen or wider; -1 when the
 // viewport is unknown.
@@ -1830,9 +1842,8 @@ bool FindHdrMenu(HdrMenuInfoOut* out)
         if (RipTarget(writer + kSaveWriterSlotAt, 2, 6) != slot + 8 || !game.data.Contains(slot))
             return Fail("the settings save's slot name differs");
         // UGameplayStatics::SpawnObject (by its registered name): NewObject for the HDR table
-        uint8_t* const spawnExec = FindNativeByName("SpawnObject", kSpawnObjectExec);
-        uint8_t* const spawn = spawnExec ? RipTarget(spawnExec + kSpawnObjectCall, 1, 5) : nullptr;
-        if (!spawn || !game.text.Contains(spawn) || !MentionsNewObject(spawn)) return Fail("UGameplayStatics::SpawnObject not found");
+        uint8_t* spawn = nullptr;
+        if (!SpawnObjectCallSite(&spawn)) return Fail("UGameplayStatics::SpawnObject not found");
         s.addOrUpdate = reinterpret_cast<AddOrUpdateFn>(addOrUpdate);
         s.saveWriter = reinterpret_cast<SaveWriterFn>(writer);
         s.saveSlot = reinterpret_cast<const FStr*>(slot);

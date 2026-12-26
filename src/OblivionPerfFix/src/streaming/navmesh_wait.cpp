@@ -92,10 +92,17 @@ bool FindNavmeshBuildNoBusyWait()
 
 void SetNavmeshBuildNoBusyWait(bool enabled)
 {
-    if (!g_site || g_on.load() == enabled) return;
+    static std::atomic<int> refused{0};  // writes refused in a row: kLiveWriteTries, not one every second for ever
+    if (!g_site) return;
+    if (g_on.load() == enabled) {
+        refused = 0;
+        return;
+    }
+    if (refused.load() >= kLiveWriteTries) return;
     // One byte of an immediate, written only by this function (atomic for the code that runs it on the game thread).
     const uint8_t v = enabled ? kDoNotRunInsideBusyWait : 0;
     if (!WriteCode(g_site, std::span<const uint8_t>(&v, 1))) {
+        ++refused;
         Log("[navmesh] VirtualProtect failed: NavmeshBuildNoBusyWait not switched");
         return;
     }

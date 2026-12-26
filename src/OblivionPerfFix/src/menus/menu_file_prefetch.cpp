@@ -39,6 +39,7 @@ constexpr size_t kMaxFiles = 4096;
 constexpr uint64_t kMaxFile = 16ull << 20, kMaxTotal = 64ull << 20;
 constexpr int kMaxDepth = 16;
 
+std::wstring g_menuShown;  // g_menuDir for the log, without the folder the game is in
 std::wstring g_menuDir;  // ...\Content\Dev\ObvData\Data\Menus (no trailing separator)
 
 double QpcMs()
@@ -110,7 +111,7 @@ DWORD WINAPI PrefetchThread(void*)
     MenuFilePrefetchResult r{};
     MenuFilePrefetchRun(g_menuDir, &r);
     if (r.files == 0) {
-        Log("[menuprefetch] MenuFilePrefetch: no menu file found under %ls, nothing read", g_menuDir.c_str());
+        Log("[menuprefetch] MenuFilePrefetch: no menu file found under %ls, nothing read", g_menuShown.c_str());
         return 0;
     }
     Log("[menuprefetch] MenuFilePrefetch: %d menu files read (%llu KB) in %.1f ms, slowest %.2f ms (%ls); process age %.1f -> %.1f s",
@@ -174,9 +175,10 @@ void StartMenuFilePrefetch(int key)
         Log("[menuprefetch] MenuFilePrefetch not started: the exe is not in <project>\\Binaries\\Win64");
         return;
     }
+    g_menuShown = InsideGameFolder(std::wstring(exe, n), g_menuDir);
     if (HANDLE t = CreateThread(nullptr, 0, PrefetchThread, nullptr, 0, nullptr)) {
         CloseHandle(t);
-        Log("[menuprefetch] MenuFilePrefetch: reading the menu files under %ls once (low priority thread)", g_menuDir.c_str());
+        Log("[menuprefetch] MenuFilePrefetch: reading the menu files under %ls once (low priority thread)", g_menuShown.c_str());
     } else {
         Log("[menuprefetch] MenuFilePrefetch not started: no thread (error %lu)", GetLastError());
     }

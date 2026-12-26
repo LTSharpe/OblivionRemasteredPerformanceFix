@@ -15,6 +15,9 @@
 #include <cwchar>
 #include <vector>
 
+#include <initguid.h>  // defines the names of the next header here
+#include <devguid.h>   // GUID_DEVCLASS_MONITOR
+
 namespace opf {
 namespace {
 
@@ -113,8 +116,7 @@ void SampleMonitorRegistry(std::vector<uint8_t>& o)
     o.clear();
     const RegApis& a = g_testApis.ok ? g_testApis : Apis();
     if (!a.ok) return;
-    static const GUID kMonitorClass = {0x4d36e96e, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
-    const HDEVINFO di = a.classDevs(&kMonitorClass, nullptr, nullptr, DIGCF_PRESENT, nullptr, nullptr, nullptr);
+    const HDEVINFO di = a.classDevs(&GUID_DEVCLASS_MONITOR, nullptr, nullptr, DIGCF_PRESENT, nullptr, nullptr, nullptr);
     if (!di || di == INVALID_HANDLE_VALUE) return;
     bool complete = false;
     for (DWORD idx = 0; idx < 64 && o.size() <= kMaxBytes; ++idx) {

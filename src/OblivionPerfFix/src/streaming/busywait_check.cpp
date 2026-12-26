@@ -89,10 +89,17 @@ bool FindBusyWaitFlagCheck()
 
 void SetBusyWaitFlagCheck(bool enabled)
 {
-    if (!g_count || g_on.load() == enabled) return;
+    static std::atomic<int> refused{0};  // writes refused in a row: kLiveWriteTries, not one every second for ever
+    if (!g_count) return;
+    if (g_on.load() == enabled) {
+        refused = 0;
+        return;
+    }
+    if (refused.load() >= kLiveWriteTries) return;
     const uint8_t v = enabled ? 0x81 : 0x85;  // jno (always taken after TEST) / jne
     for (size_t i = 0; i < g_count; ++i) {
         if (!WriteCode(g_sites[i], std::span<const uint8_t>(&v, 1))) {
+            ++refused;
             Log("[busywait] VirtualProtect failed at site %zu: BusyWaitFlagCheck left as it was", i);
             // put back what was written so all sites agree
             const uint8_t old = enabled ? 0x85 : 0x81;

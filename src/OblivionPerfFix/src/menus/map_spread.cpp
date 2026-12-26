@@ -42,6 +42,7 @@
 // ProcessEvent slot is now checked to hold ProcessEvent before it is written (M-S2).
 #include "common.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -50,6 +51,7 @@
 #include <initializer_list>
 #include <intrin.h>
 #include <utility>
+#include <vector>
 
 namespace opf {
 namespace {
@@ -339,11 +341,73 @@ void LaterDrop(uint64_t* why);
 bool LaterFor(const uint8_t* self) { return g_later.on && g_later.p.self == self; }
 bool LaterPass(uint8_t* self, int id, int mode);  // L2, below
 
+
+// ---- MapShownListParts (worker mapicons, 2026-12-25; S-051): the shown world map's markers in parts when they have to be made ----
+// A marker with no kept icon (MapIconKeep) and no spare (MapIconAhead) costs ~0.4 ms, and the list of the map ON screen was always built in
+// one frame: 362 markers, 176 ms (run join0). With [Fixes] MapShownListParts 1 such a list (the world map's, more than kShownMissing
+// markers not ready) is built in parts: the first in the frame it would have been built in (kShownFirstUs, at least one step), then one at
+// each frame end until all are there (kShownPartMs at least, up to kShownMaxMs when the frame has room). Order: the player's own markers, then
+// by distance from the player, on whom the map opens (what the first picture shows; without a player marker: the list's order).
+// NOT the same picture as in stock for those frames (far markers appear a little later), and for that one opening two overlapping
+// markers of the same level can lie the other way round (the canvas draws them in the order they were added). So: default 0.
+// What may run on the map while markers are missing (everything else gets the rest at once, as MapHiddenListLater's waiting list):
+//   - the hover finder: markers of the rest within reach of the cursor are built before it runs (kShownNear on top of its own reach);
+//   - the audited readers (GetPlayerPosition: the player's marker is in the first part; IsIconInLeftHalfOfView: asks about one icon), and
+//     HandleMouseMove, SetMapZoom and the position request, which read no icon (see OnceQuietId, MapPopupSpreadMouseQuiet (c), LaterPass;
+//     the event OnZoomChanged that a zoom sends has a body nobody has read, so a player's zoom still gets the rest at once);
+//   - a size pass (UpdateIconsSizeSmoothly): runs on the icons that are there; it runs again after every part with the zoom it had last;
+//   - the quiet and pointer events, and the hover event with an icon: OnIconHovered changes that icon's slot and shows its own popup
+//     (read in the icon class's Blueprint code).
+// A clear drops the rest; the icons there are kept for the list that follows (MapIconKeepInOpen), whose first part then holds every marker
+// that was on the map (told by type and place, ShownHad), also those made early at the cursor: none that was shown goes away. A close
+// before all are there: MapIconAhead makes the missing number as spares in calm frames, for the next opening (AheadTopUpBegin).
+// The local map's list (about 30 markers, laid out against its capture cameras) is never split. Nor is any list of a map that is not the
+// game's own (ShownStock: the print of the map pages, their maps and marker classes, MapOpenSplitMapStock): the quiet events are known by
+// name only, and a map mod's own body may walk all markers.
+struct Shown {
+    bool on = false;
+    Pending p{};           // the entries in the order they are built (our copy)
+    int32_t index = -1, serial = 0;
+    int done = 0;
+    bool fresh = false;    // the first part was built in this frame: the next comes one frame end later
+    int frames = 0;        // frame ends that built a part
+    double longestMs = 0;  // the longest of those parts
+    double sizeMs = 0, sizeMaxMs = 0;  // the size pass after a part: the last one's time, the longest
+} g_shown;
+struct ShownHad {  // a clear took a list of which only a part was there: that part's markers
+    struct At {
+        uint8_t place[16], type;
+    };
+    const uint8_t* self = nullptr;
+    std::vector<At> at;
+} g_shownHad;
+struct ShownStats {
+    uint64_t lists, entries, steps, frames, finished, atCursor, needed, dropped, gone, notStock;
+} g_ss{};
+std::atomic<int> g_shownKey{0};
+constexpr int kShownMissing = 16;       // so many markers to be made anew still go in one frame (~6 ms)
+constexpr int kShownStep = 8;           // markers per call of the game's loop
+constexpr uint64_t kShownFirstUs = 8000;
+constexpr double kShownPartMs = 4, kShownMaxMs = 10;
+constexpr double kShownNear = 64;       // the finder compares half an icon's size, which a marker not made yet does not have
+uint64_t g_shownFirstUs = kShownFirstUs;  // self-test: 0 = one step
+bool g_testShownStep = false;             // self-test: one step per frame end
+bool g_shownPart = false;                 // ShownBuild is building a part that is not the first
+double g_shownLastMs = 0;                 // what the last frame end's part cost (it is in the next frame's busy time)
+bool ShownFor(const uint8_t* self) { return g_shown.on && g_shown.p.self == self; }
+bool ShownTake(Pending& p);               // true: its first part is built, the rest waits
+void ShownRest(int why);                  // the whole rest now
+void ShownDrop(uint64_t* why);
+bool ShownIdOk(int id);                   // a native that may run on the map while markers are missing (2: after ShownNear)
+bool ShownNeeds(uint8_t* self, int id, int mode);
+bool ShownEventOk(uint8_t kind, const void* self, const void* fn);
+
 void MarkBuilt(uint8_t* self, uint8_t flag);  // reuse (bit 4): this widget's icons were just built by a list (with this flag)
 void RunKept(Pending& p, int from = 0, bool more = false);
 void MarkPart(uint8_t* self);
-// Run kept work i in stock order: the list, then the recorded size pass with the inputs it had then.
-void Flush(int i)
+// Run kept work i in stock order: the list, then the recorded size pass with the inputs it had then. parts: nothing that needs every
+// marker follows, so MapShownListParts may build a part only.
+void Flush(int i, bool parts = false)
 {
     Pending p = TakePend(i);
     if (p.carried && !CarryAlive(p)) {  // the map went away in between (a world teardown): nothing to build the icons in
@@ -355,7 +419,34 @@ void Flush(int i)
         ++g_carry.early;
         if (!g_carry.earlyWhy) g_carry.earlyWhy = kWhyWork;
     }
+    if (parts && ShownTake(p)) return;
     RunKept(p);
+}
+// the recorded size pass, with the zoom it was called with; the zoom of now back after it
+void RunSize(const Pending& p)
+{
+    float* const z[3] = {reinterpret_cast<float*>(p.self + kOffZoom), reinterpret_cast<float*>(p.self + kOffZoomMin),
+                         reinterpret_cast<float*>(p.self + kOffZoomMax)};
+    float now[3];
+    bool changed = false;
+    for (int k = 0; k < 3; ++k) {
+        now[k] = *z[k];
+        changed |= memcmp(&now[k], &p.zoom[k], 4) != 0;
+    }
+    if (changed) {
+        ++g_st.sizeZoomRestored;
+        for (int k = 0; k < 3; ++k) *z[k] = p.zoom[k];
+    }
+    g_origSize(p.self);
+    if (changed)
+        for (int k = 0; k < 3; ++k) *z[k] = now[k];
+}
+void NoteSize(Pending& p)  // the size pass of now, to be run (again) after the list
+{
+    p.size = true;
+    memcpy(&p.zoom[0], p.self + kOffZoom, 4);
+    memcpy(&p.zoom[1], p.self + kOffZoomMin, 4);
+    memcpy(&p.zoom[2], p.self + kOffZoomMax, 4);
 }
 // from / more: MapHiddenListLater's parts: the entries from `from` to p.list.num - 1; more = the rest comes later (no size pass yet, the
 // entries stay the caller's)
@@ -369,23 +460,7 @@ void RunKept(Pending& p, int from, bool more)
     } else {
         g_origLoop(p.self, &p.list, p.flag);
     }
-    if (p.size && !more) {
-        float* const z[3] = {reinterpret_cast<float*>(p.self + kOffZoom), reinterpret_cast<float*>(p.self + kOffZoomMin),
-                             reinterpret_cast<float*>(p.self + kOffZoomMax)};
-        float now[3];
-        bool changed = false;
-        for (int k = 0; k < 3; ++k) {
-            now[k] = *z[k];
-            changed |= memcmp(&now[k], &p.zoom[k], 4) != 0;
-        }
-        if (changed) {
-            ++g_st.sizeZoomRestored;
-            for (int k = 0; k < 3; ++k) *z[k] = p.zoom[k];
-        }
-        g_origSize(p.self);
-        if (changed)
-            for (int k = 0; k < 3; ++k) *z[k] = now[k];
-    }
+    if (p.size && !more) RunSize(p);
     const uint64_t us = NowUs() - t0;
     g_st.flushUs += us;
     ++g_st.flushed;
@@ -398,9 +473,9 @@ void RunKept(Pending& p, int from, bool more)
     else DestroyList(p.list);
     --g_inFlush;
 }
-void FlushAll()
+void FlushAll(bool parts = false)
 {
-    while (g_numPend) Flush(0);
+    while (g_numPend) Flush(0, parts);
 }
 
 // ---- reuse (bit 4) state ----
@@ -492,7 +567,7 @@ void MarkPart(uint8_t* self) { Ws(self, true)->clean = false; }
 struct LocalOnceStats {
     uint64_t waited, reused, movedOther;
 } g_lo{};
-void FlushSeen(const uint8_t* self, int why);  // below
+void FlushSeen(const uint8_t* self, int why, bool parts);  // below
 uint64_t (*g_testPlace)() = nullptr;  // self-test
 bool MapWidgetId(int id) { return (id >= 2 && id <= 10) || (id >= 100 && id < g_mapIdEnd); }
 void MarkBuilt(uint8_t* self, uint8_t flag)
@@ -529,7 +604,7 @@ bool OnceQuietId(int id)
 }
 bool Outstanding()
 {
-    if (g_numPend || g_later.on) return true;
+    if (g_numPend || g_later.on || g_shown.on) return true;
     for (int i = 0; i < g_numWs; ++i)
         if (g_ws[i].clearPending) return true;
     return false;
@@ -537,6 +612,7 @@ bool Outstanding()
 void DrainAll()
 {
     RunHeldClears();
+    ShownRest(kWhySafety);
     FlushAll();
     LaterBuild(&g_ls.needed);
 }
@@ -560,6 +636,34 @@ struct HitFns {
 } g_hit;
 constexpr uint32_t kOffMapSize = 0x570, kOffCursorRadius = 0x528, kOffCursorSlot = 0x620;
 void LargestKeptIcon(float* w, float* h);  // MapIconKeep: the kept icons' largest cached size (0 when none)
+// The finder's reach around the cursor in map space; false = the map has no cursor slot. The callers guard against faults.
+struct CursorReach {
+    double x, y, tx, ty;
+    float zoom, radius, w, h;
+};
+bool CursorReachOf(const uint8_t* self, CursorReach* r)
+{
+    const void* const slot = *reinterpret_cast<const void* const*>(self + kOffCursorSlot);
+    if (!slot) return false;
+    double pos[2] = {}, cur[2] = {};
+    g_hit.slotPosition(slot, pos);
+    g_hit.toMap(self, cur, pos);
+    memcpy(&r->zoom, self + kOffZoom, 4);
+    memcpy(&r->radius, self + kOffCursorRadius, 4);
+    LargestKeptIcon(&r->w, &r->h);
+    r->x = cur[0], r->y = cur[1];
+    r->tx = r->w * 0.5 + r->radius + 1.0, r->ty = r->h * 0.5 + r->radius + 1.0;  // + 1: the anchor's round trip through the map size
+    return true;
+}
+// Is this marker out of the finder's reach? (not a number: no)
+bool OutOfReach(const CursorReach& r, const uint8_t* e, double more)
+{
+    if (e[0x30] >= 13 && e[0x30] <= 15) return true;  // the player, ... : the finder skips these types
+    double at[2];
+    memcpy(at, e, 16);
+    const double dx = r.x - at[0] * r.zoom, dy = r.y - at[1] * r.zoom, tx = r.tx + more, ty = r.ty + more;
+    return dx > tx || dx < -tx || dy > ty || dy < -ty;
+}
 bool CarryFinderMisses(const uint8_t* self)
 {
     const int i = FindPend(self);
@@ -568,26 +672,11 @@ bool CarryFinderMisses(const uint8_t* self)
     if (p.flag != 0 || !g_hit.cachedGeometry) return false;
     __try {
         if (*reinterpret_cast<const void* const*>(self + kOffHover) || IconCount(self) != 0) return false;
-        const void* const slot = *reinterpret_cast<const void* const*>(self + kOffCursorSlot);
-        if (!slot) return false;
-        double pos[2] = {}, cur[2] = {};
-        g_hit.slotPosition(slot, pos);
-        g_hit.toMap(self, cur, pos);
-        float zoom, radius, w = 0, h = 0;
-        memcpy(&zoom, self + kOffZoom, 4);
-        memcpy(&radius, self + kOffCursorRadius, 4);
-        LargestKeptIcon(&w, &h);
-        const double tx = w * 0.5 + radius + 1.0, ty = h * 0.5 + radius + 1.0;  // + 1: the anchor's round trip through the map size
-        for (int k = 0; k < p.list.num; ++k) {
-            const uint8_t* const e = p.list.data + static_cast<size_t>(k) * 0x50;
-            if (e[0x30] >= 13 && e[0x30] <= 15) continue;  // the player, ... : the finder skips these types
-            double at[2];
-            memcpy(at, e, 16);
-            const double dx = cur[0] - at[0] * zoom, dy = cur[1] - at[1] * zoom;
-            const bool miss = dx > tx || dx < -tx || dy > ty || dy < -ty;
-            if (!miss) return false;  // near (or not a number)
-        }
-        MS_EV("carry: finder let through, cursor %.1f %.1f, radius %.1f, icon %.1f x %.1f", cur[0], cur[1], radius, w, h);
+        CursorReach r{};
+        if (!CursorReachOf(self, &r)) return false;
+        for (int k = 0; k < p.list.num; ++k)
+            if (!OutOfReach(r, p.list.data + static_cast<size_t>(k) * 0x50, 0)) return false;  // near (or not a number)
+        MS_EV("carry: finder let through, cursor %.1f %.1f, radius %.1f, icon %.1f x %.1f", r.x, r.y, r.radius, r.w, r.h);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -608,12 +697,16 @@ void PreCall(uint8_t* self, int id, uint8_t* a2)
     if (id == g_idClearThunk || id == g_idIconsThunk || id == g_idSizeThunk) return;  // the hooks below decide
     if (g_later.on && (LaterFor(self) || !(mode & 16) || !MapWidgetId(id)) && !LaterPass(self, id, mode))
         LaterBuild(&g_ls.needed);  // MapHiddenListLater (+ 4: two natives may pass, LaterPass)
+    if (g_shown.on && ShownNeeds(self, id, mode)) ShownRest(id);  // MapShownListParts
     if ((mode & 16) && MapWidgetId(id)) {  // maponce: a native of one map widget, called on it (rcx = that widget)
         // Kept lists are built first (the native sees the built icons, as stock), and only then is the call recorded: Flush's
         // MarkBuilt marks a widget clean, which would forget a call on a widget whose own list was pending (review maponcerev S2-1)
         if (g_numPend) {
             if (g_carry.on && id == 2 && CarryFinderMisses(self)) ++g_carry.readers;  // MapOpenSplitIcons
-            else FlushSeen(self, id);
+            else {
+                FlushSeen(self, id, ShownIdOk(id));
+                if (g_shown.on && ShownNeeds(self, id, mode)) ShownRest(id);  // the finder: the markers at the cursor
+            }
         }
         WState* const w = Ws(self, false);
         const bool mouse = id == g_idMouseMove && MouseQuietOn();  // MapPopupSpreadMouseQuiet (c): HandleMouseMove
@@ -637,7 +730,7 @@ void PreCall(uint8_t* self, int id, uint8_t* a2)
 
 // A call or event on map widget self: the kept lists are built first. With MapLocalListOnce the local map's list waits on while the call is
 // on the other map widget.
-void FlushSeen(const uint8_t* self, int why)
+void FlushSeen(const uint8_t* self, int why, bool parts)
 {
     for (int i = 0; i < g_numPend;) {
         if (LocalOnce(1) && g_pend[i].flag == 1 && g_pend[i].self != self) {
@@ -645,7 +738,7 @@ void FlushSeen(const uint8_t* self, int why)
             ++i;
         } else {
             CarryNeeded(why);
-            Flush(i);  // takes it out
+            Flush(i, parts || g_pend[i].self != self);  // takes it out
         }
     }
 }
@@ -1045,9 +1138,11 @@ void PeHook(void* self, void* fn, void* params)
         uint8_t kind = k < 64 ? g_peKind[k] : KindOf(fn);
         if (k < 64 && (kind == 5 || kind == 6) && !MouseKindStill(fn, kind)) kind = g_peKind[k] = 0;  // S3-6
         if (!g_inFlush && kind != 1 && LaterFor(static_cast<uint8_t*>(self))) LaterBuild(&g_ls.needed);  // MapHiddenListLater
+        const bool partsOk = ShownEventOk(kind, self, fn);  // MapShownListParts: markers may be missing during this event
+        if (!g_inFlush && kind != 1 && !partsOk && ShownFor(static_cast<uint8_t*>(self))) ShownRest(kWhyEvent + kind);
         if (g_numPend && !g_inFlush && kind != 1) {  // built first, then recorded (S2-1: Flush marks clean)
             if (CarryEventOk(kind, self, fn, params)) ++g_carry.readers;  // MapOpenSplitIcons
-            else FlushSeen(static_cast<uint8_t*>(self), kWhyEvent + kind);
+            else FlushSeen(static_cast<uint8_t*>(self), kWhyEvent + kind, partsOk);
         }
         bool hoverEv = kind == 3;
         if (!g_inFlush && (kind == 0 || kind >= 3)) {
@@ -1351,7 +1446,6 @@ bool g_keepReady = false;
 // the FName pool for the class / property / function names the key looks up (found on the monitor thread by SetMapIconKeep;
 // the key waits for it)
 std::atomic<const uint8_t*> g_kpool{nullptr};
-int g_kpoolTries = 0;
 // an object's (or FField's, at its address - 8) FName text at +0x18 ("map_popup", "/Engine/Transient"); "" if not readable
 void KName(const void* obj, char* out, size_t size)
 {
@@ -2550,6 +2644,7 @@ void LaterStep(bool frameEnd)
     const int key = g_laterKey.load(std::memory_order_relaxed);
     if (!key) return LaterBuild(&g_ls.needed);
     if ((key & 3) == 2 || g_frame - g_later.at < kLaterMin || g_lastBusyMs < 0) return;  // 2: lab, see above (+ 4: L2)
+    if (g_shown.on) return;  // MapShownListParts: the map on screen first
     int32_t named = 0, mode = 0;
     if (g_testBusyMs < 0 && ReadMenuFreeze(&named, &mode) && mode == 1) return;  // a loading screen: the map is about to go
     if ((g_testPageUs >= 0 ? g_testPageUs : static_cast<int64_t>(MenuPageAheadEndUs())) > 1000) ++g_ls.pageBuild;  // a spare page was made just now
@@ -2560,6 +2655,261 @@ void LaterStep(bool frameEnd)
         if (g_lastBusyMs + LaterEstimate(n) > kLaterRoomMs) ++g_ls.noRoom;
         else LaterBuild(&g_ls.calm, n < left ? n : 0);
     }
+}
+
+// ---- MapShownListParts (see Shown) ----
+const char* AheadCurrent();
+bool ShownAlive()
+{
+    KItem* const it = KItemAt(g_shown.index);
+    return it && it->object == g_shown.p.self && SameSerial(it, g_shown.serial) && !(it->flags & kBadItem);
+}
+void ShownDrop(uint64_t* why)
+{
+    if (!g_shown.on) return;
+    ++*why;
+    Pending p = g_shown.p;
+    g_shown = Shown{};
+    DestroyList(p.list);
+}
+// markers of a world list that no kept icon and no spare is there for
+int ShownMissing(int total)
+{
+    int ready = g_testReady;
+    if (ready < 0) {
+        ready = AheadLeft() > 0 && !AheadCurrent() ? AheadLeft() : 0;
+        if (!g_dropSlices)
+            for (int i = 0; i < g_numKept; ++i) ready += g_kept[i].flag == 0;
+    }
+    return total - ready;
+}
+ShownHad ShownThere()  // the markers of the waiting list that are on the map
+{
+    ShownHad h;
+    h.self = g_shown.p.self;
+    h.at.resize(static_cast<size_t>(g_shown.done));
+    for (size_t i = 0; i < h.at.size(); ++i) {
+        const uint8_t* const e = g_shown.p.list.data + i * 0x50;
+        memcpy(h.at[i].place, e, 16);
+        h.at[i].type = e[0x30];
+    }
+    return h;
+}
+// The order the entries are built in: the player's own markers (types 13 to 15), then those that were on the map before a clear (had), then
+// the others; in each group by distance from the player, equal ones as in the list. Returns how many the first part must hold (0: any).
+int ShownOrder(TArr& a, const ShownHad* had)
+{
+    struct Key {
+        int group;
+        double far2;
+        int at;
+    };
+    const size_t n = static_cast<size_t>(a.num);
+    double c[2] = {}, at[2];
+    bool player = false;
+    for (size_t i = 0; i < n && !player; ++i)
+        if (a.data[i * 0x50 + 0x30] == 14) memcpy(c, a.data + i * 0x50, 16), player = true;
+    std::vector<Key> k(n);
+    int must = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t* const e = a.data + i * 0x50;
+        memcpy(at, e, 16);
+        const double d = player ? (at[0] - c[0]) * (at[0] - c[0]) + (at[1] - c[1]) * (at[1] - c[1]) : 0;
+        const bool own = e[0x30] >= 13 && e[0x30] <= 15;
+        const bool was = !own && had && std::any_of(had->at.begin(), had->at.end(), [&](const ShownHad::At& h) { return h.type == e[0x30] && !memcmp(h.place, e, 16); });
+        must += had && (own || was);
+        k[i] = Key{own ? 0 : was ? 1 : 2, d >= 0 && d < 1e300 ? d : 1e300, static_cast<int>(i)};  // (not a number: last)
+    }
+    std::stable_sort(k.begin(), k.end(), [](const Key& x, const Key& y) { return x.group != y.group ? x.group < y.group : x.far2 < y.far2; });
+    const std::vector<uint8_t> was(a.data, a.data + n * 0x50);  // moved as bytes, as the engine moves its array elements
+    for (size_t i = 0; i < n; ++i) memcpy(a.data + i * 0x50, was.data() + static_cast<size_t>(k[i].at) * 0x50, 0x50);
+    return must;
+}
+// the next n entries (0 = all that are left); the size pass is the caller's unless these were the last
+void ShownBuild(int n)
+{
+    const int from = g_shown.done, total = g_shown.p.list.num;
+    if (n <= 0 || n > total - from) n = total - from;
+    const bool more = from + n < total;
+    Pending p = g_shown.p;
+    p.list.num = from + n;
+    const bool firstPart = g_shown.fresh;
+    const MapIconWork work = g_work;
+    if (more) g_shown.done += n;
+    else g_shown = Shown{};
+    ++g_ss.steps;
+    g_ss.entries += static_cast<uint64_t>(n);
+    g_listTotal = total;
+    g_listMore = more;
+    g_laterCalmBuild = g_shownPart = from > 0;
+    RunKept(p, from, more);
+    g_laterCalmBuild = g_shownPart = false;
+    g_listTotal = 0;
+    g_listMore = false;
+    if (!firstPart) g_work = work;             // only the first part is a part of the open (LaterBuild, review mapcoldrev S3-5)
+    else if (from) g_work.lists = work.lists;  // ... and one list
+    MarkPart(p.self);                          // its order is not the list's: a list like it is never taken for unchanged
+}
+void ShownSize()
+{
+    if (!g_shown.on || !g_shown.p.size) return;
+    const Pending p = g_shown.p;
+    const uint64_t t0 = NowUs();
+    ++g_inFlush;
+    RunSize(p);
+    --g_inFlush;
+    g_shown.sizeMs = (NowUs() - t0) / 1000.0;
+    if (g_shown.sizeMs > g_shown.sizeMaxMs) g_shown.sizeMaxMs = g_shown.sizeMs;
+}
+// Is the map self the game's own? Its page (the object up the outer chain that holds both map pages) is asked for the print MapOpenSplit
+// allows. No page found: no.
+int g_testShownStock = 1;  // self-test
+bool ShownStock(uint8_t* self)
+{
+    if (g_testAnyCaller) return g_testShownStock != 0;
+    void* o = PtrField(self, kObjOuter);
+    for (int d = 0; o && d < 8; ++d, o = PtrField(o, kObjOuter)) {
+        const int at = PropOff(o, "WorldMapPage", nullptr, true);
+        if (at < 0) continue;
+        void* const part = PtrField(o, at);
+        return part && PtrField(part, PropOff(part, "MapWidget", nullptr, true)) == self && MapOpenSplitMapStock(o, reinterpret_cast<void*>(g_fname));
+    }
+    return false;
+}
+bool ShownLog()
+{
+    static int logged = 0;
+    return logged++ < 12;
+}
+bool ShownTake(Pending& p)
+{
+    if (!g_shownKey.load(std::memory_order_relaxed) || g_shown.on || p.flag != 0 || !(EffMode() & 16) || !g_hit.cachedGeometry || !g_objArray)
+        return false;
+    const int total = p.list.num, missing = ShownMissing(total);
+    if (missing <= kShownMissing || IconCount(p.self) != 0 || HiddenPage(p.self) == 1) return false;
+    if (!ShownStock(p.self)) {
+        if (!g_ss.notStock++) Log("[mapspread] MapShownListParts: the map is not the one of the game version we know (a map or UI mod?): its markers are made at once, as with 0");
+        return false;
+    }
+    int32_t idx = -1;
+    KItem* const it = LiveItem(p.self, &idx);
+    if (!it) return false;
+    const int had = ShownOrder(p.list, g_shownHad.self == p.self ? &g_shownHad : nullptr);  // those on the map before the clear: they stay
+    g_shownHad = ShownHad{};
+    g_shown = Shown{};
+    g_shown.on = g_shown.fresh = true;
+    g_shown.p = p;
+    g_shown.index = idx;
+    g_shown.serial = it->serial;
+    ++g_ss.lists;
+    const uint64_t t0 = NowUs();
+    do ShownBuild(kShownStep);
+    while (g_shown.on && (g_shown.done < had || NowUs() - t0 < g_shownFirstUs));
+    const int now = g_shown.on ? g_shown.done : total;
+    ShownSize();
+    if (!g_shown.on) ++g_ss.finished;
+    if (ShownLog())
+        Log("[mapspread] MapShownListParts: %d markers on the map shown, %d not ready: the %d nearest the player made now, %.1f ms, the rest in parts", total,
+            missing, now, (NowUs() - t0) / 1000.0);
+    return true;
+}
+void ShownRest(int why)
+{
+    if (!g_shown.on) return;
+    if (!ShownAlive()) return ShownDrop(&g_ss.gone);
+    const int left = g_shown.p.list.num - g_shown.done, frames = g_shown.frames;
+    ++g_ss.needed;
+    g_laterBuiltAt = g_frame;
+    const uint64_t t0 = NowUs();
+    ShownBuild(0);
+    if (ShownLog())
+        Log("[mapspread] MapShownListParts: the last %d markers made at once, %.1f ms, after %d parts: %s needs them all", left, (NowUs() - t0) / 1000.0,
+            frames, MapPopupSpreadReaderName(why));
+}
+// Before the hover finder: the waiting markers within reach of the cursor. false = not known (then all of them).
+bool ShownNear()
+{
+    int m = 0;
+    __try {
+        CursorReach r{};
+        if (!CursorReachOf(g_shown.p.self, &r)) return false;
+        uint8_t* const d = g_shown.p.list.data;
+        uint8_t e[0x50];
+        for (int k = g_shown.done; k < g_shown.p.list.num; ++k) {
+            if (OutOfReach(r, d + static_cast<size_t>(k) * 0x50, kShownNear)) continue;
+            uint8_t* const to = d + static_cast<size_t>(g_shown.done + m) * 0x50;  // to the front of the rest, the others move up
+            memcpy(e, d + static_cast<size_t>(k) * 0x50, 0x50);
+            memmove(to + 0x50, to, static_cast<size_t>(k - g_shown.done - m) * 0x50);
+            memcpy(to, e, 0x50);
+            ++m;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    if (!m) return true;
+    g_ss.atCursor += static_cast<uint64_t>(m);
+    ShownBuild(m);
+    ShownSize();
+    return true;
+}
+bool ShownIdOk(int id)
+{
+    return id == 2 || id == 6 || id == 10 || (id >= 100 && (id == g_idMouseMove || id == g_idPlayerPos || id == g_idRequestPos || id == g_idSetZoom));
+}
+// Does this native need every marker? (one of the icon filter or of an icon: yes; of the page's other map: no)
+bool ShownNeeds(uint8_t* self, int id, int mode)
+{
+    if (!(mode & 16) || !MapWidgetId(id)) return true;
+    if (!ShownFor(self)) return false;
+    if (!ShownIdOk(id)) return true;
+    return id == 2 && (!ShownAlive() || !ShownNear());
+}
+bool ShownEventOk(uint8_t kind, const void* self, const void* fn)
+{
+    return (EffMode() & 16) && (kind == 2 || kind == 3 || kind == 5 || (kind == 6 && OwnClass(self, fn)));
+}
+// Frame end, after LaterStep(true) (g_lastBusyMs: the frame that has just ended): the next part. Always one step at least, so that the
+// map is complete after a bounded number of frames.
+void ShownStep()
+{
+    if (!g_shown.on || g_inFlush) return;
+    if (!ShownAlive()) return ShownDrop(&g_ss.gone);
+    if (!g_shownKey.load(std::memory_order_relaxed)) return ShownRest(kWhySafety);
+    if (g_shown.fresh) {
+        g_shown.fresh = false;
+        g_shownLastMs = 0;
+        return;
+    }
+    int32_t named = 0, mode = 0;
+    if (g_testBusyMs < 0 && ReadMenuFreeze(&named, &mode) && mode == 1) return;  // a loading screen: the map is about to go
+    // the size pass that follows the part takes its time off the part's (its last time: it grows with the markers there)
+    const double size = g_shown.p.size ? g_shown.sizeMs : 0;
+    double ms = g_lastBusyMs >= 0 ? kLaterRoomMs - (g_lastBusyMs - g_shownLastMs) - size : 0;
+    if (ms < kShownPartMs) ms = kShownPartMs;
+    if (ms > kShownMaxMs - size) ms = kShownMaxMs - size;
+    const int total = g_shown.p.list.num, frames = ++g_shown.frames;
+    double longest = g_shown.longestMs;
+    const double sizeMax = g_shown.sizeMaxMs;
+    ++g_ss.frames;
+    g_laterBuiltAt = g_frame;
+    const uint64_t t0 = NowUs();
+    double one = 0, all = 0;
+    do {
+        ShownBuild(kShownStep);
+        const double t = (NowUs() - t0) / 1000.0;
+        one = t - all, all = t;
+    } while (g_shown.on && !g_testShownStep && all + one <= ms);
+    ShownSize();
+    g_shownLastMs = (NowUs() - t0) / 1000.0;
+    if (g_shownLastMs > longest) longest = g_shownLastMs;
+    if (g_shown.on) {
+        g_shown.longestMs = longest;
+        return;
+    }
+    ++g_ss.finished;
+    if (ShownLog())
+        Log("[mapspread] MapShownListParts: all %d markers are on the map after %d parts, the longest %.1f ms (the size pass in it up to %.1f ms)", total, frames,
+            longest, sizeMax);
 }
 
 // ---- MapIconAhead (worker mapcold, 2026-12-15; S-051; design mapdesign L4) ----
@@ -2579,7 +2929,8 @@ void LaterStep(bool frameEnd)
 // new-icon fields must equal those the first spare had when it was made (a changed UI scale or setting): else all spares go.
 // The controller and the world must be the ones they were made for. All go: at the next loading screen (made again behind it),
 // after a loading screen that ended unseen (a fade to the game that is not the own one: an interior's freeze ends ~0.5 s before its fade,
-// so one more is expected then), when the settings were opened (MenuPrebuildLoad's count), with the key off. Nothing is
+// so one more is expected then), when a setting they could depend on was really changed (mapicondrop 2026-12-25, AheadSettings below;
+// before, every look at the settings page let them go, and Esc builds that page), with the key off. Nothing is
 // made before the session's first map open (no class, no player known). Nothing of the game's state changes: icons without
 // data that are in no tree and not shown.
 // Before the session's first map opening (mapfirst, 2026-12-15) there is no last list. Then the number comes from the old engine's own
@@ -2632,7 +2983,13 @@ struct Ahead {
     bool fadeOwed = false;   // the freeze ended before the screen's own fade: one more is still to come
     void* worldAtStart = nullptr;
     void *world = nullptr, *pc = nullptr;
-    uint32_t epoch = 0;
+    uint32_t epoch = 0;      // AheadSettings when they were made
+    uint64_t againUs = 0;    // != 0: a setting took them away; made again kAgainUs after the last change (AheadAgain)
+    uint32_t againEpoch = 0; // AheadSettings at that last change
+    bool refused = false;    // one could not be made (the class holds state, a fault, ...): none are tried again before the next loading screen
+    int topTotal = 0;        // != 0: the map closed before all of a list of so many markers was there (MapShownListParts; AheadTopUp)
+    int topUp = 0;           // != 0: so many spares are made for its next opening (known a frame end after the close)
+    uint64_t topLists = 0;   // map lists built in the session by that close
     VIcon tpl{};             // the new-icon fields of the first spare
     int n = 0;
     Kept sp[kMaxAhead]{};
@@ -2658,6 +3015,21 @@ bool RefLive(const ObjRef& r)
 }
 void* (*g_testPc)(void* lp) = nullptr;       // self-test: the controller of a local player (nullptr: the local player itself)
 void* (*g_testWorldOf)(void* pc) = nullptr;
+// The settings a spare could be out of date for. Every setting the menu applies runs a console command; char_page_sites.cpp counts those that
+// ran with another value than the last time and could touch a marker (a size of texts, the language, any name not known; not picture settings:
+// nothing of a marker that was never drawn depends on them, its Slate tree is laid out and painted anew each frame; not sound, camera,
+// mouse and pad, ...: SettingsCommandMattersToMarker). Looking at the settings changes nothing, so
+// nothing goes. Without that hook (another game version): every opening of the settings page, as before.
+// Kept markers (MapIconKeep) already live on through every change of a setting and come back by the same path (FinishHandOut).
+int64_t g_testSettings = -1;  // self-test: the count
+bool g_testSettingsReal = true;
+bool AheadSettingsReal() { return g_testSettings >= 0 ? g_testSettingsReal : SettingsChangeCounted(); }
+uint32_t AheadSettings()
+{
+    if (g_testSettings >= 0) return static_cast<uint32_t>(g_testSettings);
+    return SettingsChangeCounted() ? SettingsMarkerChangeCount() : MenuPrebuildSettingsEpoch();
+}
+const char* AheadSettingsWhy() { return AheadSettingsReal() ? "a setting was changed" : "the settings were opened"; }
 void* PcOf(void* lp) { return g_testPc ? g_testPc(lp) : PtrField(lp, PropOff(lp, "PlayerController", nullptr, true)); }
 void* WorldOf(void* pc)  // the outer chain up to the object of class World; not the seamless travel's transition map
 {
@@ -2849,6 +3221,74 @@ void AheadFinishLog(const char* how)
             g_ah.n, AheadWant(), how, static_cast<unsigned long long>(g_af.made), static_cast<unsigned long long>(g_af.steps), g_af.us / 1000.0);
 }
 double g_testFinishBusyMs = -1;  // self-test: the last frame's busy time
+// A changed setting took the spares away: C2 makes them again, by the same calls and in the same small steps, kAgainUs after the last
+// change. Only where C2 could have made them (bit 4, this screen's world is known, no map list built since: after one the kept icons
+// serve), and only while real changes are counted: with the settings page's openings alone, a change made on the open page would not show.
+constexpr uint64_t kAgainUs = 1000000;
+uint64_t g_againUs = kAgainUs;  // self-test: shorter
+// MapShownListParts: a map closed before all its markers were there keeps only those that were made (MapIconKeep), and the preparing had ended
+// at its first list: every quick look at the map would show the rest late again. So C2 makes as many spares as the next opening will
+// lack, by the same steps in calm frames, until a map list is built or a loading screen comes. Needs + 4 and the count of real changes.
+void AheadTopUpNote(int total)  // the close
+{
+    if (total <= 0 || !AheadFinish() || g_ah.refused || !AheadSettingsReal()) return;
+    g_ah.topTotal = total;
+    g_ah.topUp = 0;
+    g_ah.topLists = g_listsBuilt;
+}
+bool AheadTopUp()  // still wanted?
+{
+    if (g_ah.topTotal && (g_ah.refused || !AheadFinish() || g_listsBuilt != g_ah.topLists)) g_ah.topTotal = g_ah.topUp = 0;
+    return g_ah.topTotal != 0;
+}
+void AheadTopUpBegin()  // a frame end after the close (its icons are kept by then), not in a loading screen
+{
+    if (g_ah.topUp || !AheadTopUp()) return;
+    int need = g_ah.topTotal;
+    if (!g_dropSlices)
+        for (int i = 0; i < g_numKept; ++i) need -= g_kept[i].flag == 0;
+    if (need > kMaxAhead) need = kMaxAhead;
+    void* const pc = RefLive(g_ah.lp) ? PcOf(g_ah.lp.obj) : nullptr;
+    void* const world = pc ? WorldOf(pc) : nullptr;
+    if (need <= 0 || !world || !RefLive(g_ah.cls) || !g_ah.holder) {
+        g_ah.topTotal = 0;
+        return;
+    }
+    g_ah.topUp = need;
+    if (g_ah.n && !g_ah.stale && (pc != g_ah.pc || world != g_ah.world)) AheadStale("made for another world or player controller");
+    g_ah.pc = pc, g_ah.world = world;
+    if (!g_ah.n && !g_ah.stale) g_ah.epoch = AheadSettings();  // none there: the new ones are made for now
+    if (g_ah.stale) g_ah.againUs = NowUs(), g_ah.againEpoch = AheadSettings();  // AheadAgain: once the old ones are gone
+    g_ah.done = false;
+    g_af = AheadFinishStats{};
+    g_afCalm = 0;
+    static int logged = 0;
+    if (logged++ < 12)
+        Log("[mapkeep] MapIconAhead: the map closed before all its %d markers were made: %d spare map icons are held for the next opening, the missing ones made in calm frames",
+            g_ah.topTotal, need);
+}
+void AheadAgain()
+{
+    if (!g_ah.againUs || !g_ah.stale || g_ah.n) return;
+    const bool top = AheadTopUp() && g_ah.topUp;
+    if (!AheadFinish() || g_ah.refused || !AheadSettingsReal() ||
+        (!top && (!g_ah.slices || g_as.handed != g_ah.handedAtEnd || g_listsBuilt != g_ah.listsAtEnd))) {
+        g_ah.againUs = 0;
+        return;
+    }
+    if (const uint32_t now = AheadSettings(); now != g_ah.againEpoch) {
+        g_ah.againEpoch = now, g_ah.againUs = NowUs();
+        return;
+    }
+    if (NowUs() - g_ah.againUs < g_againUs) return;
+    g_ah.againUs = 0;
+    g_ah.stale = g_ah.done = false;
+    g_ah.made = 0;
+    g_ah.epoch = g_ah.againEpoch;
+    g_af = AheadFinishStats{};
+    g_afCalm = 0;
+    if (!top) Log("[mapkeep] MapIconAhead: %d spare map icons are made again in calm frames: a setting was changed", AheadWant());
+}
 // C2's step at a frame end, after LaterStep(true): g_lastBusyMs is the frame that has just ended. While the screen is still up (its fade
 // to come: an interior's freeze ends ~0.5 s before it) each frame end may take kFinishUs; after it only once kFinishCalm frames in a
 // row left room (busy + kFinishUs <= kLaterRoomMs, MapHiddenListLater's room), never in a frame end that built a spare page or the
@@ -2856,10 +3296,14 @@ double g_testFinishBusyMs = -1;  // self-test: the last frame's busy time
 void AheadFinishStep()
 {
     // made for this screen's world and controller in a slice of it (slices > 0), none failed (done), no list built since its end
-    const bool used = g_as.handed != g_ah.handedAtEnd || g_listsBuilt != g_ah.listsAtEnd;
-    if (!AheadFinish() || g_ah.done || g_ah.stale || !g_ah.slices || g_ah.made >= AheadWant() || used) {
+    const bool top = AheadTopUp() && g_ah.topUp;  // or: for the next opening of a map that closed too early (AheadTopUpBegin)
+    const bool used = !top && (g_as.handed != g_ah.handedAtEnd || g_listsBuilt != g_ah.listsAtEnd);
+    const int want = top ? g_ah.topUp : AheadWant();
+    const bool all = (top ? g_ah.n : g_ah.made) >= want;
+    if (!AheadFinish() || g_ah.done || g_ah.stale || (!g_ah.slices && !top) || all || used) {
         if (used) g_ah.done = true;  // for good: the spares left serve the next opens
-        return AheadFinishLog(g_ah.made >= AheadWant() ? "all made" : used ? "a map list was built" : "stopped");
+        if (top && all) g_ah.topTotal = g_ah.topUp = 0, g_ah.done = true;
+        return AheadFinishLog(all ? "all made" : used ? "a map list was built" : "stopped");
     }
     const double busy = g_testFinishBusyMs >= 0 ? g_testFinishBusyMs : g_lastBusyMs;
     const bool room = busy >= 0 && busy + kFinishUs / 1000.0 <= kLaterRoomMs;
@@ -2874,13 +3318,12 @@ void AheadFinishStep()
     if (!RefLive(g_ah.lp) || !RefLive(g_ah.cls) || !g_ah.holder) return;
     g_afOpen = true;
     const uint64_t t0 = NowUs();
-    const int want = AheadWant();
     ++g_af.steps;
     uint64_t one = 0;  // the last icon's time: no icon begun that would end past the step's time
-    while (g_ah.made < want && g_ah.n < kMaxAhead && NowUs() - t0 + one < g_finishUs) {
+    while ((top ? g_ah.n : g_ah.made) < want && g_ah.n < kMaxAhead && NowUs() - t0 + one < g_finishUs) {
         const uint64_t ti = NowUs();
         if (const char* const why = AheadOne(g_ah.world)) {
-            g_ah.done = true;
+            g_ah.done = g_ah.refused = true;
             ++g_as.refused;
             Log("[mapkeep] MapIconAhead: no more spare map icons after the loading screen: %s", why);
             AheadStale(why);  // the ones made go kDropPerFrame per frame end, as other drops after the screen
@@ -2890,7 +3333,7 @@ void AheadFinishStep()
         one = NowUs() - ti;
         ++g_af.made;
     }
-    if (g_ah.made >= want) g_ah.done = true;
+    if (!top && g_ah.made >= want) g_ah.done = true;
     const uint64_t us = NowUs() - t0;
     g_af.us += us;
     g_as.us += us;
@@ -2927,15 +3370,24 @@ void AheadFrameEnd()
         if (g_ah.n && !g_ah.stale) {
             if (!key) AheadStale("the key is off");
             else if (AheadOtherFade(fade)) AheadStale("a loading screen ended unseen");
-            else if (MenuPrebuildSettingsEpoch() != g_ah.epoch) AheadStale("the settings were opened");
+            else if (const uint32_t now = AheadSettings(); now != g_ah.epoch) {
+                AheadStale(AheadSettingsWhy());
+                g_ah.againUs = NowUs(), g_ah.againEpoch = now;
+            }
             else if (g_ah.first && NowUs() + g_testAgeUs - g_ah.endUs > kFirstKeepUs) AheadStale("no map opened for half an hour");
         }
+        if (key) AheadTopUpBegin();
+        // the same for a change while none is there (they were just let go, or the first new one waits for calm frames): without this the
+        // new ones would never be made, since AheadCurrent refuses them. Not when none could be made (refused): that stays so
+        if (key && !g_ah.n && !g_ah.stale && !g_ah.refused && (g_ah.slices || g_ah.topUp) && AheadSettingsReal())
+            if (const uint32_t now = AheadSettings(); now != g_ah.epoch) g_ah.stale = true, g_ah.againUs = NowUs(), g_ah.againEpoch = now;
         if (fade != g_ah.fadeNow) {
             if (g_ah.fadeOwed) g_afCalm = -1;  // the frame that just ended was still the screen's
             g_ah.fadeNow = fade, g_ah.fadeOwed = false;
         }
         if (g_ah.stale)
             for (int i = 0; i < kDropPerFrame && g_ah.n; ++i) AheadDropOne();
+        if (g_ah.stale && key) AheadAgain();
         else if (key)
             g_afDue = true;  // C2 (bit 4): the rest of this screen's spares in frames with room, after LaterStep (AheadFrameEndLate)
         return;
@@ -2950,7 +3402,9 @@ void AheadFrameEnd()
         g_ah.fadeAtStart = fade;
         g_as.why = "";
         while (g_ah.n) AheadDropOne();
-        g_ah.stale = false;
+        g_ah.stale = g_ah.refused = false;
+        g_ah.againUs = 0;
+        g_ah.topTotal = g_ah.topUp = 0;
         if (g_ah.first) g_ah.first = false, g_ah.last[0] = 0, g_ah.cls = g_ah.lp = ObjRef{};  // still no map opening: read again
         g_ah.firstSeen = -1, g_ah.firstEnd = false;
         g_ah.reads = g_ah.changes = 0;
@@ -2996,12 +3450,12 @@ void AheadFrameEnd()
     }
     g_ah.world = world;
     g_ah.pc = pc;
-    g_ah.epoch = MenuPrebuildSettingsEpoch();
+    g_ah.epoch = AheadSettings();
     const uint64_t slice = fading ? g_aheadSliceUs / 4 : g_aheadSliceUs;
     ++g_ah.slices;
     while (g_ah.n < want && NowUs() - t0 < slice)
         if ((why = AheadOne(world)) != nullptr) {
-            g_ah.done = true;
+            g_ah.done = g_ah.refused = true;
             g_as.why = why;
             ++g_as.refused;
             while (g_ah.n) AheadDropOne();
@@ -3021,7 +3475,7 @@ const char* AheadCurrent()
     if (!pc || pc != g_ah.pc) return "made for another player controller";
     if (WorldOf(pc) != g_ah.world) return "made for another world";
     if (AheadOtherFade(g_fadeCalls(nullptr))) return "a loading screen ended since";
-    if (MenuPrebuildSettingsEpoch() != g_ah.epoch) return "the settings were opened since";
+    if (AheadSettings() != g_ah.epoch) return AheadSettingsReal() ? "a setting was changed since" : "the settings were opened since";
     return nullptr;
 }
 // CreateIconHook, no kept icon fits: may a spare serve this one?
@@ -3225,7 +3679,8 @@ void KeepLoop(uint8_t* self, TArr* arr, uint8_t flag)
     g_listSelf = self;
     if (!g_inVerifyFresh) {
         NoteFlag(self, flag);
-        if (pf < 0) g_numHanded = 0, AheadListBegin();  // outermost list only (a nested one must not lose the outer one's held Slate)
+        if (pf < 0) g_numHanded = 0;
+        if (pf < 0 && !g_shownPart) AheadListBegin();  // (MapShownListParts: the first new icon was compared in the first part) outermost list only (a nested one must not lose the outer one's held Slate)
     }
     g_usedThisList = false;
     if (pf < 0 && !g_inVerifyFresh) FaultBegin();
@@ -3289,7 +3744,14 @@ void ClearHookAt(uint8_t* self, const void* ret)
         if (KeepAtClose(self, ret)) return;  // MapIconKeep: the game's clear, then its icons kept
         return g_origClear(self);
     }
-    const bool partial = LaterFor(self) && g_later.done > 0;
+    const bool partial = (LaterFor(self) && g_later.done > 0) || ShownFor(self);
+    const bool closeClear = g_destructRet && ret == g_destructRet;
+    if (closeClear) g_shownHad = ShownHad{};
+    if (ShownFor(self)) {  // MapShownListParts: the rest is never built
+        if (closeClear) AheadTopUpNote(g_shown.p.list.num);  // the next opening's missing markers are prepared
+        else g_shownHad = ShownThere();                   // the list that follows shows at least these
+        ShownDrop(&g_ss.dropped);
+    }
     if (LaterFor(self)) {  // MapHiddenListLater: never built (or only a part of it), never seen
         if (g_later.passed) ++g_ls.passDropped;  // L2: the passed natives' list goes as in stock, unseen
         LaterDrop(&g_ls.dropped);
@@ -3313,7 +3775,6 @@ void ClearHookAt(uint8_t* self, const void* ret)
     // no icons kept, the next open built every marker fresh (chain r3 phase N, no pointer event, key off: frame A 189-218 ms
     // on 7 of 7 next opens instead of ~110; our bug since 2.0.1). No equal list follows a close, so holding it gains nothing;
     // the stock game runs it at once too.
-    const bool closeClear = g_destructRet && ret == g_destructRet;
     if (closeClear) w->built = false;  // MapHiddenListLater: the next widget at this address is a new one
     if ((mode & 4) && g_window && w->clean && !closeClear && ReuseGuards(self)) {
         w->clearPending = true;
@@ -3405,6 +3866,7 @@ void LoopHook(uint8_t* self, TArr* arr, uint8_t flag)
         RunClear(self);
     }
     if (LaterFor(self)) LaterBuild(&g_ls.needed);
+    if (ShownFor(self)) ShownRest(kWhyWork);
     const int at = FindPend(self);
     if (at >= 0) Flush(at);  // stock order: the earlier list first
     if ((mode & 1) && (mode & 16) && g_window && thunkCopy && arr->num > 0 && LaterTake(self, arr, flag)) {  // MapHiddenListLater
@@ -3446,16 +3908,14 @@ void SizeHook(uint8_t* self)
     if (!mode && IsGt() && !g_inFlush && Outstanding()) DrainAll();
     if (mode && LaterFor(self)) {
         if (Pending& p = g_later.p; !p.size && !g_later.done && IconCount(self) == 0) {  // as for a kept list, below
-            p.size = true;
-            memcpy(&p.zoom[0], self + kOffZoom, 4);
-            memcpy(&p.zoom[1], self + kOffZoomMin, 4);
-            memcpy(&p.zoom[2], self + kOffZoomMax, 4);
+            NoteSize(p);
             ++g_st.sizeKept;
             MS_EV("size waits with the list set aside");
             return;
         }
         LaterBuild(&g_ls.needed);
     }
+    if (mode && ShownFor(self)) NoteSize(g_shown.p);  // MapShownListParts: now on the icons there (below), again after each part
     if (mode) {
         if (WState* const ws = Ws(self, false); ws && ws->clearPending) {
             ws->clearPending = false;
@@ -3466,10 +3926,7 @@ void SizeHook(uint8_t* self)
         const int i = FindPend(self);
         if (i >= 0 && !g_pend[i].size && IconCount(self) == 0) {  // only the kept list's icons would be sized
             Pending& p = g_pend[i];
-            p.size = true;
-            memcpy(&p.zoom[0], self + kOffZoom, 4);
-            memcpy(&p.zoom[1], self + kOffZoomMin, 4);
-            memcpy(&p.zoom[2], self + kOffZoomMax, 4);
+            NoteSize(p);
             ++g_st.sizeKept;
             return;
         }
@@ -4211,18 +4668,27 @@ void SetMapIconKeepInOpen(bool on)
 {
     if (g_keepInOpen.exchange(on) != on) Log("[mapkeep] MapIconKeepInOpen %d%s", on ? 1 : 0, on && !g_keepReady ? " (needs MapIconKeep: no effect yet)" : "");
 }
+namespace {
+void TakeMapNames(int mode)  // no limit of tries: the game can begin long after our set-up (#128)
+{
+    if (((g_keepReady && KeepOn(mode)) || g_installed) && TakeGameNames(g_kpool))  // also for PlayerKnown (MapPopupSpread alone)
+        Log("[mapkeep] FName pool at exe+0x%X", static_cast<unsigned>(g_kpool.load() - Game().base));
+}
+}  // namespace
+bool MapIconKeepTestTick()  // self-test: true = one round without the name table has taken it
+{
+    const uint8_t* const kept = g_kpool.exchange(nullptr);
+    const bool si = g_installed;
+    g_installed = true;
+    TakeMapNames(1);
+    g_installed = si;
+    return g_kpool.exchange(kept) != nullptr;
+}
 void SetMapIconKeep(int raw)
 {
     const int mode = MapIconKeepMode(raw);
     if (!g_installed) g_keepWanted.store(KeepOn(mode));
-    if (((g_keepReady && KeepOn(mode)) || g_installed) && !g_kpool.load() && g_kpoolTries < 5) {  // also for PlayerKnown (MapPopupSpread alone)
-        const uint8_t* const pool = FindFNamePool(Game());  // core/mem.cpp: the shared scan (S-103)
-        ++g_kpoolTries;
-        g_kpool.store(pool, std::memory_order_release);
-        if (pool) Log("[mapkeep] FName pool at exe+0x%X", static_cast<unsigned>(pool - Game().base));
-        else if (g_kpoolTries < 5) Log("[mapkeep] FName pool not found (try %d of 5): map icons are not kept yet, every local map list is built at once", g_kpoolTries);
-        else Log("[mapkeep] FName pool not found (5 tries): MapIconKeep stays off, every local map list is built at once");
-    }
+    TakeMapNames(mode);
     static int last = 0;
     if (mode == last) return;
     last = mode;
@@ -4263,7 +4729,7 @@ void MapPopupSpreadPairing(bool begin)
     }
     MS_EV("win end pend %d held %d carry %d", g_numPend, ClearHeld(), g_carry.armed);
     g_window = false;
-    MapLocalCaptureStep(false, g_frame, g_lastBusyMs, !g_later.on && g_frame - g_laterBuiltAt >= 2);  // MapLocalCaptureOnce
+    MapLocalCaptureStep(false, g_frame, g_lastBusyMs, !g_later.on && !g_shown.on && g_frame - g_laterBuiltAt >= 2);  // MapLocalCaptureOnce
     RunHeldClears();
     const bool carry = g_carry.armed;
     g_carry.armed = false;
@@ -4275,7 +4741,7 @@ void MapPopupSpreadPairing(bool begin)
         g_carry.on = g_numPend > 0;
         return;
     }
-    if (g_numPend) FlushAll();
+    if (g_numPend) FlushAll(true);  // MapShownListParts: nothing has asked for the icons yet
 }
 
 // MapOpenSplitIcons, called by MapOpenSplit on the game thread. Arm: the open's push is held (inside the open command, so inside
@@ -4325,6 +4791,11 @@ void SetMapColdKeys(int playerTurnReuse, int iconAhead, int hiddenListLater)
         Log("[mapkeep] MapPlayerTurnReuse %d, MapIconAhead %d%s, MapHiddenListLater %d", t, a,
             a && !g_createInternal ? " (not ready: needs MapIconKeep, and to be on when the game starts)" : "", l);
 }
+void SetMapShownListParts(int on)  // live
+{
+    const int v = on != 0;
+    if (g_shownKey.exchange(v) != v && g_installed) Log("[mapspread] MapShownListParts %d", v);
+}
 // MapOpenSplit (after a loading screen): are the next open's markers ready, so that its second frame only fills them in?
 // nullptr = yes, else the reason. need = markers of the last list of the map the open shows, have = spares left.
 // shown: the map page the open shows (0 world, 1 local, -1 not known: the world map's list, as without bit 2). L1 (bit 2): on the
@@ -4362,6 +4833,15 @@ bool MapHiddenListLaterPasses() { return MapHiddenListPasses(); }
 uint64_t MapHiddenListOwedBuilt() { return g_ls.owedBuilt; }
 uint64_t MapSpreadListsBuilt(int kind) { return kind == 0 ? g_worldListsBuilt : kind == 1 ? g_localListsBuilt : g_listsBuilt; }
 uint64_t MapSpreadSparesHanded() { return g_as.handed; }
+uint32_t MapIconAheadSettings() { return AheadSettings(); }
+int MapIconsAhead()
+{
+    const bool key = g_aheadKey.load(std::memory_order_relaxed) && KeepSlate(g_keepMode.load(std::memory_order_relaxed)) && g_createInternal && g_takeWidget;
+    const bool top = !g_ah.inLoad && AheadTopUp() && g_ah.topUp;
+    const int want = top ? g_ah.topUp : AheadWant();
+    const bool coming = key && !g_ah.done && !g_ah.stale && (g_ah.inLoad || (AheadFinish() && (g_ah.slices || top)));
+    return coming && want > g_ah.n ? want : g_ah.n;
+}
 int MapSpreadHiddenPage(const void* w) { return w ? HiddenPage(const_cast<void*>(w)) : -1; }
 const char* MapIconAheadTestFind(const GameModule& game, uint8_t** create, uint8_t** take) { return FindAhead(game, create, take); }
 const char* MapPopupSpreadReaderName(int why)  // for the log: what made the icons be built early
@@ -4396,6 +4876,7 @@ void MapPopupSpreadFrameEnd(uint64_t frame)
     KeepFrameEnd();
     RunHeldClears();
     LaterStep(true);
+    ShownStep();          // MapShownListParts: the next part of the map on screen
     AheadFrameEndLate();  // C2: after LaterStep, whose busy time is the frame that has just ended
     g_carry.armed = g_carry.on = false;  // the replay ran before this (frame edge or FrameRun's start): never a second frame
     if (g_numPend) {
@@ -4411,7 +4892,7 @@ void LogMapPopupSpreadStats()
     const bool keepNew = keepSum != keepLogged;
     keepLogged = keepSum;
     static uint64_t coldLogged = 0;  // mapcold (S-051)
-    const uint64_t coldSum = g_as.made + g_as.handed + g_as.dropped + g_as.refused + g_ls.held + g_turns + g_ls.passed;
+    const uint64_t coldSum = g_as.made + g_as.handed + g_as.dropped + g_as.refused + g_ls.held + g_turns + g_ls.passed + g_ss.lists + g_ss.steps;
     if (coldSum != coldLogged) {
         coldLogged = coldSum;
         Log("[mapkeep] MapIconAhead: spare icons made %llu (%.1f ms, %llu loading screens), used %llu, let go %llu, %d now; first new icons "
@@ -4423,6 +4904,10 @@ void LogMapPopupSpreadStats()
             "%llu, with a spare page made %llu; + 4: calls let pass %llu, their lists dropped by the clear %llu, needed before it %llu",
             g_turns, g_ls.held, g_ls.entries, g_ls.calm, g_ls.parts, g_ls.shown, g_ls.needed, g_ls.dropped, g_ls.gone, g_ls.noRoom, g_ls.pageBuild,
             g_ls.passed, g_ls.passDropped, g_ls.owedBuilt);
+        if (g_ss.lists)
+            Log("[mapspread] MapShownListParts: lists built in parts %llu (%llu markers in %llu steps, %llu frame ends), complete that way %llu, the rest at once "
+                "%llu, cleared before that %llu, map gone %llu; markers made early at the cursor %llu; lists of a map that is not the game's own %llu",
+                g_ss.lists, g_ss.entries, g_ss.steps, g_ss.frames, g_ss.finished, g_ss.needed, g_ss.dropped, g_ss.gone, g_ss.atCursor, g_ss.notStock);
         if (g_lo.waited + g_lo.reused + g_lo.movedOther)
             Log("[mapspread] MapLocalListOnce: calls on the other map that a local list waited over %llu; second lists that took the icons there %llu, "
                 "not (another placement) %llu",
@@ -5763,6 +6248,360 @@ int MapSpreadCarryTestLogic()
 // calls redirected to fakes) on random maps: where the rule says "no icon", the helper must say so too. Bit 1: no copy; 2: the rule
 // passed a marker the helper finds; 4: the rule refuses far markers; 8: too few of each kind.
 namespace {
+// MapShownListParts on fakes: the loop notes each entry's own number (kept in its text length field) and fills the icon count
+int t_shIds[256];
+int t_shN = 0, t_shLoops = 0, t_shSizes = 0;
+float t_shZoom = 0;
+void ShownLoopFake(uint8_t* self, TArr* arr, uint8_t)
+{
+    ++t_shLoops;
+    for (int i = 0; i < arr->num && t_shN < 256; ++i) memcpy(&t_shIds[t_shN++], arr->data + static_cast<size_t>(i) * 0x50 + 0x48, 4);
+    *reinterpret_cast<int*>(self + kOffMap + 8) += arr->num;
+}
+void ShownSizeFake(uint8_t* self)
+{
+    ++t_shSizes;
+    memcpy(&t_shZoom, self + kOffZoom, 4);
+}
+void ShownClearFake(uint8_t* self) { memset(self + kOffMap + 8, 0, 4); }
+int t_shHidden = 0;
+}  // namespace
+int MapShownPartsTestLogic()
+{
+    int fail = 0, checks = 0;
+    auto check = [&](bool c) {
+        ++checks;
+        if (!c && !fail) fail = checks;
+    };
+    const LoopFn sl = g_origLoop;
+    const SizeFn ss = g_origSize;
+    const FreeFn sf = g_free;
+    const CopyFn sc = g_copyEntry;
+    const ClearFn scl = g_origClear;
+    const PeFn spe = g_origPe;
+    const HitFns sh = g_hit;
+    const int sm = g_mode.load(), snp = g_numPe, sIdEnd = g_mapIdEnd, sk = g_shownKey.load(), sLater = g_laterKey.load(), sLocal = g_localOnce.load();
+    const int sMove = g_idMouseMove, sPos = g_idPlayerPos, sReq = g_idRequestPos, sZoomId = g_idSetZoom;
+    static const void* sfn[64];
+    static uint8_t skd[64];
+    memcpy(sfn, g_peFns, sizeof sfn), memcpy(skd, g_peKind, sizeof skd);
+    NameId snames[kNumQuiet];
+    memcpy(snames, g_nameQuiet, sizeof snames);
+    const uint8_t* const sret = g_destructRet;
+    const int sAhead = g_aheadKey.load(), sTop[2] = {g_ah.topTotal, g_ah.topUp};
+    const int64_t sSet = g_testSettings;
+    const bool si = g_installed;
+    const Stats sst = g_st;
+    const MapIconWork sw = g_work;
+    const ReuseStats srs = g_rs;
+    const ShownStats sss = g_ss;
+    const uint64_t sfrm = g_frame;
+    uint8_t* const sarr = g_objArray;
+    g_origClear = &ShownClearFake;
+    g_origLoop = &ShownLoopFake;
+    g_origSize = &ShownSizeFake;
+    g_free = &FakeFree;
+    g_copyEntry = &FakeCopy;
+    g_origPe = [](void*, void*, void*) {};
+    g_testGt = g_testAnyCaller = g_installed = true;
+    g_testHidden = [](const void*) { return t_shHidden; };
+    g_testBusyMs = 50;  // no room: the smallest part
+    g_testShownStep = true;
+    g_shownFirstUs = 0;
+    g_laterKey.store(0);
+    g_localOnce.store(0);
+    g_mapIdEnd = 165;
+    g_idMouseMove = 120, g_idPlayerPos = 113, g_idRequestPos = 138, g_idSetZoom = 143;
+    g_hit = HitFns{&FakeGeometry, &FakeSlotPos, &FakeToMap};
+    constexpr int kN = 40;
+    alignas(16) static uint8_t self[0x700], other[0x700], slot[0x40], array[0x40], e[kN * 0x50], fn[3][0x100];
+    static KItem items[4];
+    static KItem* chunks[1];
+    chunks[0] = items;
+    KItem** cp = chunks;
+    memset(array, 0, sizeof array);
+    memcpy(array + 0x10, &cp, 8);
+    const int32_t four = 4;
+    memcpy(array + 0x24, &four, 4);
+    g_objArray = array;
+    memset(e, 0, sizeof e);
+    memset(fn, 0, sizeof fn);
+    const void* const str = slot;
+    for (int i = 0; i < kN; ++i) {  // a row of markers 100 apart; the player stands at number 20 and comes late in the list
+        const double at[2] = {i == 37 ? 2000.0 : 100.0 * i, 0};
+        memcpy(e + i * 0x50, at, 16);
+        e[i * 0x50 + 0x30] = i == 37 ? 14 : 1;
+        memcpy(e + i * 0x50 + 0x40, &str, 8);
+        memcpy(e + i * 0x50 + 0x48, &i, 4);
+    }
+    TArr list{e, kN, kN};
+    const float zoom = 1.0f, zoom2 = 3.0f, radius = 5.0f;
+    auto reset = [&](int key, int ready) {
+        if (g_shown.on) ShownDrop(&g_ss.dropped);
+        while (g_numPend) {
+            Pending p = TakePend(0);
+            DestroyList(p.list);
+        }
+        memset(self, 0, sizeof self);
+        memset(other, 0, sizeof other);
+        memset(items, 0, sizeof items);
+        const int32_t one = 1;
+        memcpy(self + kObjIndexOff, &one, 4);
+        items[1].object = self;
+        items[1].serial = 77;
+        memcpy(self + kOffZoom, &zoom, 4);
+        memcpy(self + kOffCursorRadius, &radius, 4);
+        const void* sp = slot;
+        memcpy(self + kOffCursorSlot, &sp, 8);
+        t_cursor[0] = t_cursor[1] = 1e6;
+        t_iconSize[0] = t_iconSize[1] = 0;
+        g_numWs = 0;
+        g_shownHad = ShownHad{};
+        g_mode.store(21);
+        g_carry = Carry{};
+        g_testShownStock = 1;
+        g_shownKey.store(key);
+        g_testReady = ready;
+        t_shHidden = 0;
+        t_shN = t_shLoops = t_shSizes = t_frees = 0;
+    };
+    auto openMap = [&](uint8_t flag = 0, bool size = false) {  // the open's pairing run: clear, list (and its size pass)
+        MapPopupSpreadPairing(true);
+        ClearHook(self);
+        LoopHook(self, &list, flag);
+        if (size) SizeHook(self);
+        MapPopupSpreadPairing(false);
+    };
+    auto ends = [&](int n) {
+        for (int i = 0; i < n; ++i) MapPopupSpreadFrameEnd(g_frame + 1);
+    };
+    auto each = [&](int from) {  // every marker exactly once since entry `from` of the record
+        bool seen[kN] = {};
+        for (int i = from; i < t_shN; ++i) {
+            if (t_shIds[i] < 0 || t_shIds[i] >= kN || seen[t_shIds[i]]) return false;
+            seen[t_shIds[i]] = true;
+        }
+        return t_shN - from == kN;
+    };
+    // 1: off: one build of the whole list in its own order, as before
+    reset(0, 0);
+    openMap();
+    bool order = true;
+    for (int i = 0; i < kN; ++i) order &= t_shIds[i] == i;
+    check(t_shLoops == 1 && t_shN == kN && order && !g_shown.on && t_frees == kN);
+    // 2: on, nothing ready: the player's marker and the seven nearest first; nothing more at this frame's end; then a part per frame end,
+    // each marker once, the copy freed once
+    reset(1, 0);
+    openMap();
+    bool nearest = g_shown.on && t_shN == 8 && t_shIds[0] == 37;
+    for (int i = 1; i < 8; ++i) nearest &= t_shIds[i] >= 16 && t_shIds[i] <= 24;
+    ends(1);
+    const bool sameFrame = t_shN == 8;
+    ends(1);
+    const bool second = t_shN == 16 && t_frees == 0;
+    ends(3);
+    check(nearest && sameFrame && second && !g_shown.on && each(0) && t_frees == kN);
+    // 3: enough ready: one build (16 missing still go at once, 17 do not); the local map's list and a hidden page: one build
+    reset(1, kN - 16), openMap();
+    const bool enough = t_shLoops == 1 && t_shN == kN;
+    reset(1, kN - 17), openMap();
+    const bool tooFew = g_shown.on && t_shN == 8;
+    reset(1, 0), openMap(1);
+    const bool local = t_shLoops == 1 && t_shN == kN;
+    reset(1, 0), t_shHidden = 1, openMap();
+    check(enough && tooFew && local && t_shLoops == 1 && t_shN == kN);
+    // 4: the hover finder: a waiting marker at the cursor is there before it runs, nothing else; none near: nothing
+    reset(1, 0), openMap();
+    PreCall(self, 2, nullptr);
+    const bool noneNear = t_shN == 8;
+    t_cursor[0] = 300, t_cursor[1] = 0;
+    PreCall(self, 2, nullptr);
+    const bool atCursor = t_shN == 9 && t_shIds[8] == 3 && g_shown.on;
+    ends(5);
+    check(noneNear && atCursor && each(0) && !g_shown.on);
+    // 5: natives that read no waiting marker pass, on this map or on the page's other one; any other gets them all first, in one go
+    {
+        reset(1, 0), openMap();
+        for (const int id : {6, 10, 113, 120, 138, 143}) PreCall(self, id, nullptr);
+        PreCall(other, 150, nullptr);
+        bool ok = t_shN == 8 && g_shown.on;
+        for (const int id : {3, 150, 170}) {
+            reset(1, 0), openMap();
+            PreCall(self, id, nullptr);
+            ok &= each(0) && !g_shown.on && t_shLoops == 2;
+        }
+        check(ok);
+    }
+    // 6: events: quiet and hover ones pass, any other gets them all; a quiet event inside the open's run lets the first part be built
+    {
+        for (int i = 0; i < 3; ++i) g_peFns[i] = fn[i];
+        g_peKind[0] = 2, g_peKind[1] = 3, g_peKind[2] = 0;
+        g_numPe = 3;
+        void* icon = slot;
+        reset(1, 0), openMap();
+        PeHook(self, fn[0], nullptr), PeHook(self, fn[1], &icon), PeHook(other, fn[2], nullptr);
+        const bool pass = t_shN == 8 && g_shown.on;
+        PeHook(self, fn[2], nullptr);
+        const bool rest = each(0) && !g_shown.on;
+        reset(1, 0);
+        MapPopupSpreadPairing(true);
+        LoopHook(self, &list, 0);
+        PeHook(self, fn[0], nullptr);
+        const bool inRun = t_shN == 8 && g_shown.on && g_numPend == 0;
+        MapPopupSpreadPairing(false);
+        reset(1, 0);
+        MapPopupSpreadPairing(true);
+        LoopHook(self, &list, 0);
+        PeHook(self, fn[2], nullptr);
+        const bool whole = t_shLoops == 1 && t_shN == kN;
+        MapPopupSpreadPairing(false);
+        // the pointer's events (the kinds as MouseKindOf gives them): one without a body passes; the two pointer shapes only on a map of the
+        // event's own class
+        static uint8_t cls[0x40], otherCls[0x40];
+        const void *own = cls, *foreign = otherCls;
+        const int len = 72;
+        memcpy(fn[1] + kStructScript + 8, &len, 4);
+        g_peKind[0] = 5, g_peKind[1] = 6;
+        bool pointer = true;
+        for (const void* const of : {own, foreign}) {
+            memcpy(fn[1] + kObjOuter, &of, 8);
+            reset(1, 0), openMap();
+            memcpy(self + kObjClass, &own, 8);
+            PeHook(self, fn[0], nullptr);
+            pointer &= t_shN == 8 && g_shown.on;
+            PeHook(self, fn[1], nullptr);
+            pointer &= of == own ? t_shN == 8 && g_shown.on : each(0) && !g_shown.on;
+        }
+        // each quiet event told by its name, as the game sends it, and one of another name with a body of its own
+        static uint8_t ev[0x100], body[8];
+        bool byName = true;
+        for (int i = 0; i < kNumQuiet; ++i) g_nameQuiet[i] = NameId{0x7300u + static_cast<uint32_t>(i), 0};
+        for (int i = 0; i <= kNumQuiet; ++i) {
+            const NameId n{i < kNumQuiet ? 0x7300u + static_cast<uint32_t>(i) : 0u, 0};
+            const void* const script = body;
+            const int five = 5;
+            memset(ev, 0, sizeof ev);
+            memcpy(ev + kObjName, &n, sizeof n), memcpy(ev + kStructScript, &script, 8), memcpy(ev + kStructScript + 8, &five, 4);
+            reset(1, 0), openMap();
+            g_numPe = 0;
+            PeHook(self, ev, nullptr);
+            byName &= i < kNumQuiet ? g_peKind[0] == 2 && t_shN == 8 && g_shown.on : g_peKind[0] == 0 && each(0) && !g_shown.on;
+        }
+        check(pass && rest && inRun && whole && pointer && byName);
+    }
+    // 7: the game clears and sends the list again two frames later: the rest of the first is let go, and the new first part shows
+    // at least what was there, in the same order; also a far marker that was made early because the pointer was on it
+    {
+        reset(1, 0), openMap();
+        ends(3);
+        const int had = t_shN;
+        openMap();
+        bool ok = had == 24 && t_shN == 2 * had && g_shown.on && t_frees == kN;
+        for (int i = 0; ok && i < had; ++i) ok = t_shIds[i] == t_shIds[had + i];
+        ends(3);
+        ok = ok && each(had) && !g_shown.on && t_frees == 2 * kN;
+        reset(1, 0), openMap();
+        t_cursor[0] = 300, t_cursor[1] = 0;
+        PreCall(self, 2, nullptr);
+        const bool early = t_shN == 9 && t_shIds[8] == 3;
+        openMap();
+        bool there = t_shN == 25 && g_shown.on;  // nine must be there: two steps
+        for (int i = 0; there && i < 9; ++i) {
+            bool found = false;
+            for (int k = 9; k < 9 + 9; ++k) found |= t_shIds[k] == t_shIds[i];
+            there = found;
+        }
+        ends(4);
+        check(ok && early && there && each(9) && !g_shown.on);
+    }
+    // 8: the map goes away, or closes: nothing more is built, the copy is freed
+    reset(1, 0), openMap();
+    items[1].serial = 78;
+    ends(3);
+    const bool gone = t_shN == 8 && !g_shown.on && t_frees == kN;
+    reset(1, 0), openMap();
+    ClearHook(self);
+    ends(3);
+    const bool cleared = t_shN == 8 && !g_shown.on && t_frees == kN && g_ah.topTotal == sTop[0];
+    // ... a close: MapIconAhead is told how many markers the next opening needs (+ 4 only, and only when the settings are counted)
+    {
+        g_destructRet = slot;
+        g_testSettings = 1, g_testSettingsReal = true;
+        g_ah.topTotal = g_ah.topUp = 0;
+        g_aheadKey.store(1);
+        reset(1, 0), openMap();
+        ClearHookAt(self, slot);
+        const bool without = g_ah.topTotal == 0 && !g_shown.on;
+        g_aheadKey.store(5);
+        reset(1, 0), openMap();
+        ClearHookAt(self, slot);
+        const bool with = g_ah.topTotal == kN && g_ah.topUp == 0 && !g_shown.on && !g_shownHad.self;
+        g_ah.topTotal = 0;
+        reset(1, 0), openMap();
+        ends(6);  // all there
+        ClearHookAt(self, slot);
+        check(gone && cleared && without && with && g_ah.topTotal == 0);
+        g_ah.topTotal = sTop[0], g_ah.topUp = sTop[1];
+        g_destructRet = sret, g_testSettings = sSet, g_aheadKey.store(sAhead);
+    }
+    // 9: the size pass: after the first part with the zoom it was called with; one that comes in between runs at once and
+    // again after each later part with its own zoom; the map's zoom is left as it is
+    {
+        reset(1, 0);
+        openMap(0, true);
+        const bool first = t_shSizes == 1 && t_shZoom == zoom;
+        memcpy(self + kOffZoom, &zoom2, 4);
+        ends(2);
+        const bool then = t_shSizes == 2 && t_shZoom == zoom;
+        SizeHook(self);
+        const bool between = t_shSizes == 3 && t_shZoom == zoom2 && t_shN == 16;
+        ends(3);
+        float now;
+        memcpy(&now, self + kOffZoom, 4);
+        check(first && then && between && t_shSizes == 6 && t_shZoom == zoom2 && now == zoom2 && !g_shown.on);
+    }
+    // 10: the key or MapPopupSpread switched off meanwhile: the rest comes at once
+    reset(1, 0), openMap();
+    ends(1);
+    g_shownKey.store(0);
+    ends(1);
+    const bool keyOff = each(0) && !g_shown.on;
+    reset(1, 0), openMap();
+    g_mode.store(0);
+    PreCall(self, 6, nullptr);
+    check(keyOff && each(0) && !g_shown.on);
+    // 11: with room in the frame a part goes on past one step
+    reset(1, 0), openMap();
+    g_testShownStep = false, g_testBusyMs = 5;
+    ends(2);
+    const bool goesOn = each(0) && !g_shown.on && t_shLoops == 5;
+    // ... but not past the time the size pass takes after it
+    reset(1, 0), openMap(0, true);
+    ends(1);
+    g_shown.sizeMs = 20;
+    ends(1);
+    check(goesOn && t_shN == 16 && g_shown.on && g_shown.sizeMs < 20);
+    // 12: a map that is not the game's own (a map mod): one build in the list's own order, nothing waits
+    reset(1, 0);
+    g_testShownStock = 0;
+    openMap();
+    bool foreignMap = t_shLoops == 1 && t_shN == kN && !g_shown.on;
+    for (int i = 0; i < kN; ++i) foreignMap &= t_shIds[i] == i;
+    check(foreignMap);
+    reset(0, 0);
+    g_testShownStep = false, g_testBusyMs = -1, g_testReady = -1, g_testHidden = nullptr, g_shownFirstUs = kShownFirstUs;
+    g_origLoop = sl, g_origSize = ss, g_free = sf, g_copyEntry = sc, g_origClear = scl, g_origPe = spe;
+    g_hit = sh, g_mode.store(sm), g_numPe = snp, g_mapIdEnd = sIdEnd, g_shownKey.store(sk), g_laterKey.store(sLater), g_localOnce.store(sLocal);
+    g_idMouseMove = sMove, g_idPlayerPos = sPos, g_idRequestPos = sReq, g_idSetZoom = sZoomId;
+    memcpy(g_peFns, sfn, sizeof sfn), memcpy(g_peKind, skd, sizeof skd), memcpy(g_nameQuiet, snames, sizeof snames);
+    g_installed = si, g_objArray = sarr;
+    g_testGt = g_testAnyCaller = false;
+    g_numWs = 0, g_carry = Carry{}, g_shownHad = ShownHad{};
+    g_st = sst, g_work = sw, g_rs = srs, g_ss = sss, g_frame = sfrm;
+    return fail;
+}
+
+namespace {
 double t_anchor[2] = {};
 const void* FakeStaticClass() { return t_anchor; }
 bool FakeIsA(const void*, const void*) { return true; }
@@ -6892,10 +7731,10 @@ int MapColdTestLogic()
     check(g_ah.last[0] == 7 && g_ah.last[1] == 2 && g_ah.cls.obj == t_cobj[1] && g_ah.lp.obj == t_cobj[0] && g_ah.holder == holder && t_cstock == 1);
     // 2: behind the screen: nothing in the first 30 frames, nothing while the controller is in the old world, then the world list's 7
     frames(1, 45);
-    const bool waited = g_ah.n == 0 && t_cmade == 0;
+    const bool waited = g_ah.n == 0 && t_cmade == 0 && MapIconsAhead() == 7;  // CharPageAhead counts those still to be made
     t_cworld = worldB, t_cpc = pcB;
     frames(1, 1);
-    check(waited && g_ah.n == 7 && t_cmade == 7 && t_ctakes == 7 && rooted(2) && rooted(8) && t_cctrl[2].shared == 1 && g_ah.done);
+    check(waited && g_ah.n == 7 && MapIconsAhead() == 7 && t_cmade == 7 && t_ctakes == 7 && rooted(2) && rooted(8) && t_cctrl[2].shared == 1 && g_ah.done);
     // 3: the fade comes: they stay. A list of three: the first is the game's own, the next two are spares under the asked names
     ++t_cfade;
     frames(1, 1), frames(0, 2);
@@ -6923,7 +7762,7 @@ int MapColdTestLogic()
     asked = asked && with(g_ah.last[0], 0, "no map opened") && with(g_ah.last[0], 8, nullptr) && with(g_ah.last[0], 9, "too few") &&
             with(g_ah.stale, true, "no spare") && with(g_ah.inLoad, true, "no spare") && with(g_ah.sp[0].cls, static_cast<void*>(holder), "marker class") &&
             with(t_cpc, static_cast<void*>(pcA), "controller") && with(t_cworld, static_cast<void*>(worldA), "another world") &&
-            with(t_cfade, t_cfade + 1, "loading screen") && with(g_ah.epoch, g_ah.epoch + 1, "settings") && !MapIconsReady(&need, &have);
+            with(t_cfade, t_cfade + 1, "loading screen") && with(g_ah.epoch, g_ah.epoch + 1, "setting") && !MapIconsReady(&need, &have);
     // mapsplitfirst: bit 2 (L1) the shown page's list, bit 4 (C2) up to four missing; here world 7, local 2, 7 spares
     {
         bool sfLoc = false;
@@ -7241,6 +8080,110 @@ int MapColdTestLogic()
             g_testFinishBusyMs = -1, g_aheadSliceUs = sfSlice0, g_finishUs = kFinishUs;
             g_aheadKey.store(1);
             check(sfNoneAt && sfNoRoom && sfCalm && sfFinished && sfOnce && sfUsed && sfUp && sfOff && sfOffNone);
+            // 19 (mapicondrop): a look at the settings lets nothing go; a changed setting lets all go, and they are made again after the last
+            // change (not while changes still come, not without bit 4, not after a map list, not when only openings of the page are counted)
+            g_finishUs = 1000000;
+            g_testSettings = 40, g_testSettingsReal = true, g_againUs = 0;
+            auto stHeld = [&](int stKey) {  // six spares after the screen, room in every frame
+                session();
+                g_aheadKey.store(stKey);
+                frames(1, 31);
+                t_cworld = worldB, t_cpc = pcB;
+                frames(1, 12);
+                ++t_cfade;
+                g_testFinishBusyMs = 5;
+                frames(0, 2);
+                return g_ah.n == 6 && !g_ah.stale;
+            };
+            const bool stLook = stHeld(5) && (frames(0, 20), g_ah.n == 6 && !g_ah.stale && !AheadCurrent());
+            ++g_testSettings;
+            const char* const stWhy = AheadCurrent();
+            frames(0, 1);  // six are fewer than kDropPerFrame: gone in one frame end, and the wait is over at once here
+            const bool stGone = stWhy && strstr(stWhy, "setting") && g_ah.n == 0;
+            frames(0, kFinishCalm + 2);
+            const bool stAgain = g_ah.n == 6 && !g_ah.stale && !AheadCurrent() && g_ah.epoch == 41;
+            g_againUs = 3600000000ull;  // the wait is not over: none yet
+            ++g_testSettings;
+            frames(0, 1);
+            ++g_testSettings;  // changes still come
+            frames(0, kFinishCalm + 4);
+            const bool stWait = g_ah.n == 0 && g_ah.stale && g_ah.againEpoch == 43;
+            g_againUs = 0;
+            frames(0, kFinishCalm + 2);
+            const bool stThen = g_ah.n == 6 && g_ah.epoch == 43;
+            ++g_testSettings;
+            frames(0, 1);  // gone, and the wait is over
+            const bool stNoneYet = g_ah.n == 0 && !g_ah.stale;
+            ++g_testSettings;  // changed again before the first new one was made
+            frames(0, kFinishCalm + 4);
+            const bool stTwice = stNoneYet && g_ah.n == 6 && g_ah.epoch == 45;
+            auto stNone = [&](int stKey, bool stReal, bool stList) {
+                g_testSettingsReal = stReal;
+                const bool held = stHeld(stKey);
+                ++g_testSettings;
+                if (stList) ++g_listsBuilt;
+                frames(0, kFinishCalm + 6);
+                g_testSettingsReal = true;
+                return held && g_ah.n == 0 && g_ah.stale;
+            };
+            const bool stNo4 = stNone(1, true, false), stOldRule = stNone(5, false, false), stUsed = stNone(5, true, true);
+            check(stLook && stGone && stAgain && stWait && stThen && stTwice && stNo4 && stOldRule && stUsed);
+            // 20: a marker that could not be made behind the screen is not tried again after a changed setting; the next screen tries anew
+            {
+                session();
+                g_aheadKey.store(5);
+                t_cmakeFails = true;
+                frames(1, 31);
+                t_cworld = worldB, t_cpc = pcB;
+                frames(1, 12);
+                ++t_cfade;
+                t_cmakeFails = false;
+                frames(0, 2);
+                const bool no = g_ah.refused && g_ah.n == 0 && t_cmade == 0;
+                ++g_testSettings;
+                frames(0, kFinishCalm + 6);
+                const bool still = g_ah.n == 0 && t_cmade == 0 && !g_ah.againUs;
+                frames(1, 1);
+                check(no && still && !g_ah.refused);
+            }
+            // 21: the map closed before all its markers were there (MapShownListParts): as many spares as the next opening lacks, in calm
+            // frames; none once a list was built; after a changed setting too; the next loading screen forgets it
+            {
+                int kept0 = 0;
+                for (int i = 0; i < g_numKept; ++i) kept0 += g_kept[i].flag == 0;
+                auto tuUsed = [&] {  // six spares, then an opening that took them
+                    const bool held = stHeld(5);
+                    while (g_ah.n) AheadDropOne();
+                    ++g_listsBuilt;
+                    frames(0, kFinishCalm + 3);
+                    return held && g_ah.n == 0 && g_ah.done;
+                };
+                const bool tuEnd = tuUsed();
+                AheadTopUpNote(4 + kept0);
+                frames(0, 1);
+                const bool tuNotYet = g_ah.n == 0 && g_ah.topUp == 4 && MapIconsAhead() == 4;
+                frames(0, kFinishCalm + 3);
+                const bool tuMade = g_ah.n == 4 && !g_ah.topTotal && !g_ah.topUp && g_ah.done && !AheadCurrent();
+                frames(0, kFinishCalm + 3);
+                const bool tuOnce = g_ah.n == 4;
+                const bool tuEnd2 = tuUsed();
+                AheadTopUpNote(4 + kept0);
+                ++g_listsBuilt;  // opened again before they were made
+                frames(0, kFinishCalm + 6);
+                const bool tuOpened = g_ah.n == 0 && !g_ah.topTotal;
+                const bool tuEnd3 = tuUsed();
+                AheadTopUpNote(4 + kept0);
+                frames(0, 1);
+                ++g_testSettings;  // changed before the first was made
+                frames(0, kFinishCalm + 6);
+                const bool tuSetting = g_ah.n == 4 && !g_ah.stale && g_ah.epoch == static_cast<uint32_t>(g_testSettings);
+                AheadTopUpNote(9 + kept0);
+                frames(1, 1);
+                check(tuEnd && tuNotYet && tuMade && tuOnce && tuEnd2 && tuOpened && tuEnd3 && tuSetting && !g_ah.topTotal && !g_ah.topUp);
+            }
+            g_testSettings = -1, g_againUs = kAgainUs;
+            g_testFinishBusyMs = -1, g_finishUs = kFinishUs;
+            g_aheadKey.store(1);
         }
         g_testFirstPage = nullptr, g_testCount = nullptr, g_testStock = true;
         g_aheadKey.store(0);

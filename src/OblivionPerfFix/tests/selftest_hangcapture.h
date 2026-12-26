@@ -103,7 +103,7 @@ void Make(Node& x, const wchar_t* queue, const void* queueKey, const D3D12_AUTO_
 void Report()
 {
     using O = D3D12_AUTO_BREADCRUMB_OP;
-    const O L = D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST, B = D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT, E = D3D12_AUTO_BREADCRUMB_OP_ENDEVENT,
+    const O L = static_cast<O>(opf::kAutoBreadcrumbOpBeginCommandList), B = D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT, E = D3D12_AUTO_BREADCRUMB_OP_ENDEVENT,
             D = D3D12_AUTO_BREADCRUMB_OP_DISPATCH, R = D3D12_AUTO_BREADCRUMB_OP_DISPATCHRAYS;
     static int q3d, qcs;
     static Node a, b, c, d, e;
@@ -150,6 +150,20 @@ void Report()
           "crash report: one line per second of the last minute (VRAM against budget, RAM, commit, frames)");
     Check(LogContains("[gpucrash] ini 1: [Fixes] Alpha=1 Beta=2 | [General] GpuPassMarkers=1"),
           "crash report: the ini keys in effect (comments left out)");
+    {   // a line longer than the 160 bytes kept of it: cut, nothing after it is read
+        const std::wstring other = std::wstring(ini) + L".long";
+        FILE* lf = nullptr;
+        if (_wfopen_s(&lf, other.c_str(), L"w") == 0 && lf) {
+            fprintf(lf, "[Fixes]\nLong=%s\nGamma=3\n[General]\nGpuPassMarkers=1\n", std::string(200, 'y').c_str());
+            fclose(lf);
+        }
+        SetGpuCrashIniPath(other.c_str());
+        GpuCrashReportTestContext();
+        Check(LogContains(("[Fixes] Long=" + std::string(154, 'y') + " Gamma=3 | [General] GpuPassMarkers=1").c_str()),
+              "crash report: an ini line of 205 characters is cut at 159, the keys after it follow");
+        SetGpuCrashIniPath(ini);
+        DeleteFileW(other.c_str());
+    }
     // The public report never names another program (video memory per process is a lab-only feature).
     Check(!LogContains("by process"),
           "crash report: no per-process video memory line (public build)");

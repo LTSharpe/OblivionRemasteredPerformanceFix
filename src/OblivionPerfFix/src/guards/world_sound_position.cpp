@@ -201,12 +201,18 @@ void OnBank(int which, const void* data, uint32_t size)
     }
 }
 
+// The loader's answer, handed on unchanged (lab: after a bank Wwise took, its view of the listed containers)
+uint64_t AfterBank(uint64_t result)
+{
+    return result;
+}
+
 #define OPF_WSP_HOOK(i)                                                                                                     \
     uint64_t LoadHook##i(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8, \
                          uint64_t a9, uint64_t a10)                                                                         \
     {                                                                                                                       \
         OnBank(i, reinterpret_cast<const void*>(a1), static_cast<uint32_t>(a2));                                            \
-        return g_orig[i](a1, a2, a3, a4, a5, a6, a7, a8, a9, a10);                                                          \
+        return AfterBank(g_orig[i](a1, a2, a3, a4, a5, a6, a7, a8, a9, a10));                                               \
     }
 OPF_WSP_HOOK(0)
 OPF_WSP_HOOK(1)
@@ -374,7 +380,6 @@ void SetWorldSoundPositionFix(bool on)
     if (g_on.exchange(on) != on) Log("[worldpos] WorldSoundPositionFix %s (banks loaded from now on)", on ? "on" : "off");
 }
 
-
 void LogWorldSoundPositionStats()
 {
     if (!g_installed) return;
@@ -393,6 +398,7 @@ void LogWorldSoundPositionStats()
         static_cast<unsigned long long>(g_calls[4].load()), static_cast<unsigned long long>(g_calls[5].load()),
         static_cast<unsigned long long>(g_calls[6].load()), static_cast<unsigned long long>(g_calls[7].load()));
 }
+
 
 bool WorldSoundPositionInfo(uint8_t* const** fns, int* n)
 {

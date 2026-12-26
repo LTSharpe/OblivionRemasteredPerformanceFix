@@ -510,12 +510,20 @@ void CloudEmptyLayerTick()  // monitor thread, every second
 {
     static uint32_t reported = 0;
     static int step = 0;
-    static bool odd = false, fault = false, other = false, none = false, names = false;
+    static bool odd = false, fault = false, other = false, none = false, names = false, asked = false;
     static const uint64_t start = GetTickCount64();
     if (!g_installed.load()) return;
-    if (!names && NamesReady()) {  // looked up here until they exist; then other materials are looked at too
-        names = true;
-        g_others = kOthers;
+    // Not before the game has started (crash at start-up in 2.0.2, OUR bug; #128, found, explained and first repaired by
+    // MikalaiKryvusha in PR #129): this round can come before the game's main thread has run, and FName's constructor needs
+    // the exe's C runtime and the name table.
+    if (!names && GameHasStarted()) {  // looked up here until they exist; then other materials are looked at too
+        const bool here = !g_names[kNames - 1].load(std::memory_order_acquire);  // false: the render thread has them already
+        names = NamesReady();
+        if (names) g_others = kOthers;
+        if (!asked && here && GameNamesRound() > 1)  // after a late start only: this thread's first call of the game is over
+            Log("[clouds] the parameters' names asked for from the monitor thread in round %u: %s", GameNamesRound(),
+                names ? "there" : "not all there yet, asked again every second");
+        asked = true;
     }
     if (const uint32_t u = g_unknown.load(); u && !other) {
         other = true;
@@ -624,6 +632,28 @@ struct FakeSet {
     }
 };
 }  // namespace
+
+// One round of the monitor thread with a counting FName constructor that finds no name: how often the round called it (after
+// MikalaiKryvusha's test in PR #129).
+int CloudLayerTestTickCalls()
+{
+    static int calls;
+    calls = 0;
+    const FNameFn fname = g_fname;
+    const bool installed = g_installed.exchange(true);
+    uint64_t kept[kNames];
+    for (int i = 0; i < kNames; ++i) kept[i] = g_names[i].exchange(0);
+    g_fname = [](uint64_t* out, const wchar_t*, int) {
+        ++calls;
+        *out = 0;
+        return out;
+    };
+    CloudEmptyLayerTick();
+    g_fname = fname;
+    for (int i = 0; i < kNames; ++i) g_names[i] = kept[i];
+    g_installed = installed;
+    return calls;
+}
 
 uint64_t CloudLayerTestFingerprint()  // of the made set: compared with the number the offline script gives for the same one
 {

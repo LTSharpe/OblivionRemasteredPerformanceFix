@@ -29,6 +29,7 @@
 // How: the call site is found by a pattern that must be unique in .text; the loader's entry bytes and the tail that makes
 // the {len, data} block (giving operator new and checking that both of its allocations use it) are checked; the rel32 call is
 // pointed at a jump stub near the game. Any mismatch: not installed, one log line. Start-up only (the patch is not atomic).
+// OldRowsSlim uses the same stub: it is also installed when only that key is on (then at mode 0, every read asks the loader).
 #include "common.h"
 
 #include <atomic>
@@ -204,7 +205,7 @@ FileBuf* Copy(const Entry& e)
     return b;
 }
 
-FileBuf* LoaderHook(const char* path, const char* text)
+FileBuf* LoadText(const char* path, const char* text)
 {
     const int mode = g_mode.load(std::memory_order_relaxed);
     if (mode == 0 || text || !path || !MenuPath(path)) {
@@ -237,6 +238,15 @@ FileBuf* LoaderHook(const char* path, const char* text)
     g_misses.fetch_add(1, std::memory_order_relaxed);
     FileBuf* const r = RealLoad(path, text);
     Store(path, r);
+    return r;
+}
+
+// The stub's target. OldRowsSlim (old_rows_slim.cpp) shortens the container menu's text in the block the parser gets, after
+// the text above was kept or copied: what is kept here is always the loader's own text.
+FileBuf* LoaderHook(const char* path, const char* text)
+{
+    FileBuf* const r = LoadText(path, text);
+    if (r && !text) OldRowsSlimText(path, r->data, &r->len);
     return r;
 }
 
@@ -301,6 +311,8 @@ bool MenuFileDiscover(const GameModule& game, MenuFileDiscovery* out)
     const char* why = "";
     return Discover(game, out, &why);
 }
+
+bool MenuFileCacheInstalled() { return g_installed; }
 
 bool MenuFileTestInstall()
 {

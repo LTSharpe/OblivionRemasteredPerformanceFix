@@ -37,7 +37,7 @@ $sym = @{}
 $symFile = Join-Path $PSScriptRoot 'symbols.csv'
 if (Test-Path $symFile) { Import-Csv $symFile | ForEach-Object { $sym[('0x{0:X}' -f [Convert]::ToUInt64(($_.rva -replace '^0x', ''), 16))] = $_.name } }
 function Label([string]$frame) {
-    $f = $frame -replace '^OblivionRemastered-Win64-Shipping\.exe', 'exe'
+    $f = $frame -replace '^OblivionRemastered-(Win64|WinGDK)-Shipping\.exe', 'exe'
     if ($f -match '^exe\+(0x[0-9A-F]+)$' -and $sym.ContainsKey($Matches[1])) { return "$($sym[$Matches[1]]) [$f]" }
     $f
 }

@@ -28,11 +28,17 @@
 //    original of ANOTHER mesh of that component (the blueprint keeps one saved list per mesh NAME, MeshData, so of the
 //    first- and third-person copies of one piece the second gets the first one's materials back; seen after every single
 //    Chameleon/Invisibility: 3 meshes of the player), unless that slot's original was taken anew mid-effect. Instances a
-//    component put on a slot stay known after its restore (ring of 1024): the saved list can still hold them, and a later
-//    start of the same effect reuses that list without a new snapshot.
+//    component put on a slot stay known after its restore (its place, at rest): the saved list can still hold them, and a
+//    later start of the same effect reuses that list without a new snapshot.
 //  - A second restore of a slot already restored (a re-cast takes the look off, then the effect's end restores again from
 //    the same saved list, no apply between): while the slot still shows the original that restore put back, a write of a
-//    leftover instance or of another mesh's original becomes that original again (ring of the last 512 restores).
+//    leftover instance or of another mesh's original becomes that original again (its place, at rest).
+//  - An instance whose effect is STILL ON is no leftover: with a Chameleon ring on, Invisibility's end puts the ring's
+//    instance back on bow and arrows, and nothing else gives them the ring's look again (2026-12-26; this fix wrote their
+//    own material there from 2.0.1 on). Each instance is remembered with its effect (the component's `form`), and the
+//    wearer's list (VPairedPawn.StatusEffectsList) says whether that is on: then the game's write stays, the flags it has
+//    just taken off are the effect's again (FlagsStillOn), and the own material goes back at the next restore. Should none
+//    come, the S-124 sweep puts it back once no effect that switches materials has been on for a second.
 //    Any other restore is left as it is.
 // Equivalence: in every sequence where the stock restore is right (one effect, a re-cast of the same spell, effects that do
 // not overlap) the material written is the remembered original and nothing changes. The fix acts only when the stock game
@@ -53,6 +59,26 @@
 // delegate handler, before every collection's reachability analysis (review gh48rev2: LoadMap marks the old world garbage,
 // collects and checks for a leaked world in one tick; a hold surviving that is a fatal "world not cleaned up" with pending
 // kill on). Without that hook nothing is rooted.
+// Clothing made anew (2026-12-26, seen while testing pull request #127; GitHub #107): whenever a ring or a weapon goes on or
+// off, the game makes the first-person clothing anew: a whole new ACTOR for each piece, wearing the
+// materials the old one showed, also the effect's. Neither the mesh nor its actor says "the same piece" then; what stays is
+// the child actor component that makes the actor (AActor.ParentComponent). So what is remembered belongs to a PLACE: the
+// status-effect component, that child actor component (a mesh without one, the body's, a bow: the mesh itself), the class of
+// the piece's actor, the mesh's name, the slot. A place is never dropped with its mesh or at its restore: it is open (an
+// instance is on it) or at rest (kept, since the saved lists outlive a restore), and what it remembers is its own material
+// and the instances put on it. It goes with the component or the child actor component that carry it; the longest at rest
+// makes room when the table is full. While its mesh is gone it waits, with its hold, for as long as the component has an
+// effect on and kIdleMinMs more (WaitOver), or until the holder makes another item (ItemChanged). An original made for a
+// destroyed mesh of a destroyed actor is still held (OrigGoing): the first-person instances are made once and handed on to
+// each new mesh, so the game itself keeps those two objects with them; the level, the world and the package still count.
+// A change of map (2026-12-26, run pr127c: a fast travel with the ring on, then the ring off: 8 first-person slots kept the
+// look): those instances lie in the old world and go with it, and the place must not hold them. What they stand for stays: the
+// material file each was made from (OwnFromFile), which is what the clothing of the new world is made in; the place's own
+// material is that file from then on. Only clothing has a file remembered, and only while the instance lives does it count.
+// So with the player: a fast travel or door to another world, the file; within one world, waiting, a piece changed: the
+// instance, held as before; a load, death or new game: new clothing shows its own materials at the next start; a piece whose
+// own material was never seen (the key switched on in the middle of an effect), or whose file is gone too: the game's write.
+// Tried in the game: one fast travel to another world (run pr127d, 0 slots left); the other cases on the made-up character.
 // Phase B (gh48b, 2026-12-07; design notes-gh48fix "Phase B design"): the effect's start also sets three flags of each mesh,
 // and its restore writes them back wrongly, even after a single effect: bVisibleInRayTracing false (static meshes; switch
 // and overlay starts), restored as true whatever it was (first-person weapons, hidden from ray tracing before, become
@@ -60,7 +86,7 @@
 // from the saved values, i.e. left on. The three setters' exec functions (by registered name and shape, entry detours, each
 // on its own: one not found leaves that flag to the game) see the blueprint's calls: a start on a component that shows no
 // status-effect instance (no slot and no overlay with a MaterialInstanceDynamic whose outer is a status-effect component)
-// remembers the flag it showed before; a start over an effect keeps what was remembered (a second effect, or the key
+// remembers the flag it showed before (for a piece of clothing with its child actor component, as a place); a start over an effect keeps what was remembered (a second effect, or the key
 // switched on mid-effect: nothing remembered, nothing changed). The restore (a ray-tracing call whose bool local holds true;
 // "Remove Material Switch" with CompData's member: this call's parameter copy, never the saved list) has its argument set to
 // the remembered value, one call as the stock restore makes it, only while the component still shows the effect's value
@@ -69,9 +95,12 @@
 // write of the flag drops the remembered value. Equivalence: where the flag was what the restore writes, nothing changes.
 #include "common.h"
 
+#include <array>
 #include <atomic>
 #include <cstring>
+#include <functional>
 #include <memory>
+#include <utility>
 #include <windows.h>
 
 namespace opf {
@@ -128,6 +157,7 @@ constexpr size_t kFieldClass = 0x08, kFieldNext = 0x18, kFieldName = 0x20, kProp
 constexpr size_t kFrameNode = 0x10, kFrameObject = 0x18, kFrameCode = 0x20, kFrameLocals = 0x28;
 constexpr size_t kArrayChunks = 0x10, kArrayNum = 0x24, kItemSize = 24, kItemFlags = 8, kItemSerial = 16;
 constexpr int32_t kItemDead = (1 << 21) | (1 << 28) | (1 << 29);  // EInternalObjectFlags Garbage, Unreachable, PendingKill
+constexpr int32_t kItemUnreachable = 1 << 28;
 // Script bytecode (UE 5.3 EExprToken): EX_LocalVariable 0x00 + FProperty* (8 bytes), EX_EndFunctionParms 0x16
 constexpr uint8_t kExLocal = 0x00, kExEndParms = 0x16;
 // EX_StructMemberContext 0x42 + member FProperty* + the struct expression (ScriptSerialization.h); FBoolProperty ByteOffset
@@ -136,7 +166,7 @@ constexpr uint8_t kExStructMember = 0x42;
 constexpr size_t kBoolByteOffset = 0x71, kBoolByteMask = 0x72, kBoolFieldMask = 0x73;
 
 constexpr int kPlaced = 4;        // instances remembered per slot (the newest)
-constexpr int kMaxEntries = 1024;  // mesh slots remembered at once (more: not followed, counted, logged once)
+constexpr int kMaxEntries = 1024;  // places remembered at once, the ones at rest too (all open and one more: not followed, logged once)
 constexpr int kMaxRooted = 256;    // originals kept from garbage collection at once (more: not kept, counted, logged once)
 constexpr int32_t kItemRootSet = 1 << 30;  // EInternalObjectFlags::RootSet (UObjectBase::AddToRoot sets it in the item)
 
@@ -160,33 +190,32 @@ struct Ref {
     int32_t index = -1, serial = 0;
     NameId name;
 };
+// One place on a character: a material slot of one of its meshes, with the material that belongs there and the effects'
+// instances put on it. Clothing in child actors is made anew as a whole ACTOR whenever a ring or a weapon goes on or off
+// (first person), and the new actor wears what the old one wore: neither mesh nor actor says "the same piece", the child
+// actor component that makes the actor does (HolderOf). Open: an instance is on it and its own material is known. At rest:
+// restored (or its own material not known); what was seen there stays remembered, since the blueprint's saved lists still
+// hold those instances.
 struct Entry {
-    Ref comp;              // the mesh
+    Ref comp;              // the mesh (with a holder: the last one seen)
+    Ref holder;            // the child actor component that makes the mesh's actor (none: the place is the mesh itself)
+    const uint8_t* cls = nullptr;  // the class of the mesh's actor (another item from the same holder: another place)
     int32_t slot = 0;      // its material slot
     Ref by;                // the status-effect component that switched it
-    Ref orig;              // what the slot showed before that component's first switch
-    Ref placed[kPlaced];   // the instances that component has put on the slot since (newest last)
+    Ref orig;              // its own material: the last one seen there that is no effect's instance (none: not known)
+    Ref base;              // clothing whose own one is an instance the game made: the material file it was made from (OwnFromFile)
+    Ref placed[kPlaced];   // the instances that component has put there (newest last)
+    Ref form[kPlaced];     // each one's effect: the component's form as it was put on (none: not known)
     int n = 0;
     bool reset = false;    // the slot was changed by something else while switched (its original taken anew)
     bool rooted = false;   // this entry put the original in UE's root set (kept from garbage collection until released)
     bool shown = false;    // its hold was released because the slot showed another material (taken again once it shows
                            // the original or a placed instance again)
+    bool through = false;  // its last restore was the game's own: the instance of an effect that is still on (see StillOn)
+    uint8_t quiet = 0;     // waiting for a new mesh: sweeps in a row in which the component had no switch effect on
+    int64_t quietMs = 0;   // the clock at the first of them
+    uint32_t restNo = 0;   // at rest: the oldest goes first when the table is full
 };
-struct Recent {           // an entry just restored (kept for the restores of the other meshes of the same pass)
-    Ref by;
-    Ref comp;
-    int32_t slot = 0;
-    Ref orig;
-};
-constexpr int kRecent = 512;
-struct Former {           // an instance a component put on a slot, kept after that slot's restore: the blueprint's saved
-                          // list can still hold it (a later start of the same effect reuses the list without a new snapshot)
-    Ref by;
-    Ref comp;
-    int32_t slot = 0;
-    Ref mid;
-};
-constexpr int kFormer = 1024;
 enum Kind { kNone = 0, kApply = 1, kRemove = 2 };
 struct Fn {                // one of the two blueprint functions (resolved on its first call)
     const uint8_t* node = nullptr;
@@ -209,8 +238,17 @@ struct BitLoc {             // a reflected bool of the component's classes: byte
     uint8_t mask = 0;
     const uint8_t* owner = nullptr;
 };
-struct Cap {                // one component's flags as they were before the effect (bit k of each mask = flag k)
+struct FieldAt {             // a reflected property found once: its offset and the class declaring it
+    const uint8_t* owner = nullptr;
+    uint32_t off = 0;
+};
+struct Cap {                // one mesh's flags as they were before the effect (bit k of each mask = flag k)
     Ref comp;
+    Ref holder;             // as Entry's: a piece made anew gets its flags back too
+    const uint8_t* cls = nullptr;
+    bool moved = false;     // the mesh is not the one the flags were remembered on (its attach parent is another object)
+    bool through = false;   // the last restore was an effect's that is still on (see StillOn): asked for the wearer, not the owner
+    uint8_t undo = 0;       // the last restore's value was changed by us (bit k): the game's was the other one
     uint8_t have = 0;       // a value is remembered
     uint8_t val = 0;        // the value before the effect
     uint8_t restored = 0;   // the restore wrote it back (a repeat restore keeps it while the component still shows it)
@@ -228,7 +266,7 @@ struct State {
     uint8_t* objArray = nullptr;
     uint32_t getSlot = 0;
     // resolved on the first call from a status-effect component
-    NameId bpcName, applyName, removeName, applyIdx, applyMat, removeIdx, removeMat, intName, objName, midName;
+    NameId bpcName, applyName, removeName, applyIdx, applyMat, removeIdx, removeMat, intName, objName, midName, compName;
     int rooted = 0;        // entries with rooted == true
     bool preGc = false;    // our sweep runs in the pre-collection delegate (without it nothing is ever rooted)
     bool inPreGc = false;  // the sweep runs from the pre-collection delegate now (counted apart)
@@ -237,12 +275,13 @@ struct State {
     bool namesOk = false, namesLogged = false;
     Fn fn[3];
     // the remembered slots (game thread only)
-    Entry e[kMaxEntries];
-    int count = 0;
-    Recent recent[kRecent];
-    int recentNext = 0;
-    Former former[kFormer];
-    int formerNext = 0;
+    Entry e[kMaxEntries];  // [0, count) open, [count, places) at rest
+    int count = 0, places = 0;
+    uint32_t restNo = 0;
+    bool placeOk = false, placeLogged = false, holderLogged = false;
+    NameId actorName, parentName, weakName, childName, instParentName, formField;
+    FieldAt parentAt, childAt, attachAt, instParentAt, formAt;  // Actor.ParentComponent, ChildActorComponent.ChildActor,
+                                                               // SceneComponent.AttachParent, MaterialInstance.Parent, the component's form
     uint32_t gen = 0;
     // Phase B (each piece on its own: exec detoured, its flag found on the component's classes)
     ExecFn bitOrig[kBits] = {};
@@ -270,11 +309,20 @@ std::atomic<uint64_t> g_rootedTotal{0}, g_rootFull{0}, g_releasedGone{0}, g_rele
     g_retaken{0}, g_handedOver{0}, g_preGcCalls{0};
 std::atomic<uint64_t> g_applies{0}, g_corrected{0}, g_aliased{0}, g_normal{0}, g_otherWrite{0}, g_untracked{0}, g_full{0}, g_otherBpc{0},
     g_shape{0};
+// meshes made anew: a place found again on its new mesh at a switch / at a restore, places no longer waited for (no effect
+// any more), restores that would have put an instance on a slot showing a material of its own; restores let through because
+// the instance's effect is still on, and of those the ones the sweep had to put right later
+std::atomic<uint64_t> g_againApply{0}, g_againRemove{0}, g_waitEnded{0}, g_keptShown{0}, g_stillOn{0}, g_stillOnSwept{0},
+    g_ownFile{0};
 // Phase B, per flag: remembered at a start, restores given the remembered value, of them where it differs from the game's,
 // restores left to the game (guard), other writes that dropped a remembered value; components not followed (table full)
 std::atomic<uint64_t> g_bitCaptured[kBits], g_bitRestored[kBits], g_bitCorrected[kBits], g_bitLeft[kBits], g_bitOther[kBits],
     g_capFull{0};
 std::atomic<DWORD> g_testGt{0};  // self-test: the thread that counts as the game thread (0: the game's own only)
+// SwitchLookApplyFix (below, GitHub #107): what the detours tell it
+std::atomic<bool> g_missOn{false};
+using PeFn = void (*)(void* obj, void* fn, void* parms);
+void MissSeeCall(const uint8_t* stack, bool start);
 
 bool Fail(const char* why)
 {
@@ -418,6 +466,7 @@ bool ResolveNames()
     g.intName = Lookup(L"IntProperty");
     g.objName = Lookup(L"ObjectProperty");
     g.midName = Lookup(L"MaterialInstanceDynamic");
+    g.compName = Lookup(L"ActorComponent");  // (not needed for the rest: without it OrigGoing is as strict as before)
     g.namesOk = g.applyName.valid() && g.removeName.valid() && g.applyIdx.valid() && g.applyMat.valid() && g.removeIdx.valid() &&
                 g.removeMat.valid() && g.intName.valid() && g.objName.valid() && g.midName.valid();
     if (!g.namesOk && !g.namesLogged) {
@@ -578,6 +627,7 @@ void ReleaseAll()
             ClearRoot(g.e[i].orig);
         }
     g.count = 0;
+    g.places = 0;
     g.rooted = 0;
     g.anyShown = false;
 }
@@ -594,6 +644,7 @@ bool OuterGone(const uint8_t* p)
     const uint8_t* const o = Ptr(p, kObjOuter);
     return o && Gone(o);
 }
+bool HasSuper(const uint8_t* cls, const uint8_t* owner);
 // Anything up the object's outer chain (component, actor, level, world, package) is gone or being destroyed: a world torn
 // down (LoadMap marks all its objects garbage) or a streamed-out level prepared for collection
 bool ChainGone(const uint8_t* p)
@@ -606,52 +657,137 @@ bool ChainGone(const uint8_t* p)
     }
     return false;
 }
-// The entry's character is going away: its mesh, the status-effect component, anything up either one's outer chain (owner,
-// level, world)
-bool OwnerGone(const Entry& e)
+// The place is going away: its status-effect component, or what it hangs on (the child actor component that makes the
+// piece, else the mesh), is gone or being destroyed, or anything up their outer chains (owner, level, world)
+bool PlaceGoing(const Entry& e)
 {
-    return !Alive(e.comp) || !Alive(e.by) || ChainGone(e.comp.p) || ChainGone(e.by.p);
+    const Ref& at = e.holder.p ? e.holder : e.comp;
+    return !Alive(e.by) || ChainGone(e.by.p) || !Alive(at) || ChainGone(at.p);
+}
+// The original, or anything up its outer chain, is gone or being destroyed. Destroyed components and actors in that chain do
+// not count (marked, not yet being freed: the material holds them): the first-person clothing's own instances were made on
+// the meshes of a much earlier actor and are handed on to each new one, so the game itself keeps that dead mesh and actor as
+// long as the instances are in use; a hold adds no object to that. The level, the world and the package still count.
+bool OrigGoing(const Ref& orig)
+{
+    if (!Alive(orig)) return true;
+    const uint8_t* p = orig.p;
+    for (int depth = 0; depth < 16; ++depth) {
+        const uint8_t* const o = Ptr(p, kObjOuter);
+        if (!o) return false;
+        if (Gone(o)) {
+            int32_t index = -1, flags = 0, serial = 0;
+            uint8_t* at = nullptr;
+            const uint8_t* const cls = Ptr(o, kObjClass);
+            if (!Rd(o + kObjIndex, &index) || !ItemOf(index, &at, &flags, &serial) || at != o || (flags & kItemUnreachable) ||
+                !Ptr(o, kObjOuter) ||
+                !((g.compName.valid() && ClassNamed(cls, g.compName)) || (g.actorName.valid() && ClassNamed(cls, g.actorName))))
+                return true;
+        }
+        p = o;
+    }
+    return false;
 }
 bool InPlaced(const Entry& e, const uint8_t* m);
+bool ItemChanged(const Entry& e);
+bool OwnFromFile(Entry& e);
+bool MeshThere(const Ref& comp, const Ref& holder, const uint8_t* cls);
+int BpcState(const uint8_t* bpc, const uint8_t* mesh = nullptr);
+int64_t IdleNowMs();
+constexpr int64_t kIdleMinMs = 1000;
+constexpr int kIdleNeed = 3;
+bool IsOpen(const Entry* e) { return e - g.e < g.count; }
+// An effect's instance is on the place (its own material is known and can be put back)
+Entry* Open(Entry* e)
+{
+    if (IsOpen(e)) return e;
+    std::swap(*e, g.e[g.count]);
+    return &g.e[g.count++];
+}
+// Restored: its original is no longer held; what was seen there stays remembered
+Entry* Rest(Entry* e)
+{
+    if (!IsOpen(e)) return e;
+    Release(*e);
+    e->reset = e->shown = e->through = false;
+    e->quiet = 0;
+    e->restNo = ++g.restNo;
+    Entry* const last = &g.e[--g.count];
+    if (e != last) std::swap(*e, *last);
+    return last;
+}
+void Forget(Entry* e)
+{
+    e = Rest(e);
+    *e = g.e[--g.places];
+}
+// A place whose mesh is gone and whose component has had no switch effect on (none in its pawn's list, not starting, not
+// fading; unknown counts the same) for kIdleNeed sweeps and kIdleMinMs: no restore is due any more
+bool WaitOver(Entry& e)
+{
+    if (BpcState(e.by.p) == 0) {
+        e.quiet = 0;
+        return false;
+    }
+    const int64_t now = IdleNowMs();
+    if (!g.inPreGc && e.quiet < 255 && ++e.quiet == 1) e.quietMs = now;
+    return e.quiet >= kIdleNeed && now - e.quietMs >= kIdleMinMs;
+}
 // Kept originals are released (a kept material holds its outer chain: the mesh, the character, its level and world):
-//  - and forgotten, when the original, anything up its outer chain, the mesh or the status-effect component (or their
-//    chains) is gone or being destroyed;
+//  - and the place forgotten, when the place itself is going (PlaceGoing);
+//  - and the file it was made from is the place's own material from then on, when the original (or the level, world above
+//    it) is going (OwnFromFile; without one the place is put at rest, its own material not known);
+//  - and the place put at rest, when its piece's mesh is gone and another item is there (ItemChanged) or the wait for a new
+//    mesh is over (WaitOver);
 //  - kept remembered but no longer held, when the slot shows neither the original nor one of the instances placed on it
 //    (the game changed the slot: an outfit or appearance rebuilt; the restore then works as before the hold: the
 //    original if it is still alive, else the game's write);
 //  - all of them once the key is off.
 // Every 16th frame while any are kept, and in the pre-collection delegate before every garbage collection's reachability
-// analysis (so no hold of ours ever keeps a world or level alive through the collection that is meant to free it).
+// analysis (so no hold of ours ever keeps a world or level alive through the collection that is meant to free it). Places
+// at rest hold nothing; the ones that are gone are forgotten there too.
 void SweepRooted()
 {
-    if (!g.rooted && !g.anyShown) return;
-    if (!g_on.load(std::memory_order_relaxed)) {
+    const bool on = g_on.load(std::memory_order_relaxed);
+    if (on && g.inPreGc)
+        for (int i = g.places - 1; i >= g.count; --i)
+            if (PlaceGoing(g.e[i])) Forget(&g.e[i]);
+    if (!g.rooted && !g.anyShown && (!on || g.inPreGc || !g.count)) return;  // (else: entries waiting without a hold)
+    if (!on) {
         ReleaseAll();
         return;
     }
     // every entry's state first, held or not (review gh48rev3): a hold is handed over only to an entry of the same object
     // that is itself fine, never to one that is going or shows another material (else it would stay held through the very
     // collection this sweep runs for, or go back and forth between two changed slots)
-    uint8_t st[kMaxEntries];  // 0 fine, 1 the slot shows another material, 2 gone or going
-    bool held[kMaxEntries];
+    enum : uint8_t { kFine, kOtherShown, kRests, kOrigGoes, kGoes };
+    uint8_t st[kMaxEntries];
+    bool held[kMaxEntries];  // (or waiting for a new mesh)
     for (int i = 0; i < g.count; ++i) {
         Entry& e = g.e[i];
         held[i] = e.rooted;
-        if (OwnerGone(e) || Gone(e.orig.p) || ChainGone(e.orig.p)) {
-            st[i] = 2;
-            continue;
+        if (PlaceGoing(e)) {
+            st[i] = kGoes;
+        } else if (OrigGoing(e.orig)) {
+            st[i] = kOrigGoes;
+        } else if (!MeshThere(e.comp, e.holder, e.cls) || ChainGone(e.comp.p)) {  // the piece's mesh is gone, its maker is there
+            held[i] = true;
+            const bool over = WaitOver(e);
+            st[i] = over || ItemChanged(e) ? kRests : kFine;
+            if (over) ++g_waitEnded;
+        } else {
+            uint8_t* const cur = CurrentMaterial(e.comp.p, e.slot);
+            st[i] = cur && cur != e.orig.p && !InPlaced(e, cur) ? kOtherShown : kFine;
         }
-        uint8_t* const cur = CurrentMaterial(e.comp.p, e.slot);
-        st[i] = cur && cur != e.orig.p && !InPlaced(e, cur) ? 1 : 0;
     }
     bool anyShown = false;
     for (int i = 0; i < g.count; ++i) {
         Entry& e = g.e[i];
-        if (e.rooted && st[i] != 0) {
+        if (e.rooted && st[i] != kFine) {
             e.rooted = false;
             int to = -1;
             for (int k = 0; k < g.count && to < 0; ++k)
-                if (k != i && st[k] == 0 && !g.e[k].rooted && SameRef(g.e[k].orig, e.orig)) to = k;
+                if (k != i && st[k] == kFine && !g.e[k].rooted && SameRef(g.e[k].orig, e.orig)) to = k;
             if (to >= 0) {
                 g.e[to].rooted = true;  // handed over: still held, not a release
                 g.e[to].shown = false;  // (it holds now: nothing to take again; review gh48rev4 nit)
@@ -659,61 +795,170 @@ void SweepRooted()
             } else {
                 --g.rooted;
                 ClearRoot(e.orig);
-                if (st[i] == 2) ++g_releasedGone; else ++g_releasedShown;
+                if (st[i] > kOtherShown) ++g_releasedGone; else ++g_releasedShown;
                 if (g.inPreGc) ++g_releasedPreGc;
-                if (st[i] == 1)  // every entry of this object may take it again once its slot is back
+                if (st[i] == kOtherShown)  // every entry of this object may take it again once its slot is back
                     for (int k = 0; k < g.count; ++k)
-                        if (st[k] != 2 && SameRef(g.e[k].orig, e.orig)) g.e[k].shown = true;
+                        if (st[k] <= kOtherShown && SameRef(g.e[k].orig, e.orig)) g.e[k].shown = true;
             }
         }
-        if (e.shown && st[i] == 0 && !e.rooted) {  // the slot shows the original or a placed instance again: held again
+        if (e.shown && st[i] == kFine && !e.rooted) {  // the slot shows the original or a placed instance again: held again
             e.shown = false;
             RootOrig(&e);
             if (e.rooted) ++g_retaken;
         }
-        if (e.shown && st[i] != 2) anyShown = true;
+        if (e.shown && st[i] <= kOtherShown) anyShown = true;
     }
     g.anyShown = anyShown;
-    for (int i = g.count - 1; i >= 0; --i) {  // entries that held an original and are gone are forgotten
-        if (st[i] != 2 || !held[i]) continue;
-        g.e[i] = g.e[--g.count];
+    for (int i = g.count - 1; i >= 0; --i) {  // only entries that held an original (or waited): the others hold nothing up
+        if (st[i] == kOrigGoes && OwnFromFile(g.e[i])) continue;  // (stays open: its own material is known again)
+        if (st[i] <= kOtherShown || !held[i]) continue;
+        if (st[i] == kOrigGoes) g.e[i].orig = g.e[i].base = Ref{};  // (never put back: it would hold the level that is going)
+        if (st[i] == kGoes) Forget(&g.e[i]); else Rest(&g.e[i]);
         st[i] = st[g.count];
         held[i] = held[g.count];
     }
 }
 
-// The entry of this live mesh's slot; an entry of a mesh gone since (another object at its address now) is dropped
-Entry* Find(const uint8_t* comp, int32_t slot)
+// ---- which place is it ----
+bool FieldOf(FieldAt& at, const uint8_t* cls, const NameId& name, const NameId& fc);
+// The names a place needs (engine names, there from the start; `form` once the blueprint's class is loaded). Any of them
+// missing only turns its part off: no holder (a place is its mesh, as for the body), no effect known for an instance
+void PlaceNames()
 {
-    for (int i = 0; i < g.count; ++i) {
-        if (g.e[i].comp.p != comp || g.e[i].slot != slot) continue;
-        if (Alive(g.e[i].comp)) return &g.e[i];
-        Release(g.e[i]);
-        g.e[i--] = g.e[--g.count];
+    if (g.placeOk) return;
+    g.actorName = Lookup(L"Actor");
+    g.parentName = Lookup(L"ParentComponent");
+    g.weakName = Lookup(L"WeakObjectProperty");
+    g.childName = Lookup(L"ChildActor");
+    g.instParentName = Lookup(L"Parent");
+    g.formField = Lookup(L"form");
+    if (!g.attachName.valid()) g.attachName = Lookup(L"AttachParent");
+    if (!g.objName.valid()) g.objName = Lookup(L"ObjectProperty");
+    if (!g.midName.valid()) g.midName = Lookup(L"MaterialInstanceDynamic");
+    if (!g.transientName.valid()) g.transientName = Lookup(L"/Engine/Transient");
+    g.placeOk = g.actorName.valid() && g.parentName.valid() && g.weakName.valid() && g.childName.valid() && g.instParentName.valid() &&
+                g.formField.valid() && g.attachName.valid() && g.objName.valid() && g.midName.valid() && g.transientName.valid();
+    if (!g.placeOk && !g.placeLogged) {
+        g.placeLogged = true;
+        Log("[switchlook] some names of a character's clothing or of the effect not found (child actor %d, attach parent %d, effect "
+            "form %d): what needs them works as if it were not there", g.parentName.valid() && g.weakName.valid() && g.childName.valid(),
+            g.attachName.valid(), g.formField.valid());
+    }
+}
+// The child actor component that made this mesh's actor (AActor.ParentComponent, a weak pointer), if that actor is the one
+// it holds now; none for a mesh of the character itself, a bow, a quiver
+uint8_t* HolderOf(const uint8_t* mesh)
+{
+    const uint8_t* const actor = Ptr(mesh, kObjOuter);
+    if (!actor || Gone(actor)) return nullptr;
+    PlaceNames();
+    const uint8_t* const cls = Ptr(actor, kObjClass);
+    if (!FieldOf(g.parentAt, cls, g.parentName, g.weakName)) {
+        if (!g.holderLogged && g.actorName.valid() && ClassNamed(cls, g.actorName)) {
+            g.holderLogged = true;
+            Log("[switchlook] Actor.ParentComponent not found: clothing made anew in the middle of an effect is not recognised");
+        }
+        return nullptr;
+    }
+    int32_t weak[2] = {-1, 0};  // FWeakObjectPtr: index, serial (0: none)
+    uint8_t* h = nullptr;
+    int32_t flags = 0, serial = 0;
+    if (!Rd(actor + g.parentAt.off, &weak) || !weak[1] || !ItemOf(weak[0], &h, &flags, &serial) || !h || serial != weak[1] ||
+        (flags & kItemDead) || !FieldOf(g.childAt, Ptr(h, kObjClass), g.childName, g.objName) || Ptr(h, g.childAt.off) != actor)
+        return nullptr;
+    return h;
+}
+// The place's maker has made an actor of another class since: another item is worn there
+bool ItemChanged(const Entry& e)
+{
+    if (!e.holder.p || !FieldOf(g.childAt, e.holder.cls, g.childName, g.objName)) return false;
+    const uint8_t* const child = Ptr(e.holder.p, g.childAt.off);
+    return child && !Gone(child) && Ptr(child, kObjClass) != e.cls;
+}
+// The mesh seen last is still there and still this piece's. (Address, index, class, name and outer can all come back after a
+// garbage collection: every item's root mesh has one name, and a new actor can be at an old one's address)
+bool MeshThere(const Ref& comp, const Ref& holder, const uint8_t* cls)
+{
+    return Alive(comp) && Ptr(comp.outer, kObjClass) == cls && (!holder.p || HolderOf(comp.p) == holder.p);
+}
+// Is it the remembered piece's mesh, the one seen last or one made since (`h`: the mesh's holder)?
+bool SamePiece(const Ref& comp, const Ref& holder, const uint8_t* cls, const uint8_t* mesh, const uint8_t* h)
+{
+    if (cls != Ptr(Ptr(mesh, kObjOuter), kObjClass)) return false;
+    if (!holder.p) return comp.p == mesh && Alive(comp);
+    return holder.p == h && comp.name == NameOf(mesh) && Alive(holder);
+}
+// The place of this live mesh's slot for this component, open or at rest
+Entry* PlaceOf(const uint8_t* comp, const uint8_t* bpc, int32_t slot)
+{
+    const uint8_t* const h = HolderOf(comp);
+    for (int i = 0; i < g.places; ++i) {
+        Entry& e = g.e[i];
+        if (e.slot != slot || e.by.p != bpc || (e.comp.p != comp && (!h || e.holder.p != h))) continue;
+        if (!Alive(e.by) || (!e.holder.p && !Alive(e.comp))) Forget(&g.e[i--]);  // (another object at its address now)
+        else if (SamePiece(e.comp, e.holder, e.cls, comp, h)) {
+            OwnFromFile(e);
+            return &e;
+        }
     }
     return nullptr;
 }
-void Drop(Entry* e)
+// The material file a dynamic instance was made from (its Parent; the engine allows only files there); none for a file
+Ref FileOf(const uint8_t* m)
 {
-    const int i = static_cast<int>(e - g.e);
-    if (i < 0 || i >= g.count) return;
-    Release(g.e[i]);
-    g.e[i] = g.e[--g.count];
+    if (!m || !g.midName.valid() || !ClassNamed(Ptr(m, kObjClass), g.midName)) return Ref{};
+    PlaceNames();
+    if (!FieldOf(g.instParentAt, Ptr(m, kObjClass), g.instParentName, g.objName)) return Ref{};
+    return MakeRef(Ptr(m, g.instParentAt.off));
 }
-void Sweep()
+// `m` is the place's own material from now on (`fx`: an effect's instance; what those are made from is nobody's own)
+void SetOwn(Entry* e, uint8_t* m, const uint8_t* fx)
 {
-    for (int i = g.count - 1; i >= 0; --i)
-        if (!Alive(g.e[i].comp) || !Alive(g.e[i].by)) {
-            Release(g.e[i]);
-            g.e[i] = g.e[--g.count];
-        }
+    e->orig = MakeRef(m);
+    e->base = e->holder.p ? FileOf(m) : Ref{};
+    if (e->base.p && e->base.p == FileOf(fx).p) e->base = Ref{};
 }
+// The place's own material is an instance the game made, and it is gone or going (its level or world is, and every object in
+// it): it can be neither held nor put back. Then the file it was made from is the place's own. That is what the game shows
+// after the same map change without an effect: the clothing made anew in the new world wears the files, and in first person the
+// player's tick makes a new instance of each (only for its wall clipping parameter). The first-person clothing's instances are
+// made on its meshes, so a fast travel or a door to another map takes them all; the third-person clothing wears the files
+// themselves. Only for clothing (a place with a maker): the head's and body's instances carry the character's looks, no file
+// has those; they are made on the character's own meshes and last as long. No file, or gone too: false, nothing changed
+bool OwnFromFile(Entry& e)
+{
+    if (!e.base.p || !e.orig.p || !OrigGoing(e.orig) || OrigGoing(e.base)) return false;
+    Release(e);
+    e.orig = e.base;
+    e.base = Ref{};
+    e.shown = false;
+    ++g_ownFile;
+    return true;
+}
+// The open entry of this live mesh's slot
+Entry* Find(const uint8_t* comp, int32_t slot)
+{
+    for (int i = 0; i < g.count; ++i)
+        if (g.e[i].comp.p == comp && g.e[i].slot == slot && MeshThere(g.e[i].comp, g.e[i].holder, g.e[i].cls)) return &g.e[i];
+    return nullptr;
+}
+// A new place, at rest. The table (almost) full: the ones that are gone make room, then the one longest at rest
 Entry* Insert()
 {
-    if (g.count * 4 >= kMaxEntries * 3) Sweep();
-    if (g.count >= kMaxEntries) return nullptr;
-    Entry* const e = &g.e[g.count++];
+    if (g.places * 4 >= kMaxEntries * 3)
+        for (int i = g.places - 1; i >= 0; --i)
+            if (!Alive(g.e[i].by) || !Alive(g.e[i].holder.p ? g.e[i].holder : g.e[i].comp)) Forget(&g.e[i]);
+    if (g.places >= kMaxEntries && g.places > g.count) {
+        int old = g.count;
+        for (int i = g.count + 1; i < g.places; ++i)
+            if (g.e[i].restNo < g.e[old].restNo) old = i;
+        Forget(&g.e[old]);
+    }
+    if (g.places >= kMaxEntries) return nullptr;
+    Entry* const e = &g.e[g.places++];
     *e = Entry{};
+    e->restNo = ++g.restNo;
     return e;
 }
 bool InPlaced(const Entry& e, const uint8_t* m)
@@ -723,34 +968,65 @@ bool InPlaced(const Entry& e, const uint8_t* m)
         if (e.placed[k].p == m && Alive(e.placed[k])) return true;
     return false;
 }
-bool PlacedAnywhere(const uint8_t* m)
+// Did a status-effect component put `m` on any slot (as far as remembered)?
+bool Noted(const uint8_t* m)
 {
     if (!m) return false;
-    for (int i = 0; i < g.count; ++i)
+    for (int i = 0; i < g.places; ++i)
         if (InPlaced(g.e[i], m)) return true;
-    for (const Former& f : g.former)
-        if (Is(f.mid, m)) return true;
     return false;
 }
-// Did this component put `m` on this slot before (an instance kept from an earlier, restored switch)?
-bool FormerlyPlaced(const uint8_t* bpc, const uint8_t* comp, int32_t idx, const uint8_t* m)
+// Did this component put `m` on this slot of any mesh (the blueprint's instances are shared by the meshes of one name)? And
+// for which effect
+bool NotedBy(const uint8_t* bpc, int32_t idx, const uint8_t* m, Ref* form)
 {
-    if (!m) return false;
-    for (const Former& f : g.former)
-        if (f.slot == idx && f.mid.p == m && f.by.p == bpc && f.comp.p == comp && Alive(f.mid) && Alive(f.by) && Alive(f.comp))
-            return true;
-    return false;
+    bool found = false;
+    for (int i = 0; m && i < g.places; ++i) {
+        const Entry& e = g.e[i];
+        if (e.slot != idx || e.by.p != bpc) continue;
+        for (int k = 0; k < e.n; ++k) {
+            if (e.placed[k].p != m || !Alive(e.placed[k]) || !Alive(e.by)) continue;
+            found = true;
+            *form = e.form[k];
+            if (form->p) return true;
+        }
+    }
+    return found;
 }
-void Push(Entry* e, uint8_t* mat)
+// An instance nobody noted (the key switched on in the middle of an effect) that must be a status effect's: a dynamic
+// instance in the transient package, made from the same material as one known to be
+bool FxLike(const uint8_t* m, const uint8_t* fx)
 {
-    if (!mat || InPlaced(*e, mat)) return;
+    if (!m || !fx || !g.midName.valid() || !g.transientName.valid() || !ClassNamed(Ptr(m, kObjClass), g.midName)) return false;
+    const uint8_t* const o = Ptr(m, kObjOuter);
+    if (!o || NameOf(o) != g.transientName || Ptr(o, kObjOuter)) return false;
+    if (!FieldOf(g.instParentAt, Ptr(m, kObjClass), g.instParentName, g.objName)) return false;
+    const uint8_t* const p = Ptr(m, g.instParentAt.off);
+    return p && HasSuper(Ptr(fx, kObjClass), g.instParentAt.owner) && Ptr(fx, g.instParentAt.off) == p;
+}
+// Remembered as the newest on the place (one known already moves up: the ring's, given back at each end of an effect over it,
+// is never pushed out by those). No room: a dead one goes, else the oldest
+void Push(Entry* e, uint8_t* mat, const Ref& form)
+{
     const Ref r = MakeRef(mat);
     if (!r.p) return;
-    if (e->n == kPlaced) {
-        memmove(e->placed, e->placed + 1, sizeof(Ref) * (kPlaced - 1));
+    int out = -1;
+    for (int k = 0; k < e->n; ++k)
+        if (SameRef(e->placed[k], r)) out = k;
+    if (out < 0 && e->n == kPlaced) {
+        for (int k = 0; k < kPlaced && out < 0; ++k)
+            if (!Alive(e->placed[k])) out = k;
+        if (out < 0) out = 0;
+    }
+    if (out >= 0) {
+        for (int k = out; k + 1 < e->n; ++k) {
+            e->placed[k] = e->placed[k + 1];
+            e->form[k] = e->form[k + 1];
+        }
         --e->n;
     }
-    e->placed[e->n++] = r;
+    e->placed[e->n] = r;
+    e->form[e->n++] = form;
 }
 
 // Logs: the first 20 events, then at most one every 5 s
@@ -767,172 +1043,198 @@ bool LogDue()
     return false;
 }
 
-void Trace(const char*, const uint8_t*, int32_t, const uint8_t*, const uint8_t*, const uint8_t*) {}
-void TraceWhy(const Ref&) {}
+void TraceAnew() {}
+void Trace(const char*, const uint8_t*, int32_t, const uint8_t*, const uint8_t*, const uint8_t*, bool = false) {}
 
+Ref FormNow(const uint8_t* bpc);
+bool StillOn(const uint8_t* bpc, const uint8_t* mesh, const Ref& form);
+void FlagsStillOn(uint8_t* comp);
+
+// Another live status-effect component's instance is on this slot: left as the game does it. (`clear`: an entry whose
+// component is gone is forgotten)
+bool OthersEntry(const uint8_t* comp, const uint8_t* bpc, int32_t idx, bool clear)
+{
+    Entry* const e = Find(comp, idx);
+    if (!e || Is(e->by, bpc)) return false;
+    if (Alive(e->by) || !clear) return true;
+    Forget(e);
+    return false;
+}
+// An effect's instance `mat` goes on the slot. If the slot shows an effect's instance now, its own material stays what it
+// was (or stays unknown); else what it shows is its own material from now on. Either way the instance is noted
+Entry* PutOn(uint8_t* comp, uint8_t* bpc, int32_t idx, uint8_t* mat, const Ref& form, uint8_t* cur, const char** rule, bool* newMesh)
+{
+    Entry* e = PlaceOf(comp, bpc, idx);
+    const bool open = e && IsOpen(e), same = e && e->comp.p == comp;
+    const bool fx = Noted(cur) || FxLike(cur, mat);
+    const Ref c = MakeRef(comp), b = MakeRef(bpc), o = fx ? Ref{} : MakeRef(cur);
+    *newMesh = e && !same;
+    if (!c.p || !b.p) {
+        if (e) Rest(e);
+        ++g_untracked;
+        *rule = "own-unknown";
+        return nullptr;
+    }
+    const bool keeps = fx && e && e->orig.p && (open || Alive(e->orig));
+    if (!e) e = Insert();
+    if (!e) {
+        if (g_full++ == 0) Log("[switchlook] %d mesh slots followed at once: more are left as the game does them", kMaxEntries);
+        *rule = "table-full";
+        return nullptr;
+    }
+    if (*newMesh && (open || fx)) ++g_againApply;
+    e->comp = c;
+    e->holder = MakeRef(HolderOf(comp));
+    e->cls = Ptr(c.outer, kObjClass);
+    e->slot = idx;
+    e->by = b;
+    e->quiet = 0;
+    e->through = false;
+    if (keeps) {  // a switch over its own switch
+        e = Open(e);
+        RootOrig(e);
+        *rule = "over-own";
+    } else if (o.p) {
+        Release(*e);
+        e->reset = open && same;  // (something else changed the slot while it was switched)
+        e->shown = false;
+        SetOwn(e, cur, mat);
+        e = Open(e);
+        RootOrig(e);
+        *rule = "new-orig";
+    } else {  // no material, or an effect's instance of unknown origin
+        e = Rest(e);
+        e->orig = e->base = Ref{};
+        ++g_untracked;
+        *rule = "own-unknown";
+    }
+    Push(e, mat, form);
+    return e;
+}
 // "Apply All MID Data" is about to put `mat` on the slot
 void OnApply(uint8_t* comp, uint8_t* bpc, int32_t idx, uint8_t* mat)
 {
     ++g_applies;
     if (idx < 0 || idx > 255) return;
-    uint8_t* const cur = CurrentMaterial(comp, idx);
-    Entry* e = Find(comp, idx);
-    if (e && !Is(e->by, bpc)) {
-        if (Alive(e->by)) { ++g_otherBpc; Trace("apply other-bpc", comp, idx, mat, cur, bpc); return; }  // two status-effect components on one mesh: as the game does it
-        Drop(e);
-        e = nullptr;
-    }
-    if (e && InPlaced(*e, cur)) {  // a switch over its own switch: the original stays, the new instance is added
-        Push(e, mat);
-        Trace("apply over-own", comp, idx, mat, cur, bpc);
+    if (OthersEntry(comp, bpc, idx, true)) {  // two status-effect components on one mesh: as the game does it
+        ++g_otherBpc;
+        Trace("apply other-bpc", comp, idx, mat, nullptr, bpc);
         return;
     }
-    // the slot shows something this component did not put there: that is the slot's original now
-    if (!cur || PlacedAnywhere(cur)) {  // none, or a status-effect instance of unknown origin: not followed
-        if (e) Drop(e);
-        ++g_untracked;
-        Trace("apply untracked", comp, idx, mat, cur, bpc);
-        return;
-    }
-    const Ref c = MakeRef(comp), b = MakeRef(bpc), o = MakeRef(cur);
-    if (!c.p || !b.p || !o.p) {
-        if (e) Drop(e);
-        ++g_untracked;
-        return;
-    }
-    const bool reset = e != nullptr;  // an entry of this component whose slot something else changed since
-    if (!e) e = Insert();
-    if (!e) {
-        if (g_full++ == 0) Log("[switchlook] %d mesh slots followed at once: more are left as the game does them", kMaxEntries);
-        return;
-    }
-    Release(*e);
-    *e = Entry{};
-    e->comp = c;
-    e->slot = idx;
-    e->by = b;
-    e->orig = o;
-    e->reset = reset;
-    RootOrig(e);
-    Push(e, mat);
-    Trace("apply new-orig", comp, idx, mat, cur, bpc);
+    const char* rule = "";
+    bool newMesh = false;
+    const Entry* const e = PutOn(comp, bpc, idx, mat, FormNow(bpc), CurrentMaterial(comp, idx), &rule, &newMesh);
+    char what[48];
+    snprintf(what, sizeof what, "apply %s", rule);
+    Trace(what, comp, idx, mat, e ? e->orig.p : nullptr, bpc, newMesh);
 }
 
-// Is `mat` what the same slot of ANOTHER mesh of this component showed before its switch (an entry now, or one restored
-// just before)? The blueprint keeps one saved list per mesh NAME (MeshData), so of two meshes with one mesh asset (the
-// first- and third-person body, an outfit piece and its first-person copy) the second gets the first one's materials back.
-bool OtherMeshOriginal(const uint8_t* bpc, const uint8_t* comp, int32_t idx, const uint8_t* mat)
+// Is `mat` the own material of the same slot of ANOTHER mesh of this component? The blueprint keeps one saved list per mesh
+// NAME (MeshData), so of two meshes with one mesh asset (the first- and third-person body, an outfit piece and its
+// first-person copy) the second gets the first one's materials back. The other mesh may be gone by then (made anew in the
+// middle of the effect): it counts when its actor was of the class of this mesh's actor, as the two copies of one piece
+// are (the name starts with that class).
+bool OtherMeshOriginal(const uint8_t* bpc, const uint8_t* comp, const Entry* self, int32_t idx, const uint8_t* mat)
 {
-    if (!mat) return false;
-    for (int i = 0; i < g.count; ++i) {
+    const uint8_t* const cls = Ptr(Ptr(comp, kObjOuter), kObjClass);
+    for (int i = 0; mat && i < g.places; ++i) {
         const Entry& o = g.e[i];
-        if (o.slot == idx && o.orig.p == mat && o.by.p == bpc && o.comp.p != comp && Alive(o.orig) && Alive(o.by) && Alive(o.comp))
+        if (&o != self && o.slot == idx && o.orig.p == mat && o.by.p == bpc && o.comp.p != comp && Alive(o.orig) && Alive(o.by) &&
+            ((cls && o.cls == cls) || MeshThere(o.comp, o.holder, o.cls)))
             return true;
     }
-    for (const Recent& r : g.recent)
-        if (r.slot == idx && r.orig.p == mat && r.by.p == bpc && r.comp.p != comp && Alive(r.orig) && Alive(r.by) && Alive(r.comp))
-            return true;
     return false;
 }
 
-// A restore of a slot that has no entry any more: the same component restored it before (a re-cast of the same effect
-// takes the look off at once, and the effect's own end restores again from the same saved list). When the slot still
-// shows the original that restore put back and the game would now write a leftover instance of that slot or another
-// mesh's original of the same slot, the slot's own original is written again instead (else null: the game's write).
-uint8_t* OnRemoveAgain(uint8_t* comp, uint8_t* bpc, int32_t idx, uint8_t* mat)
+// A dynamic instance the game made for a mesh (its outer) of this mesh's item, this one or an earlier one: a first-person
+// piece's own material, handed on to each new mesh
+bool MadeForItem(const uint8_t* m, const uint8_t* comp)
 {
-    const Recent* last = nullptr;
-    for (int k = 1; k <= kRecent && !last; ++k) {
-        const Recent& r = g.recent[(g.recentNext - k + kRecent) % kRecent];
-        if (r.slot == idx && Is(r.by, bpc) && Is(r.comp, comp)) last = &r;
-    }
-    if (!last || !mat || mat == last->orig.p || !Alive(last->orig) || CurrentMaterial(comp, idx) != last->orig.p) {
-        Trace("remove no-entry", comp, idx, mat, last ? last->orig.p : nullptr, bpc);
-        return nullptr;
-    }
-    if (FormerlyPlaced(bpc, comp, idx, mat)) {
-        const uint64_t n = ++g_corrected;
-        ++g_again;
-        if (LogDue())
-            Log("[switchlook] repeat restore of slot %d on mesh %p would put back a status-effect instance (%p): the original it "
-                "shows (%p) kept (%llu so far)", idx, comp, mat, last->orig.p, static_cast<unsigned long long>(n));
-        Trace("remove again leftover", comp, idx, mat, last->orig.p, bpc);
-        return last->orig.p;
-    }
-    if (OtherMeshOriginal(bpc, comp, idx, mat)) {
-        const uint64_t n = ++g_aliased;
-        ++g_again;
-        if (LogDue())
-            Log("[switchlook] repeat restore of slot %d on mesh %p would put back another mesh's original (%p): its own (%p) kept "
-                "(%llu so far)", idx, comp, mat, last->orig.p, static_cast<unsigned long long>(n));
-        Trace("remove again own", comp, idx, mat, last->orig.p, bpc);
-        return last->orig.p;
-    }
-    Trace("remove no-entry", comp, idx, mat, last->orig.p, bpc);
-    return nullptr;
+    if (!m || !g.midName.valid() || !g.compName.valid() || !ClassNamed(Ptr(m, kObjClass), g.midName)) return false;
+    const uint8_t* const o = Ptr(m, kObjOuter);
+    return o && ClassNamed(Ptr(o, kObjClass), g.compName) && Ptr(Ptr(o, kObjOuter), kObjClass) == Ptr(Ptr(comp, kObjOuter), kObjClass);
 }
 
-void Retire(Entry* e);
-// "Remove Material Switch" is about to write `mat` back: the remembered original instead when `mat` is the same
-// component's own leftover instance on that slot, or another mesh's original of the same slot (else null: the game's
-// write as it is)
+// "Remove Material Switch" is about to write `mat` back. Returns what goes on the slot instead (null: the game's write):
+//  1. an instance whose effect is STILL ON for the wearer: the game is right (Invisibility over a Chameleon ring ends: bow
+//     and arrows get the ring's instance back, their only way to get it), the place stays open;
+//  2. the place's own material: the game is right;
+//  3. another instance this component switched to, or another mesh's own material: never right. A slot that shows a material
+//     of its own (a piece made anew in its real materials) keeps it; one that shows an instance gets its own one back, if
+//     it is known;
+//  4. anything else: the game's write.
 uint8_t* OnRemove(uint8_t* comp, uint8_t* bpc, int32_t idx, uint8_t* mat)
 {
-    Entry* const e = Find(comp, idx);
-    if (!e) return OnRemoveAgain(comp, bpc, idx, mat);
-    if (!Is(e->by, bpc)) { Trace("remove no-entry", comp, idx, mat, nullptr, bpc); return nullptr; }
+    uint8_t* const cur = CurrentMaterial(comp, idx);
+    const bool others = OthersEntry(comp, bpc, idx, false);
+    const char* rule = "";
+    bool newMesh = false;
+    Ref form;
+    Entry* e = others ? nullptr : PlaceOf(comp, bpc, idx);  // (first: a place whose mesh is another object now is forgotten)
+    const bool noted = NotedBy(bpc, idx, mat, &form);
+    if (noted && StillOn(bpc, comp, form)) {
+        ++g_stillOn;
+        if (!others) {
+            e = PutOn(comp, bpc, idx, mat, form, cur, &rule, &newMesh);
+            if (e) e->through = IsOpen(e);
+            FlagsStillOn(comp);
+        }
+        Trace("remove still-on", comp, idx, mat, nullptr, bpc, newMesh);
+        return nullptr;
+    }
+    const bool open = e && IsOpen(e), same = e && e->comp.p == comp;
+    const bool shows = cur && !Noted(cur) && !FxLike(cur, noted ? mat : e && e->n && Alive(e->placed[e->n - 1]) ? e->placed[e->n - 1].p : nullptr);  // no instance
+    const bool known = e && Alive(e->orig);
+    newMesh = e && !same;
+    if (newMesh && open) ++g_againRemove;
+    // clothing (a place with a maker) only: the saved list outlived an item taken off and put on again, and holds an instance
+    // of an earlier mesh of its first-person copy
+    const bool earlier = e && e->holder.p && MadeForItem(mat, comp) && Ptr(mat, kObjOuter) != comp;
+    const bool anew = newMesh || (e && e->holder.p && MadeForItem(cur, comp));
     uint8_t* sub = nullptr;
-    if (mat == e->orig.p) {
-        ++g_normal;
-        Trace("remove normal", comp, idx, mat, e->orig.p, bpc);
-    } else if ((InPlaced(*e, mat) || FormerlyPlaced(bpc, comp, idx, mat)) && Alive(e->orig) && Alive(e->comp)) {
-        sub = e->orig.p;
-        const uint64_t n = ++g_corrected;
-        if (LogDue())
-            Log("[switchlook] restore of slot %d on mesh %p would put back a status-effect instance (%p): its original (%p) put back "
-                "instead (%llu so far)", idx, comp, mat, sub, static_cast<unsigned long long>(n));
-        CrashEvent(kEvKey, reinterpret_cast<uint64_t>(comp), static_cast<uint64_t>(idx), 0, "switch look back");
-    } else if (!e->reset && Alive(e->orig) && Alive(e->comp) && OtherMeshOriginal(bpc, comp, idx, mat)) {
-        sub = e->orig.p;  // the same slot of another mesh of this component (one saved list for meshes of one name)
-        const uint64_t n = ++g_aliased;
-        if (LogDue())
-            Log("[switchlook] restore of slot %d on mesh %p would put back another mesh's original (%p): its own (%p) put back "
-                "instead (%llu so far)", idx, comp, mat, sub, static_cast<unsigned long long>(n));
-        CrashEvent(kEvKey, reinterpret_cast<uint64_t>(comp), static_cast<uint64_t>(idx), 1, "switch look own");
+    if (e && mat && mat == e->orig.p && (!shows || cur == mat || (same && !(earlier && anew)))) {
+        rule = open ? "remove normal" : "remove at-rest normal";
+        if (open) ++g_normal;
     } else {
-        ++g_otherWrite;
-        Trace(InPlaced(*e, mat) ? "remove placed-but-orig-gone" : "remove other", comp, idx, mat, e->orig.p, bpc);
-        TraceWhy(e->orig);
+        const bool fx = noted || (!shows && FxLike(mat, cur));
+        const bool other = !fx && e && mat && !e->reset &&
+                           ((newMesh && mat == e->orig.p) || earlier || OtherMeshOriginal(bpc, comp, e, idx, mat));
+        // a mesh made anew in its real materials: what it shows is its own from now on. (The mesh seen last showing something
+        // else: its remembered one, as ever, unless the game made that something for this item: a new mesh at the old one's
+        // address, or a new look)
+        if ((fx || other) && shows && cur != mat && !(known && cur == e->orig.p) && (fx || anew) && !(known && open && !anew)) {
+            sub = cur;
+            const uint64_t n = ++g_keptShown;
+            if (LogDue())
+                Log("[switchlook] restore of slot %d on mesh %p would put %s (%p) on a slot that shows a material of its own: that one (%p) "
+                    "kept (%llu so far)", idx, comp, fx ? "a status-effect instance" : "another mesh's original", mat, cur,
+                    static_cast<unsigned long long>(n));
+            rule = "remove kept-shown";
+        } else if ((fx || other) && known && (open || !shows || cur == e->orig.p)) {
+            sub = e->orig.p;
+            const uint64_t n = fx ? ++g_corrected : ++g_aliased;
+            if (!open) ++g_again;
+            if (LogDue())
+                Log("[switchlook] restore of slot %d on mesh %p would put back %s (%p): its original (%p) put back instead (%llu so far)%s",
+                    idx, comp, fx ? "a status-effect instance" : "another mesh's original", mat, sub, static_cast<unsigned long long>(n),
+                    open ? "" : " (a repeat restore)");
+            CrashEvent(kEvKey, reinterpret_cast<uint64_t>(comp), static_cast<uint64_t>(idx), fx ? 0 : 1, "switch look back");
+            rule = fx ? (open ? "remove own-back" : "remove at-rest own-back") : (open ? "remove own-not-copys" : "remove at-rest own-not-copys");
+        } else {
+            if (open) ++g_otherWrite;
+            rule = !e ? "remove no-place" : open ? "remove other-write" : "remove at-rest other-write";
+        }
     }
-    Retire(e);
+    Trace(rule, comp, idx, mat, sub ? sub : e ? e->orig.p : nullptr, bpc, newMesh);
+    if (e) {
+        e = Rest(e);
+        if (newMesh) {
+            e->comp = MakeRef(comp);
+            e->holder = MakeRef(HolderOf(comp));
+        }
+        if (sub && sub == cur && !(known && sub == e->orig.p)) SetOwn(e, cur, noted ? mat : e->n ? e->placed[e->n - 1].p : nullptr);
+    }
     return sub;
-}
-
-// A slot restored (by the blueprint's restore, or by the idle sweep below): remembered as just restored (Recent), its
-// instances stay known for the slot (Former), the entry goes
-void Retire(Entry* e)
-{
-    const int32_t idx = e->slot;
-    Recent& r = g.recent[g.recentNext];
-    g.recentNext = (g.recentNext + 1) % kRecent;
-    r.by = e->by;
-    r.comp = e->comp;
-    r.slot = idx;
-    r.orig = e->orig;
-    for (int k = 0; k < e->n; ++k) {  // its instances stay known for this slot (the saved list may still hold them)
-        if (!Alive(e->placed[k])) continue;
-        bool known = false;
-        for (const Former& f : g.former)
-            if (f.slot == idx && SameRef(f.mid, e->placed[k]) && SameRef(f.comp, e->comp) && SameRef(f.by, e->by)) known = true;
-        if (known) continue;
-        Former& f = g.former[g.formerNext];
-        g.formerNext = (g.formerNext + 1) % kFormer;
-        f.by = e->by;
-        f.comp = e->comp;
-        f.slot = idx;
-        f.mid = e->placed[k];
-    }
-    Drop(e);
 }
 
 bool OnGt()
@@ -948,16 +1250,14 @@ void NewGen()
     if (gen == g.gen) return;
     g.gen = gen;
     ReleaseAll();
-    for (Recent& r : g.recent) r = Recent{};
-    for (Former& f : g.former) f = Former{};
-    g.recentNext = 0;
-    g.formerNext = 0;
     g.caps = 0;
 }
 
 void ExecHook(uint8_t* context, uint8_t* stack, void* result)
 {
-    if (g_on.load(std::memory_order_relaxed) && context && OnGt()) {
+    const bool on = g_on.load(std::memory_order_relaxed);
+    if (context && g_missOn.load(std::memory_order_relaxed) && OnGt()) MissSeeCall(stack, false);  // SwitchLookApplyFix
+    if (on && context && OnGt()) {
         NewGen();
         const Call c = ReadCall(stack);
         if (c.kind == kApply) {
@@ -1138,7 +1438,7 @@ bool IsFxMid(const uint8_t* m)
 }
 // Is the component under a status-effect now (a slot shows an instance a status-effect component placed, or one that looks
 // like one, or its overlay does)? A start then is a second effect over the first: the flags already show the first
-// effect's values, the remembered ones stay (review s124-review 3: PlacedAnywhere is the signal that works in game).
+// effect's values, the remembered ones stay (review s124-review 3: Noted is the signal that works in game).
 bool UnderEffect(uint8_t* comp)
 {
     for (int i = 0, nulls = 0; i < 64 && nulls < 4; ++i) {
@@ -1148,16 +1448,29 @@ bool UnderEffect(uint8_t* comp)
             continue;
         }
         nulls = 0;
-        if (PlacedAnywhere(m) || IsFxMid(m)) return true;
+        if (Noted(m) || IsFxMid(m)) return true;
     }
     return g.overlayOff && HasSuper(Ptr(comp, kObjClass), g.overlayOwner) && IsFxMid(Ptr(comp, g.overlayOff));
 }
+// The mesh's remembered flags; of a piece made anew: the ones its earlier mesh had
 Cap* FindCap(const uint8_t* comp)
 {
+    bool pieces = false;
     for (int i = 0; i < g.caps; ++i) {
-        if (g.cap[i].comp.p != comp) continue;
-        if (Alive(g.cap[i].comp)) return &g.cap[i];
-        g.cap[i--] = g.cap[--g.caps];  // a component gone since (another object at its address now)
+        const Cap& c = g.cap[i];
+        pieces |= c.holder.p != nullptr;
+        if (c.comp.p == comp && !c.holder.p && !Alive(c.comp)) g.cap[i--] = g.cap[--g.caps];  // (another object at its address now)
+    }
+    const uint8_t* const h = pieces ? HolderOf(comp) : nullptr;
+    for (int i = 0; i < g.caps; ++i) {
+        Cap& c = g.cap[i];
+        if ((c.comp.p != comp && (!h || c.holder.p != h)) || !SamePiece(c.comp, c.holder, c.cls, comp, h)) continue;
+        if (c.comp.p == comp && Alive(c.comp)) return &c;
+        const Ref r = MakeRef(const_cast<uint8_t*>(comp));
+        if (!r.p) return nullptr;
+        c.comp = r;
+        c.moved = true;
+        return &c;
     }
     return nullptr;
 }
@@ -1165,6 +1478,9 @@ Cap* AddCap(uint8_t* comp)
 {
     if (g.caps >= kMaxCaps)
         for (int i = g.caps - 1; i >= 0; --i)
+            if (!Alive(g.cap[i].holder.p ? g.cap[i].holder : g.cap[i].comp)) g.cap[i] = g.cap[--g.caps];
+    if (g.caps >= kMaxCaps)
+        for (int i = g.caps - 1; i >= 0; --i)  // (then the pieces whose mesh is gone)
             if (!Alive(g.cap[i].comp)) g.cap[i] = g.cap[--g.caps];
     if (g.caps >= kMaxCaps) {
         if (g_capFull++ == 0) Log("[switchlook] %d components' flags followed at once: more are left as the game does them", kMaxCaps);
@@ -1175,7 +1491,15 @@ Cap* AddCap(uint8_t* comp)
     Cap& c = g.cap[g.caps++];
     c = Cap{};
     c.comp = r;
+    c.holder = MakeRef(HolderOf(comp));
+    c.cls = Ptr(r.outer, kObjClass);
     return &c;
+}
+// The view flag k was remembered in (of a piece made anew: without the attach parent, which was made anew with it)
+bool SameView(const Cap& c, int k)
+{
+    const uint64_t now = Fingerprint(c.comp.p);
+    return now == c.fp[k] || (c.moved && (now & 0xFFFF) == (c.fp[k] & 0xFFFF));
 }
 
 enum BitKind { kBitOther = 0, kBitStart = 1, kBitRestore = 2 };
@@ -1247,6 +1571,7 @@ BitCall ReadBitCall(int k, uint8_t* stack)
 void BitHook(int k, uint8_t* comp, uint8_t* stack, void* result)
 {
     const ExecFn orig = g.bitOrig[k];
+    if (comp && g_missOn.load(std::memory_order_relaxed) && OnGt()) MissSeeCall(stack, k != kRt);  // SwitchLookApplyFix (a start's sign)
     if (!g_on.load(std::memory_order_relaxed) || !comp || !OnGt()) {
         orig(comp, stack, result);
         return;
@@ -1277,6 +1602,8 @@ void BitHook(int k, uint8_t* comp, uint8_t* stack, void* result)
     if (c.kind == kBitRestore) {
         if (Cap* const cp = FindCap(comp); cp && (cp->have & m)) {
             const bool val = (cp->val & m) != 0;
+            cp->undo &= ~m;
+            cp->through = false;
             // custom depth / dither after a seen start: the value before the effect always (the stock restore writes the
             // saved value, which the start saved after setting it, so the effect's value: any write between start and end
             // is overwritten either way); ray tracing: only while the component still shows the effect's value in the same
@@ -1284,10 +1611,11 @@ void BitHook(int k, uint8_t* comp, uint8_t* stack, void* result)
             // three only while the flag still shows the value the earlier restore wrote (ray tracing: in the same view);
             // a flag something else changed since is left to the game and forgotten
             const bool again = (cp->restored & m) != 0;
-            const bool ok = again ? pre == val && (k != kRt || Fingerprint(comp) == cp->fp[kRt])
-                                  : k != kRt || (pre == E && Fingerprint(comp) == cp->fp[kRt]);
+            const bool ok = again ? pre == val && (k != kRt || SameView(*cp, kRt))
+                                  : k != kRt || (pre == E && SameView(*cp, kRt));
             if (ok) {
                 if (val != c.argVal) {
+                    cp->undo |= m;
                     WriteBool(c.arg, c.argMask, c.argField, val);  // the exec function reads its argument from there
                     const uint64_t n = ++g_bitCorrected[k];
                     if (LogDue())
@@ -1317,7 +1645,7 @@ void BitHook(int k, uint8_t* comp, uint8_t* stack, void* result)
     // a start over an effect still showing, or over a remembered value not yet restored while the flag still shows the
     // effect's value in the same view (a second start whose first effect's instances are already gone, e.g. the overlap's
     // second start): the remembered value stays; a restore is due again
-    if (under || (cp && (cp->have & m) && !(cp->restored & m) && pre == E && Fingerprint(comp) == cp->fp[k])) {
+    if (under || (cp && (cp->have & m) && !(cp->restored & m) && pre == E && SameView(*cp, k))) {
         if (cp) cp->restored &= ~m;
         return;
     }
@@ -1335,8 +1663,27 @@ void BitHook(int k, uint8_t* comp, uint8_t* stack, void* result)
     cp->have |= m;
     cp->val = static_cast<uint8_t>(pre ? cp->val | m : cp->val & ~m);
     cp->restored &= ~m;
+    cp->undo &= ~m;
+    cp->moved = cp->through = false;
     cp->fp[k] = Fingerprint(comp);
     ++g_bitCaptured[k];
+}
+bool CallSetBool(SetBoolFn fn, uint8_t* comp, bool v);
+// The restore just let through put back the instance of an effect that is still on: custom depth and dither, which the same
+// call of the game's wrote just before the materials, are the effect's again (the game's own value where we had written the
+// one from before the effect), and their restore is due again
+void FlagsStillOn(uint8_t* comp)
+{
+    Cap* const cp = FindCap(comp);
+    if (!cp) return;
+    for (const int k : {kCd, kDither}) {
+        const uint8_t m = static_cast<uint8_t>(1u << k);
+        if (!(cp->have & m)) continue;
+        if (cp->undo & m) CallSetBool(g.bitSet[k], comp, !(cp->val & m));
+        cp->undo &= ~m;
+        cp->restored &= ~m;
+        cp->through = true;
+    }
 }
 void BitHookRt(uint8_t* c, uint8_t* s, void* r) { BitHook(kRt, c, s, r); }
 void BitHookCd(uint8_t* c, uint8_t* s, void* r) { BitHook(kCd, c, s, r); }
@@ -1374,25 +1721,21 @@ int RestoreAllNow()
     int n = 0;
     for (int i = 0; i < g.count; ++i) {
         Entry& e = g.e[i];
-        if (!Alive(e.comp) || !Alive(e.orig)) continue;
+        if (!MeshThere(e.comp, e.holder, e.cls) || !Alive(e.orig)) continue;
         if (!InPlaced(e, CurrentMaterial(e.comp.p, e.slot))) continue;
         if (CallSetMaterial(e.comp.p, e.slot, e.orig.p)) ++n;
     }
     ReleaseAll();
-    for (Recent& r : g.recent) r = Recent{};
-    for (Former& f : g.former) f = Former{};
-    g.recentNext = 0;
-    g.formerNext = 0;
     for (int i = 0; i < g.caps; ++i) {
         Cap& cp = g.cap[i];
-        if (!Alive(cp.comp)) continue;
+        if (!MeshThere(cp.comp, cp.holder, cp.cls)) continue;
         for (int k = 0; k < kBits; ++k) {
             const uint8_t m = static_cast<uint8_t>(1u << k);
             const BitLoc* const L = (cp.have & m) ? LocOf(k, cp.comp.p) : nullptr;
             uint8_t b = 0;
             if (!L || !Rd(cp.comp.p + L->byte, &b)) continue;
             const bool cur = (b & L->mask) != 0, val = (cp.val & m) != 0;
-            if (cur == val || cur != kEffectValue[k] || (k == kRt && Fingerprint(cp.comp.p) != cp.fp[kRt])) continue;
+            if (cur == val || cur != kEffectValue[k] || (k == kRt && !SameView(cp, kRt))) continue;
             if (CallSetBool(g.bitSet[k], cp.comp.p, val)) ++n;
         }
     }
@@ -1415,13 +1758,8 @@ int RestoreAllNow()
 // (16 frames apart) and at least kIdleMinMs of real time (review s124-review 1: 3 sweeps are only 0.1-0.2 s at high frame
 // rates) before anything is written.
 constexpr int kIdleBools = 2;
-constexpr int64_t kIdleMinMs = 1000;
 constexpr const wchar_t* kIdleName[kIdleBools] = {L"MaterialSwitchIsFading", L"MaterialSwitch_EffectIsStarting"};
-constexpr int kIdleNeed = 3, kIdleWatch = 64;
-struct FieldAt {             // a reflected property found once: its offset and the class declaring it
-    const uint8_t* owner = nullptr;
-    uint32_t off = 0;
-};
+constexpr int kIdleWatch = 64;
 struct IdleState {
     BitLoc loc[kIdleBools];  // the component's two bools (owner = the class declaring them)
     FieldAt list, form;      // VPairedPawn.StatusEffectsList, VStatusEffectOnPawn.StatusEffectForm
@@ -1432,6 +1770,7 @@ struct IdleState {
 IdleState g_idle;
 struct IdleWatch {           // a status-effect component's idle state per sweep (kIdleNeed sweeps in a row before a write)
     Ref bpc;
+    bool worn = false;       // asked for the wearer of its mesh (a bow's, a quiver's own component: its actor has no list)
     uint32_t sweep = 0;
     uint8_t seen = 0;
     int8_t now = -1;
@@ -1490,9 +1829,68 @@ bool BoolOf(BitLoc& L, const uint8_t* cls, const NameId& name)
     L = n;
     return true;
 }
+// The effect list of a pawn (names found before): 1: it holds no effect that switches materials (`form`: not this one);
+// 0: it holds one (`form`: this one); -1: unknown (as below)
+int ListState(const uint8_t* pawn, const uint8_t* form)
+{
+    if (!pawn || Gone(pawn) || !FieldOf(g_idle.list, Ptr(pawn, kObjClass), g_idle.listName, g_idle.arrayName)) return -1;
+    const uint8_t* data = nullptr;
+    int32_t num = -1;
+    if (!Rd(pawn + g_idle.list.off, &data) || !Rd(pawn + g_idle.list.off + 8, &num) || num < 0 || num > 256 || (num && !data)) return -1;
+    for (int32_t i = 0; i < num; ++i) {
+        const uint8_t* el = nullptr;
+        if (!Rd(data + 8 * i, &el) || !el || Gone(el) || !FieldOf(g_idle.form, Ptr(el, kObjClass), g_idle.formName, g.objName)) return -1;
+        const uint8_t* const f = Ptr(el, g_idle.form.off);
+        uint8_t b = 0;
+        if (!f || Gone(f) || !BoolOf(g_idle.canSwitch, Ptr(f, kObjClass), g_idle.canName) || !Rd(f + g_idle.canSwitch.byte, &b))
+            return -1;
+        if ((b & g_idle.canSwitch.mask) && (!form || f == form)) return 0;
+    }
+    return 1;
+}
+// ... of the component's owner pawn. SwitchLookApplyFix asks it too, when a fade has ended.
+int PawnListState(const uint8_t* bpc)
+{
+    return ListState(Ptr(bpc, kObjOuter), nullptr);  // a component's outer: its actor
+}
+// The character that wears the mesh: the component's own actor if it has an effect list, else (a bow, a quiver) the first
+// actor with one on the way up the mesh's attach parents
+const uint8_t* WearerOf(const uint8_t* bpc, const uint8_t* mesh)
+{
+    if (!IdleNames()) return nullptr;
+    const auto wearer = [](const uint8_t* a) {
+        return a && !Gone(a) && FieldOf(g_idle.list, Ptr(a, kObjClass), g_idle.listName, g_idle.arrayName);
+    };
+    if (const uint8_t* const own = Ptr(bpc, kObjOuter); wearer(own)) return own;
+    PlaceNames();
+    for (int i = 0; mesh && !Gone(mesh) && i < 16; ++i) {
+        if (const uint8_t* const a = Ptr(mesh, kObjOuter); wearer(a)) return a;
+        if (!FieldOf(g.attachAt, Ptr(mesh, kObjClass), g.attachName, g.objName)) return nullptr;
+        mesh = Ptr(mesh, g.attachAt.off);
+    }
+    return nullptr;
+}
+// The effect the component is switching to (its `form`), if it is one that switches materials
+Ref FormNow(const uint8_t* bpc)
+{
+    if (!IdleNames()) return Ref{};
+    PlaceNames();
+    if (!FieldOf(g.formAt, Ptr(bpc, kObjClass), g.formField, g.objName)) return Ref{};
+    uint8_t* const f = Ptr(bpc, g.formAt.off);
+    uint8_t b = 0;
+    if (!f || Gone(f) || !BoolOf(g_idle.canSwitch, Ptr(f, kObjClass), g_idle.canName) || !Rd(f + g_idle.canSwitch.byte, &b) ||
+        !(b & g_idle.canSwitch.mask))
+        return Ref{};
+    return MakeRef(f);
+}
+// Is that effect on in the wearer's list now? Anything not known, not found or not readable: no
+bool StillOn(const uint8_t* bpc, const uint8_t* mesh, const Ref& form)
+{
+    return form.p && Alive(form) && IdleNames() && ListState(WearerOf(bpc, mesh), form.p) == 0;
+}
 // 1: the component is idle (see above); 0: a switch is on, starting or fading; -1: unknown (anything not found or not
-// readable, an owner without the list: no write)
-int BpcState(const uint8_t* bpc)
+// readable, an owner without the list: no write). `mesh`: for a component whose owner has no list, the mesh's wearer's
+int BpcState(const uint8_t* bpc, const uint8_t* mesh)
 {
     if (!IdleNames()) return -1;
     const uint8_t* const cls = Ptr(bpc, kObjClass);
@@ -1502,40 +1900,27 @@ int BpcState(const uint8_t* bpc)
         if (!cls || !n.valid() || !BoolOf(g_idle.loc[k], cls, n) || !Rd(bpc + g_idle.loc[k].byte, &b)) return -1;
         if (b & g_idle.loc[k].mask) return 0;
     }
-    const uint8_t* const pawn = Ptr(bpc, kObjOuter);  // a component's outer: its actor
-    if (!pawn || Gone(pawn) || !FieldOf(g_idle.list, Ptr(pawn, kObjClass), g_idle.listName, g_idle.arrayName)) return -1;
-    const uint8_t* data = nullptr;
-    int32_t num = -1;
-    if (!Rd(pawn + g_idle.list.off, &data) || !Rd(pawn + g_idle.list.off + 8, &num) || num < 0 || num > 256 || (num && !data)) return -1;
-    for (int32_t i = 0; i < num; ++i) {
-        const uint8_t* el = nullptr;
-        if (!Rd(data + 8 * i, &el) || !el || Gone(el) || !FieldOf(g_idle.form, Ptr(el, kObjClass), g_idle.formName, g.objName)) return -1;
-        const uint8_t* const form = Ptr(el, g_idle.form.off);
-        uint8_t b = 0;
-        if (!form || Gone(form) || !BoolOf(g_idle.canSwitch, Ptr(form, kObjClass), g_idle.canName) || !Rd(form + g_idle.canSwitch.byte, &b))
-            return -1;
-        if (b & g_idle.canSwitch.mask) return 0;
-    }
-    return 1;
+    return ListState(mesh ? WearerOf(bpc, mesh) : Ptr(bpc, kObjOuter), nullptr);
 }
 // Idle now and in the kIdleNeed - 1 sweeps before, and for at least kIdleMinMs (worked out once per component and sweep)
-bool IdleSteady(const Ref& bpc)
+bool IdleSteady(const Ref& bpc, const uint8_t* mesh)
 {
     if (!Alive(bpc)) return false;
     IdleWatch* w = nullptr;
     IdleWatch* free = nullptr;
     for (IdleWatch& x : g_watch) {
-        if (x.bpc.p && SameRef(x.bpc, bpc)) { w = &x; break; }
+        if (x.bpc.p && x.worn == (mesh != nullptr) && SameRef(x.bpc, bpc)) { w = &x; break; }
         if (!free && (!x.bpc.p || x.sweep + 1 < g_sweepNo)) free = &x;  // empty, or not seen in the last sweep
     }
     if (!w) {
         if (!free) return false;
         *free = IdleWatch{};
         free->bpc = bpc;
+        free->worn = mesh != nullptr;
         w = free;
     }
     if (w->sweep != g_sweepNo) {
-        const int st = BpcState(bpc.p);
+        const int st = BpcState(bpc.p, mesh);
         ++(st == 1 ? g_idleIdle : st == 0 ? g_idleBusy : g_idleUnknown);
         w->seen = st != 1 ? 0 : w->sweep + 1 == g_sweepNo && w->seen < 255 ? static_cast<uint8_t>(w->seen + 1) : 1;
         if (w->seen == 1) w->since = IdleNowMs();
@@ -1555,8 +1940,9 @@ int IdleSweep()
     int n = 0;
     for (int i = g.count - 1; i >= 0; --i) {
         Entry& e = g.e[i];
-        if (!Alive(e.comp) || !InPlaced(e, CurrentMaterial(e.comp.p, e.slot)) || !IdleSteady(e.by)) continue;
-        if (!Alive(e.orig) || ChainGone(e.orig.p) || ChainGone(e.comp.p)) {
+        if (!MeshThere(e.comp, e.holder, e.cls) || !InPlaced(e, CurrentMaterial(e.comp.p, e.slot)) || !IdleSteady(e.by, e.through ? e.comp.p : nullptr))
+            continue;
+        if (OrigGoing(e.orig) || ChainGone(e.comp.p)) {
             ++g_idleLeft;
             continue;
         }
@@ -1566,20 +1952,22 @@ int IdleSweep()
         if (LogDue())
             Log("[switchlook] slot %d on mesh %p still showed a status-effect instance after its effect went without the "
                 "component's end: its original (%p) put back (%llu so far)", e.slot, e.comp.p, e.orig.p, static_cast<unsigned long long>(k));
+        if (e.through) ++g_stillOnSwept;
         Trace("idle restore", e.comp.p, e.slot, e.orig.p, nullptr, e.by.p);
-        Retire(&e);
+        Rest(&e);
     }
     for (int i = 0; i < g.caps; ++i) {
         Cap& cp = g.cap[i];
         const uint8_t due = cp.have & ~cp.restored;
-        if (!due || !cp.by.p || !Alive(cp.comp) || ChainGone(cp.comp.p) || !IdleSteady(cp.by)) continue;
+        if (!due || !cp.by.p || !MeshThere(cp.comp, cp.holder, cp.cls) || ChainGone(cp.comp.p) || !IdleSteady(cp.by, cp.through ? cp.comp.p : nullptr))
+            continue;
         for (int k = 0; k < kBits; ++k) {
             const uint8_t m = static_cast<uint8_t>(1u << k);
             const BitLoc* const L = (due & m) ? LocOf(k, cp.comp.p) : nullptr;
             uint8_t b = 0;
             if (!L || !Rd(cp.comp.p + L->byte, &b)) continue;
             const bool cur = (b & L->mask) != 0, val = (cp.val & m) != 0;
-            if (cur != kEffectValue[k] || (k == kRt && Fingerprint(cp.comp.p) != cp.fp[kRt])) continue;
+            if (cur != kEffectValue[k] || (k == kRt && !SameView(cp, kRt))) continue;
             if (cur != val && !CallSetBool(g.bitSet[k], cp.comp.p, val)) continue;
             cp.restored |= m;
             if (cur != val) {
@@ -1592,6 +1980,439 @@ int IdleSweep()
         }
     }
     return n;
+}
+
+// ---- SwitchLookApplyFix (GitHub #107, 2026-12-23): a material switch whose fade-in ended without its switch ----
+// Found, fixed and measured by luisAzcuaga (pull request #127); the check of the effect list (MissEffectOn), the call without
+// a guard and the second cause below were added here (2026-12-25).
+// The stock blueprint fades a switch effect in over 0.2 s inside the component's own tick (ReceiveTick, enabled only while
+// an effect fades), and puts the effect's instances on the meshes ("Apply All MID Data") only in the tick in which the fade
+// passes its middle. One frame longer than the rest of the fade (a fast travel's arrival, a load, any hitch) takes the fade
+// from before the middle straight to its end: the fade finishes (MaterialSwitchFadeFinished), the switch is never made, and
+// the actor shows its own materials for as long as the effect lasts (seen on the player's bow and arrows after a fast
+// travel with Chameleon on: fully visible; stock game too).
+// What is watched (kMissWatch components at once), from two signs that a switch effect's fade begins:
+//  - a tick of the component that begins with `MaterialSwitchIsFading` set. Func of ReceiveTick (a script function the
+//    engine calls through ProcessEvent, which reads Func) is ours, for the blueprint class and for any child class that
+//    has its own ReceiveTick (none in build 19115871: every component seen is of the blueprint class itself); a class
+//    is looked at the first time a component of it is seen calling SetMaterial or a flag setter;
+//  - a SetRenderCustomDepth / SetDoDither call from the component's "Create Invisibility Data For Component" (a start that
+//    builds its data anew, just before the fade).
+// A SetMaterial call from the component's "Apply All MID Data" seen by the detour above marks the watch (the game made the
+// switch); one from "Remove Material Switch" unmarks it. At each frame's end a watched component that is neither
+// `MaterialSwitch_EffectIsStarting` nor fading, after it was seen fading (or kMissLateMs after the start's sign without
+// ever being seen so), has ended its fade: only if the watch is not marked, the fade was a fade-in
+// (`MaterialSwitchFade in(T) Fade Out(F)`), `ApplyMaterialSwitch` is set, `form` is a live object, the component, its
+// actor and their outers are alive and the effect is still on (MissEffectOn: `form` and the flag stay set after a switch
+// effect has ended, and the fade direction stays "in" when an effect goes without the component's end, so a pawn's effect
+// list is asked), the component's own "Apply All MID Data" is called once through ProcessEvent: the call
+// the middle tick makes, with SwitchLookRestoreFix following its SetMaterial calls as usual; then its "Set Fade Value On
+// All Material Switch MIDs" with 1.0, the fade's end (the fade ticks write the fade's progress into the effect's
+// instances, and the tick that ends the fade writes none: after the long frame the instances hold the value of the last
+// tick before it, 0 when that was the first, and the effect's material alone looks like the item's own). (The end is looked for at
+// the frame's end, not in the tick: the player's own component ends its fade outside its tick.) Every other end drops the
+// watch without a call (also kMissGiveUpMs without an end). A fade already running when the key is switched on (or when
+// the table was full) is not judged: for kMissBlindMs after either, a tick begins no watch (a fade lasts 0.2 s).
+// The same end without the switch is also reached with no long frame at all when one switch effect replaces another on
+// the player's own component (Invisibility cast with Chameleon on, and its end: the old effect's fade-out, then a fade-in
+// that ends 0.16 s later without the call: a new fade starts from the running fade's progress, and one that starts past the
+// middle never passes it. The body waits 25 ticks before its fade-in, so how far the old fade-out has come by then depends
+// on the frame rate; by the blueprint's arithmetic the switch is missed at about 52 to 90 fps (not measured at every
+// rate). The body keeps the old effect's instances while the weapons get the new
+// one's at once); it is put right the same way.
+// Cost: status-effect components tick only while an effect fades (per such tick one flag read); per frame one load while
+// nothing is watched.
+constexpr int kMissWatch = 32, kMissClasses = 16;
+constexpr int64_t kMissBlindMs = 1000, kMissLateMs = 500, kMissGiveUpMs = 30000;
+constexpr size_t kStructChildren = 0x48, kFieldNextObj = 0x28;  // UStruct::Children, UField::Next
+constexpr size_t kFnFlags = 0xB0, kFnNumParms = 0xB4, kFnParmsSize = 0xB6, kFnFunc = 0xD8;  // UFunction (as guards/persuasion_subtitle.cpp)
+constexpr uint32_t kFuncNative = 0x400;
+struct MissWatch {
+    Ref bpc;
+    bool applied = false;    // the game's own switch was seen
+    bool sawFading = false;  // seen starting or fading at a tick's begin or a frame's end
+    int64_t since = 0;
+};
+struct MissTick {            // a class looked at; its own ReceiveTick when it has one (Func now ours)
+    const uint8_t* cls = nullptr;
+    uint8_t* fn = nullptr;
+    ExecFn orig = nullptr;
+};
+struct MissState {
+    bool installed = false;
+    PeFn pe = nullptr;
+    int count = 0;
+    BitLoc fadeIn, apply;  // the component's two bools next to g_idle.loc (fading, starting)
+    FieldAt form;
+    const uint8_t* cls = nullptr;       // the blueprint class (BPC_StatusEffect_C)
+    Ref clsRef;                         // the same, to see that it was unloaded (another object may be at its address)
+    const uint8_t* applyFn = nullptr;   // its "Apply All MID Data"
+    const uint8_t* fadeFn = nullptr;    // its "Set Fade Value On All Material Switch MIDs" (one float)
+    bool applyBad = false;              // either is not the script function expected: nothing is ever hooked or called
+    MissTick tick[kMissClasses];
+    int ticks = 0;
+    ExecFn runner = nullptr;            // the script runner a hooked tick had as Func (kept when the rows are cleared)
+    uint32_t forgets = 0;               // MissForget calls
+    bool readLogged = false, classFull = false;
+    bool test = false;                  // self-test: a Func outside the game's code is accepted, the class lines not logged
+    int64_t blindUntil = 0;             // a tick begins no watch before this (ms clock)
+    const uint8_t* calling = nullptr;   // the component our call is running for
+    int wroteNow = 0;                   // its SetMaterial calls seen during our call
+};
+MissWatch g_miss[kMissWatch];
+MissState g_ms;
+std::atomic<uint64_t> g_missFades{0}, g_missNormal{0}, g_missCalls{0}, g_missWrote{0}, g_missEnded{0}, g_missGaveUp{0},
+    g_missFull{0}, g_missUnknown{0}, g_missGone{0};
+
+void MissDrop(MissWatch* w)
+{
+    *w = g_miss[--g_ms.count];
+    g_miss[g_ms.count] = MissWatch{};
+}
+MissWatch* MissFind(const uint8_t* bpc)
+{
+    for (int i = 0; i < g_ms.count; ++i)
+        if (g_miss[i].bpc.p == bpc) {
+            if (Alive(g_miss[i].bpc)) return &g_miss[i];
+            MissDrop(&g_miss[i]);  // gone since (another object at its address now)
+            return nullptr;
+        }
+    return nullptr;
+}
+MissWatch* MissAdd(uint8_t* bpc, int64_t now)
+{
+    if (g_ms.count >= kMissWatch) {
+        g_ms.blindUntil = now + kMissBlindMs;  // (a fade not seen from its start is not judged)
+        if (g_missFull++ == 0 && !g_ms.test)
+            Log("[switchapply] %d status-effect components fading at once: more are left as the game does them", kMissWatch);
+        return nullptr;
+    }
+    const Ref r = MakeRef(bpc);
+    if (!r.p) return nullptr;
+    MissWatch* const w = &g_miss[g_ms.count++];
+    *w = MissWatch{};
+    w->bpc = r;
+    w->since = now;
+    ++g_missFades;
+    return w;
+}
+// The blueprint class and its two functions are still the ones looked up (a class nothing uses any more is unloaded, and
+// loaded again at another address)
+bool MissLive()
+{
+    return g_ms.cls && Alive(g_ms.clsRef) && !Gone(g_ms.applyFn) && !Gone(g_ms.fadeFn) &&
+           Ptr(g_ms.applyFn, kObjOuter) == g_ms.cls && Ptr(g_ms.fadeFn, kObjOuter) == g_ms.cls;
+}
+// They are not: nothing of that class is kept (class, functions, fields, tick rows, watches); the next call of a component
+// looks its class up again. A tick that still has our Func goes on to the script runner. A fade watched until now is not
+// judged from its middle on (its switch may already have been seen).
+void MissForget()
+{
+    const uint32_t n = ++g_ms.forgets;
+    if (!g_ms.test && (n <= 5 || (n & (n - 1)) == 0))
+        Log("[switchapply] the status-effect class %p is not the loaded one any more: looked up again at the next call (%u so far)",
+            g_ms.cls, n);
+    if (g_ms.count) g_ms.blindUntil = IdleNowMs() + kMissBlindMs;
+    for (int i = 0; i < g_ms.count; ++i) g_miss[i] = MissWatch{};
+    g_ms.count = 0;
+    for (MissTick& t : g_ms.tick) t = MissTick{};
+    g_ms.ticks = 0;
+    g_ms.classFull = false;
+    g_ms.cls = g_ms.applyFn = g_ms.fadeFn = nullptr;
+    g_ms.clsRef = Ref{};
+    g_ms.fadeIn = g_ms.apply = BitLoc{};
+    g_ms.form = FieldAt{};
+}
+// SetMaterial's detour saw a call from this component's "Apply All MID Data" (apply) or "Remove Material Switch"
+void MissNoteSwitch(const uint8_t* bpc, bool apply)
+{
+    if (apply && g_ms.calling == bpc) ++g_ms.wroteNow;
+    if (!g_ms.count) return;
+    if (MissWatch* const w = MissFind(bpc)) w->applied = apply;
+}
+// Bit 0: `MaterialSwitchIsFading`, bit 1: `MaterialSwitch_EffectIsStarting` (`both` false: the first only); -1: not readable
+int MissBusy(const uint8_t* bpc, bool both)
+{
+    if (!g.boolName.valid()) g.boolName = Lookup(L"BoolProperty");
+    const uint8_t* const cls = Ptr(bpc, kObjClass);
+    if (!cls || !g.boolName.valid()) return -1;
+    int r = 0;
+    for (int k = 0; k < (both ? kIdleBools : 1); ++k) {
+        const NameId n = Lookup(kIdleName[k]);
+        uint8_t b = 0;
+        if (!n.valid() || !BoolOf(g_idle.loc[k], cls, n) || !Rd(bpc + g_idle.loc[k].byte, &b)) return -1;
+        if (b & g_idle.loc[k].mask) r |= 1 << k;
+    }
+    return r;
+}
+// The fade that ended was a fade-in, the switch is wanted and the effect's form is a live object (-1: not readable)
+int MissWanted(const uint8_t* bpc)
+{
+    if (!g.objName.valid()) g.objName = Lookup(L"ObjectProperty");
+    const uint8_t* const cls = Ptr(bpc, kObjClass);
+    const NameId nIn = Lookup(L"MaterialSwitchFade in(T) Fade Out(F)"), nApply = Lookup(L"ApplyMaterialSwitch"), nForm = Lookup(L"form");
+    uint8_t a = 0, b = 0;
+    if (!cls || !g.objName.valid() || !nIn.valid() || !nApply.valid() || !nForm.valid() || !BoolOf(g_ms.fadeIn, cls, nIn) ||
+        !BoolOf(g_ms.apply, cls, nApply) || !FieldOf(g_ms.form, cls, nForm, g.objName) || !Rd(bpc + g_ms.fadeIn.byte, &a) ||
+        !Rd(bpc + g_ms.apply.byte, &b))
+        return -1;
+    const uint8_t* const form = Ptr(bpc, g_ms.form.off);
+    return (a & g_ms.fadeIn.mask) && (b & g_ms.apply.mask) && form && !Gone(form) ? 1 : 0;
+}
+// Is the effect whose fade-in has ended still on? 1: yes, or its owner has no effect list (a weapon, the quiver's arrows:
+// nothing there to ask, a limit); 0: the owner pawn's list holds no effect that switches materials (the effect went
+// without the component's end: an old-engine load, quit-to-menu); -1: the list could not be read
+int MissEffectOn(const uint8_t* bpc)
+{
+    if (!IdleNames()) return -1;
+    const uint8_t* const owner = Ptr(bpc, kObjOuter);
+    if (!owner || Gone(owner)) return -1;
+    if (!FieldOf(g_idle.list, Ptr(owner, kObjClass), g_idle.listName, g_idle.arrayName)) return 1;
+    const int list = PawnListState(bpc);
+    return list < 0 ? -1 : list == 0 ? 1 : 0;
+}
+// No guard round it: an exception in the game's script is a crash like any other (CrashReport and the game's own handler
+// see it), not something to go on after with the script's state half done
+void MissCall(uint8_t* bpc, const uint8_t* fn, float value)
+{
+    uint8_t parms[16] = {};
+    memcpy(parms, &value, sizeof value);  // (the first function has no parameter, the second one float)
+    g_ms.pe(bpc, const_cast<uint8_t*>(fn), parms);
+}
+// Game thread, each frame's end while a component is watched
+void MissFrameEnd()
+{
+    if (!g_missOn.load(std::memory_order_relaxed)) {
+        for (int i = 0; i < g_ms.count; ++i) g_miss[i] = MissWatch{};
+        g_ms.count = 0;
+        return;
+    }
+    const int64_t now = IdleNowMs();
+    for (int i = g_ms.count - 1; i >= 0; --i) {
+        if (i >= g_ms.count) continue;  // (a call below dropped a watch)
+        MissWatch& w = g_miss[i];
+        if (!Alive(w.bpc) || ChainGone(w.bpc.p)) {
+            MissDrop(&w);
+            continue;
+        }
+        const int busy = MissBusy(w.bpc.p, true);
+        if (busy < 0) {
+            if (g_missUnknown++ == 0 && !g_ms.readLogged) {
+                g_ms.readLogged = true;
+                Log("[switchapply] the status-effect component's fade state could not be read: a missed switch is left as the game leaves it");
+            }
+            MissDrop(&w);
+            continue;
+        }
+        if (busy) {
+            w.sawFading = true;
+            if (now - w.since > kMissGiveUpMs) {
+                ++g_missGaveUp;
+                MissDrop(&w);
+            }
+            continue;
+        }
+        if (!w.sawFading && !w.applied && now - w.since < kMissLateMs) continue;  // the start's sign only: its fade may still come
+        // its fade has ended
+        uint8_t* const bpc = w.bpc.p;
+        const bool applied = w.applied;
+        MissDrop(&w);  // before the call: its SetMaterial calls come back through the detour
+        if (applied) {
+            ++g_missNormal;
+            continue;
+        }
+        const int wanted = MissWanted(bpc);
+        if (wanted < 0) {
+            if (g_missUnknown++ == 0 && !g_ms.readLogged) {
+                g_ms.readLogged = true;
+                Log("[switchapply] the status-effect component's fade direction, switch flag or form could not be read: a missed "
+                    "switch is left as the game leaves it");
+            }
+            continue;
+        }
+        if (!wanted || !g_ms.applyFn || !g_ms.fadeFn || !HasSuper(Ptr(bpc, kObjClass), g_ms.cls)) {
+            ++g_missEnded;
+            continue;
+        }
+        const int effect = MissEffectOn(bpc);
+        if (effect < 0) {
+            if (g_missUnknown++ == 0 && !g_ms.readLogged && !g_ms.test) {
+                g_ms.readLogged = true;
+                Log("[switchapply] the character's list of effects could not be read: a missed switch is left as the game leaves it");
+            }
+            continue;
+        }
+        if (!effect) {
+            const uint64_t n = ++g_missGone;
+            if (!g_ms.test && (n <= 5 || (n & (n - 1)) == 0))
+                Log("[switchapply] a fade-in on component %p ended without its switch, but its character has no such effect on any "
+                    "more: nothing called (%llu so far)", bpc, static_cast<unsigned long long>(n));
+            continue;
+        }
+        if (!MissLive()) {
+            ++g_missUnknown;
+            MissForget();
+            return;
+        }
+        const uint8_t *const applyFn = g_ms.applyFn, *const fadeFn = g_ms.fadeFn;
+        g_ms.calling = bpc;
+        g_ms.wroteNow = 0;
+        MissCall(bpc, applyFn, 0.0f);
+        MissCall(bpc, fadeFn, 1.0f);
+        g_ms.calling = nullptr;
+        const uint64_t n = ++g_missCalls;
+        if (g_ms.wroteNow) ++g_missWrote;
+        if (!g_ms.test && (n <= 20 || (n & (n - 1)) == 0))
+            Log("[switchapply] a switch effect's fade-in on component %p ended without its switch: \"Apply All MID Data\" called "
+                "once (%d slots switched) and the fade value set to its end (%llu so far)", bpc, g_ms.wroteNow,
+                static_cast<unsigned long long>(n));
+    }
+}
+// Func of a ReceiveTick of the blueprint class or of a child class (game thread, inside ProcessEvent): a tick that
+// begins with the fading flag set puts the component on the watch
+void MissTickHook(uint8_t* context, uint8_t* stack, void* result)
+{
+    const uint8_t* const node = Ptr(stack, kFrameNode);
+    ExecFn orig = nullptr;
+    for (int i = 0; i < g_ms.ticks; ++i)
+        if (g_ms.tick[i].fn == node) {
+            orig = g_ms.tick[i].orig;
+            break;
+        }
+    if (!orig) orig = g_ms.runner;  // (every script function's Func is the same script runner)
+    if (!orig) return;
+    if (context && g_missOn.load(std::memory_order_relaxed) && OnGt() && MissBusy(context, false) == 1) {
+        MissWatch* w = MissFind(context);
+        const int64_t now = IdleNowMs();
+        if (!w && now >= g_ms.blindUntil) w = MissAdd(context, now);
+        if (w) w->sawFading = true;
+    }
+    orig(context, stack, result);
+}
+// A function of the class by name (its own Children only)
+uint8_t* MissFnNamed(const uint8_t* cls, const wchar_t* text)
+{
+    const NameId name = Lookup(text);
+    uint8_t* f = name.valid() ? Ptr(cls, kStructChildren) : nullptr;
+    for (int k = 0; f && k < 4096; ++k) {
+        if (NameOf(f) == name && Ptr(f, kObjOuter) == cls) return f;
+        f = Ptr(f, kFieldNextObj);
+    }
+    return nullptr;
+}
+// A status-effect component (of class `cls`, `bpc` the blueprint class in its parents) called SetMaterial or a flag setter,
+// so its classes are loaded. Once per class from `cls` up to `bpc`: its own ReceiveTick, if it has one (a script function
+// whose Func is in the game's code), gets MissTickHook as Func. Once: the blueprint's "Apply All MID Data" (a script
+// function without parameters) and "Set Fade Value On All Material Switch MIDs" (a script function with one parameter, a
+// float); if either is not so, nothing is hooked or called, one log line. Both again after MissForget.
+void MissSeeClass(const uint8_t* cls, const uint8_t* bpc)
+{
+    if (!g_ms.installed || g_ms.applyBad) return;
+    if (!g_ms.applyFn) {
+        const uint8_t* const apply = MissFnNamed(bpc, L"Apply All MID Data");
+        uint32_t flags = 0;
+        uint8_t parms = 0xFF;
+        uint16_t size = 0xFFFF;
+        if (!apply || !Rd(apply + kFnFlags, &flags) || !Rd(apply + kFnNumParms, &parms) || !Rd(apply + kFnParmsSize, &size) ||
+            (flags & kFuncNative) || parms != 0 || size != 0) {
+            g_ms.applyBad = true;
+            if (!g_ms.test)
+                Log("[switchapply] the status-effect blueprint's \"Apply All MID Data\" not found as a script function without "
+                    "parameters: SwitchLookApplyFix does nothing");
+            return;
+        }
+        const uint8_t* const fade = MissFnNamed(bpc, L"Set Fade Value On All Material Switch MIDs");
+        const NameId nValue = Lookup(L"Value"), nFloat = Lookup(L"FloatProperty");
+        const uint8_t* owner = nullptr;
+        const uint8_t* const value = fade && nValue.valid() ? FieldIn(fade, nValue, &owner) : nullptr;
+        flags = 0;
+        parms = 0xFF;
+        size = 0xFFFF;
+        if (!fade || !Rd(fade + kFnFlags, &flags) || !Rd(fade + kFnNumParms, &parms) || !Rd(fade + kFnParmsSize, &size) ||
+            (flags & kFuncNative) || parms != 1 || size != 4 || !value || !nFloat.valid() || !FieldClassIs(value, nFloat) ||
+            OffsetOf(value) != 0) {
+            g_ms.applyBad = true;
+            if (!g_ms.test)
+                Log("[switchapply] the status-effect blueprint's \"Set Fade Value On All Material Switch MIDs\" not found as a "
+                    "script function with one float parameter: SwitchLookApplyFix does nothing");
+            return;
+        }
+        const Ref r = MakeRef(const_cast<uint8_t*>(bpc));
+        if (!r.p) return;  // (being unloaded: nothing kept, asked again at the next call)
+        g_ms.clsRef = r;
+        g_ms.fadeFn = fade;
+        g_ms.applyFn = apply;
+        g_ms.cls = bpc;
+    }
+    for (int depth = 0; cls && depth < 8; ++depth, cls = Ptr(cls, kStructSuper)) {
+        bool seen = false;
+        for (int i = 0; i < g_ms.ticks; ++i)
+            if (g_ms.tick[i].cls == cls) seen = true;
+        if (!seen) {
+            if (g_ms.ticks >= kMissClasses) {
+                if (!g_ms.classFull && !g_ms.test)
+                    Log("[switchapply] more than %d status-effect component classes: the ticks of further ones are not watched", kMissClasses);
+                g_ms.classFull = true;
+                return;
+            }
+            MissTick& t = g_ms.tick[g_ms.ticks];
+            t = MissTick{};
+            t.cls = cls;
+            uint8_t* const tick = MissFnNamed(cls, L"ReceiveTick");
+            uint32_t flags = kFuncNative;
+            uint8_t* func = nullptr;
+            bool ok = tick && Rd(tick + kFnFlags, &flags) && !(flags & kFuncNative) && Rd(tick + kFnFunc, &func) && func;
+            if (ok && func == reinterpret_cast<uint8_t*>(&MissTickHook))
+                func = reinterpret_cast<uint8_t*>(g_ms.runner);  // (ours since before a MissForget)
+            ok = ok && func && (g_ms.test || Game().text.Contains(func));
+            if (ok) {
+                t.orig = reinterpret_cast<ExecFn>(func);
+                t.fn = tick;
+                g_ms.runner = t.orig;
+            }
+            ++g_ms.ticks;  // (the row is complete before Func can reach the hook)
+            if (ok && !Wr(tick + kFnFunc, reinterpret_cast<void*>(&MissTickHook))) t.fn = nullptr;
+            if (!g_ms.test) {
+                NameId cn = NameOf(cls);
+                if (t.fn)
+                    Log("[switchapply] class %p (name index %u): its ReceiveTick %p now runs through our check (Func was exe+0x%llX)",
+                        cls, cn.index, tick, static_cast<unsigned long long>(func - Game().base));
+                else if (tick)
+                    Log("[switchapply] class %p (name index %u): its ReceiveTick is not a script function as expected: not watched by its tick",
+                        cls, cn.index);
+            }
+        }
+        if (cls == bpc) break;
+    }
+}
+// From the detours (game thread, the key on): who calls? A status-effect component's own function: its classes are looked
+// at once; a flag setter (`start`: custom depth, dither) called from "Create Invisibility Data For Component" begins a
+// watch; a call from "Apply All MID Data" / "Remove Material Switch" marks / unmarks that component's watch
+void MissSeeCall(const uint8_t* stack, bool start)
+{
+    uint8_t* const obj = Ptr(stack, kFrameObject);
+    const uint8_t* const node = Ptr(stack, kFrameNode);
+    if (!obj || !node || !BpcName()) return;
+    const uint8_t* const cls = Ptr(obj, kObjClass);
+    const uint8_t* const bpc = ClassNamed(cls, g.bpcName);
+    if (!bpc || Ptr(node, kObjOuter) != bpc) return;
+    if (g_ms.cls && !g_ms.calling && (bpc != g_ms.cls || !MissLive())) MissForget();  // the class was loaded anew
+    bool known = false;
+    for (int i = 0; i < g_ms.ticks; ++i)
+        if (g_ms.tick[i].cls == cls) known = true;
+    if (!known && !g_ms.classFull) MissSeeClass(cls, bpc);
+    if (!g_ms.applyFn) return;  // (not installed, or the blueprint's function is not as expected: nothing is watched)
+    const NameId fn = NameOf(node);
+    if (start) {
+        const NameId create = Lookup(L"Create Invisibility Data For Component");
+        if (create.valid() && fn == create && !MissFind(obj)) MissAdd(obj, IdleNowMs());
+        return;
+    }
+    if (!g_ms.count && g_ms.calling != obj) return;
+    if (!g.applyName.valid()) g.applyName = Lookup(L"Apply All MID Data");
+    if (!g.removeName.valid()) g.removeName = Lookup(L"Remove Material Switch");
+    if (g.applyName.valid() && fn == g.applyName) MissNoteSwitch(obj, true);
+    else if (g.removeName.valid() && fn == g.removeName) MissNoteSwitch(obj, false);
 }
 
 // The pre-collection delegate's exit (our stub ran its epilogue and jumped here; this returns to the delegate's broadcast,
@@ -1825,11 +2646,13 @@ void SetSwitchLookRestoreFix(bool on)
     if (g_on.exchange(on) != on) {
         g_gen.fetch_add(1);
         Log("[switchlook] SwitchLookRestoreFix %s", on ? "on" : "off");
+        TraceAnew();
     }
 }
 
 void SwitchLookRestoreFrameEnd()
 {
+    if (g_ms.count && OnGt()) MissFrameEnd();  // SwitchLookApplyFix: components whose switch effect is starting or fading
     const bool on = g_on.load(std::memory_order_relaxed);
     if (!g.installed || (!g.rooted && !g.anyShown && !(on && g.count)) || !OnGt()) return;
     if ((++g.frame & 15) == 0 || !on) {
@@ -1843,6 +2666,63 @@ void SwitchLookRestoreFrameEnd()
 }
 
 uint64_t SwitchLookRestorePreGcCalls() { return g_preGcCalls.load(); }
+
+// SwitchLookApplyFix: needs SwitchLookRestoreFix's SetMaterial detour (the game's own switch is seen there) and
+// ProcessEvent; the blueprint's ReceiveTick is hooked once a status-effect component is seen calling (MissSeeClass)
+bool InstallSwitchLookApply()
+{
+    if (g_ms.installed) return true;
+    if (!g.installed) {
+        Log("[switchapply] SwitchLookRestoreFix's detours are not installed (SwitchLookRestoreFix=1 at start-up is needed): "
+            "SwitchLookApplyFix not installed");
+        return false;
+    }
+    uint8_t* const pe = FindProcessEvent();
+    if (!pe) {
+        Log("[switchapply] UObject::ProcessEvent not found: SwitchLookApplyFix not installed");
+        return false;
+    }
+    g_ms.pe = reinterpret_cast<PeFn>(pe);
+    g_ms.installed = true;
+    Log("[switchapply] installed (ProcessEvent exe+0x%llX; the status-effect blueprint's ticks are hooked once its classes are loaded)",
+        static_cast<unsigned long long>(pe - Game().base));
+    return true;
+}
+void SetSwitchLookApplyFix(bool on)
+{
+    if (on && !g_ms.installed) return;
+    if (g_missOn.load() == on) return;
+    if (on) g_ms.blindUntil = IdleNowMs() + kMissBlindMs;  // a fade already running is not judged (read on the game thread;
+                                                           // a torn read only shortens or lengthens the blind second)
+    g_missOn.store(on);
+    Log("[switchapply] SwitchLookApplyFix %s", on ? "on" : "off");
+    TraceAnew();
+}
+void LogSwitchLookApplyStats()
+{
+    if (!g_ms.installed || !g_missFades.load()) return;
+    Log("[switchapply] stats: %llu fades watched, %llu with the game's own switch, %llu fade-ins ended without it (\"Apply All "
+        "MID Data\" called; %llu of the calls switched a slot), %llu ended otherwise (a fade-out: no call), %llu without it but the "
+        "effect no longer on (no call), %llu given up after %lld s, %llu state not readable, %llu not watched (table full); "
+        "%d classes looked at",
+        static_cast<unsigned long long>(g_missFades.load()), static_cast<unsigned long long>(g_missNormal.load()),
+        static_cast<unsigned long long>(g_missCalls.load()), static_cast<unsigned long long>(g_missWrote.load()),
+        static_cast<unsigned long long>(g_missEnded.load()), static_cast<unsigned long long>(g_missGone.load()),
+        static_cast<unsigned long long>(g_missGaveUp.load()),
+        static_cast<long long>(kMissGiveUpMs / 1000), static_cast<unsigned long long>(g_missUnknown.load()),
+        static_cast<unsigned long long>(g_missFull.load()), g_ms.ticks);
+}
+void SwitchLookApplyState(SwitchLookApplyInfo* out)
+{
+    if (!out) return;
+    out->installed = g_ms.installed;
+    out->processEvent = reinterpret_cast<uint8_t*>(g_ms.pe);
+    out->tickFn = g_ms.ticks ? g_ms.tick[0].fn : nullptr;
+    out->fades = g_missFades.load();
+    out->normal = g_missNormal.load();
+    out->calls = g_missCalls.load();
+    out->ended = g_missEnded.load();
+}
 
 void LogSwitchLookRestoreStats()
 {
@@ -1864,6 +2744,14 @@ void LogSwitchLookRestoreStats()
         static_cast<unsigned long long>(g_handedOver.load()), static_cast<unsigned long long>(g_rootFull.load()),
         static_cast<unsigned long long>(g_preGcCalls.load()),
         g.preGc ? "" : " (no pre-collection hook: none kept)");
+    Log("[switchlook] places on characters: %d open, %d at rest; clothing made anew during an effect: %llu slots found again by their "
+        "child actor component at a switch and %llu at a restore, %llu no longer waited for (no effect on any more), %llu restores onto a "
+        "slot showing its own material left out; restores let through as their effect is still on: %llu slots (%llu put right later); own "
+        "instances gone with their map: %llu slots, their material file is their own since",
+        g.count, g.places - g.count, static_cast<unsigned long long>(g_againApply.load()),
+        static_cast<unsigned long long>(g_againRemove.load()), static_cast<unsigned long long>(g_waitEnded.load()),
+        static_cast<unsigned long long>(g_keptShown.load()), static_cast<unsigned long long>(g_stillOn.load()),
+        static_cast<unsigned long long>(g_stillOnSwept.load()), static_cast<unsigned long long>(g_ownFile.load()));
     if (g.bitOn[kRt] || g.bitOn[kCd] || g.bitOn[kDither]) {
         char line[768];
         int at = 0;
@@ -1891,7 +2779,7 @@ namespace {
 struct FakeObj {
     uint8_t b[0x200];
 };
-constexpr int kTObjs = 64, kTSlots = 4;
+constexpr int kTObjs = 112, kTSlots = 4;
 uint8_t* g_tSlots[kTObjs][kTSlots];  // each component's slot materials
 FakeObj* g_tObjs = nullptr;  // on the heap while the test runs (no test state in the DLL's image)
 int g_tExecCalls = 0;
@@ -1940,6 +2828,23 @@ NameId* TestFName(NameId* out, const wchar_t* name, int)
     for (uint32_t i = 0; i < sizeof names / sizeof names[0]; ++i)
         if (!wcscmp(name, names[i])) out->index = 61 + i;
     if (!wcscmp(name, L"/Engine/Transient")) out->index = 300;  // the transient package (s124b)
+    // SwitchLookApplyFix: the blueprint's tick and start function (the fake fnCreate's name), the component's two more
+    // bools and its form
+    if (!wcscmp(name, L"ReceiveTick")) out->index = 313;
+    if (!wcscmp(name, L"Set Fade Value On All Material Switch MIDs")) out->index = 314;
+    if (!wcscmp(name, L"Value")) out->index = 315;
+    if (!wcscmp(name, L"FloatProperty")) out->index = 316;
+    if (!wcscmp(name, L"Create Invisibility Data For Component")) out->index = 91;
+    if (!wcscmp(name, L"MaterialSwitchFade in(T) Fade Out(F)")) out->index = 310;
+    if (!wcscmp(name, L"ApplyMaterialSwitch")) out->index = 311;
+    if (!wcscmp(name, L"form")) out->index = 312;
+    if (!wcscmp(name, L"ActorComponent")) out->index = 317;
+    // the child actor components that make a character's clothing
+    if (!wcscmp(name, L"Actor")) out->index = 320;
+    if (!wcscmp(name, L"ParentComponent")) out->index = 321;
+    if (!wcscmp(name, L"WeakObjectProperty")) out->index = 322;
+    if (!wcscmp(name, L"ChildActor")) out->index = 323;
+    if (!wcscmp(name, L"Parent")) out->index = 324;
     return out;
 }
 // Phase B: the fake components' flags (ray tracing +0x100 bit 0x01, custom depth +0x101 bit 0x40, dither +0x102 a whole bool)
@@ -1983,6 +2888,32 @@ void TestSetMaterial(uint8_t* comp, int32_t idx, uint8_t* mat)
     memcpy(&i, comp + kObjIndex, 4);
     if (idx >= 0 && idx < kTSlots) g_tSlots[i][idx] = mat;
 }
+// SwitchLookApplyFix: ProcessEvent's and the tick's script runner's stand-ins (what they were called with; the test's
+// "Apply All MID Data" and tick body)
+int g_tPeCalls = 0, g_tTickCalls = 0;
+uint8_t *g_tPeObj = nullptr, *g_tPeFn = nullptr;
+std::function<void(uint8_t*)>* g_tPeDo = nullptr;
+std::function<void(uint8_t*)>* g_tTickDo = nullptr;
+uint8_t* g_tFadeFn = nullptr;  // calls of this one are counted apart, with the value passed
+int g_tFadeCalls = 0;
+float g_tFadeValue = -1.0f;
+void TestMissPe(void* obj, void* fn, void* parms)
+{
+    if (fn == g_tFadeFn) {
+        ++g_tFadeCalls;
+        memcpy(&g_tFadeValue, parms, 4);
+        return;
+    }
+    ++g_tPeCalls;
+    g_tPeObj = static_cast<uint8_t*>(obj);
+    g_tPeFn = static_cast<uint8_t*>(fn);
+    if (g_tPeDo && *g_tPeDo) (*g_tPeDo)(g_tPeObj);
+}
+void TestMissTick(uint8_t* context, uint8_t*, void*)
+{
+    ++g_tTickCalls;
+    if (g_tTickDo && *g_tTickDo) (*g_tTickDo)(context);
+}
 DWORD WINAPI TestPreGcOff(void*)
 {
     PreGcHook();
@@ -1993,6 +2924,1542 @@ DWORD WINAPI TestOffThread(void* p)
     uint8_t* const* a = static_cast<uint8_t* const*>(p);
     ExecHook(a[0], a[1], nullptr);
     return 0;
+}
+}  // namespace
+
+// ---- self-test: the order of events of a real run on a made-up character (from here to SwitchLookReplayTest) ----
+// The run (2026-12-26): a ring of Chameleon on, off and on again, Invisibility over it, its end, the ring off. In small, what
+// the game does there:
+//  - the status-effect blueprint keeps one saved list per item class and mesh asset, filled by the first mesh of that name
+//    (the first- and third-person copies of a piece share it), with the list's own instances; the start of another effect
+//    empties the list and takes it anew, a new start of the same one keeps it; custom depth and dither are set before they
+//    are saved. Bow and quiver have components of their own;
+//  - at every ring on or off the first-person clothing is made anew: not only new meshes, a new ACTOR (the child actor
+//    component that makes it stays), wearing what the old one wore. Its own materials were made on the meshes of a much
+//    earlier actor, long destroyed;
+//  - a garbage collection frees what nothing in the world, no list and no root-set bit holds; freed places are used again at once;
+//  - a map change (a fast travel, a door with a loading screen) moves the character with its components to the new world. Every
+//    object of the old one is destroyed, the first-person clothing's own instances too (made on meshes of the old world);
+//    the clothing is made anew wearing what is left, bow and quiver are new, with new status-effect components;
+//  - in every frame in first person a first-person slot that shows a material file gets an instance of it (the wall clipping
+//    fix of the player's tick).
+namespace {
+constexpr int kRObjs = 4096, kRSlots = 14;
+enum RKind : uint8_t { kRFree = 0, kRFixed, kRActor, kRMesh, kRMid };
+enum RForm { kRChameleon = 0, kRInvisibility = 1, kRShield = 2, kRForms = 3 };  // (the last one does not switch materials)
+uint8_t* RGetMaterial(uint8_t* comp, int32_t idx);
+void RSetMaterial(uint8_t* comp, int32_t idx, uint8_t* mat);
+void RExec(uint8_t* context, uint8_t* stack, void*);
+NameId* RFName(NameId* out, const wchar_t* name, int);
+const wchar_t* g_rMissing = nullptr;
+
+struct RSlots {  // a mesh's slots
+    uint8_t* m[kRSlots] = {};
+    uint8_t*& operator[](size_t k) { return m[k]; }
+    uint8_t* operator[](size_t k) const { return m[k]; }
+    std::vector<uint8_t*> first(size_t n) const { return std::vector<uint8_t*>(m, m + n); }
+};
+struct RMeshDef {
+    const wchar_t* name;
+    int asset;
+    std::vector<uint8_t*> mats;
+};
+struct RPiece {  // one slot of the character's clothing: the child actor component and what it holds now
+    uint8_t* maker = nullptr;
+    int cls = 0;
+    std::vector<RMeshDef> def;
+    uint8_t* actor = nullptr;
+    std::vector<uint8_t*> mesh;
+    std::vector<std::vector<uint8_t*>> own;
+};
+struct RData {  // the blueprint's saved list for one item class and mesh asset
+    std::vector<uint8_t*> saved, fx;
+    bool cd = false, di = false;
+};
+struct RBpc {  // a status-effect component
+    uint8_t* obj = nullptr;
+    int form = -1;
+    std::vector<std::pair<std::pair<const uint8_t*, int>, int>> key;
+    std::vector<RData> data;
+    std::vector<std::pair<uint8_t*, int>> prim;
+};
+struct ROptions {
+    bool actorNew = true;   // the first-person clothing: a new actor (the game), or only new meshes in the living one
+    bool nameNew = false;   // ... under a new name (EquipRefreshOneSpawn 0)
+    bool carry = true;      // ... wearing what the old one wore, or its real materials
+    bool firstPerson = true;  // whose mesh comes first at a start
+};
+struct RSeen {  // what the character shows
+    int effect[kRForms] = {}, weapon[kRForms] = {};
+    int shown = 0, other = 0, flags = 0, depth = 0, dither = 0, rt = 0;  // slots with an effect's instance, with another material than their own; flags on
+};
+struct RStage {
+    const char* what;
+    int entries, held;
+    RSeen seen;
+};
+
+struct RPerson {  // one character, what it wears and its status-effect components
+    uint8_t* pawn = nullptr;
+    uint8_t** list = nullptr;  // its effect list's data
+    std::vector<uint8_t*> body, weapon, ring;                       // meshes
+    std::vector<std::pair<uint8_t*, std::vector<uint8_t*>>> owns;   // the own materials of a mesh that stays
+    std::vector<RPiece> p1, p3;                                     // first- and third-person clothing
+    RBpc bpc, bow, quiver;
+    std::vector<int> effects;
+};
+
+struct Replay : RPerson {
+    RPerson other;     // another character in the same world (see turn)
+    bool raw = false;  // the game's functions called without the hooks
+    std::unique_ptr<FakeObj[]> obj{new FakeObj[kRObjs]()};
+    std::unique_ptr<uint8_t[]> items{new uint8_t[kRObjs * kItemSize]()};
+    std::vector<RSlots> slot = std::vector<RSlots>(kRObjs), asIs = slot;  // (asIs: the mesh asset's own materials)
+    std::vector<std::pair<RSlots, std::array<uint8_t, 3>>> carried;  // what the clothing wore, kept by its makers through a map change
+    bool gap = false;             // bow and quiver, new in this world, wear only the last of two effects
+    bool maps = false;            // a map change was made (see look)
+    int leaks = 0;                // worlds that outlived the collection meant to free them (the game would stop)
+    std::vector<uint8_t> kind = std::vector<uint8_t>(kRObjs), slots = std::vector<uint8_t>(kRObjs), rt0 = std::vector<uint8_t>(kRObjs);
+    std::vector<int> asset = std::vector<int>(kRObjs), form = std::vector<int>(kRObjs, -1);
+    std::vector<int> freed;
+    std::vector<std::wstring> names;
+    std::vector<std::unique_ptr<uint8_t[]>> blocks;  // properties, their classes, the lists' data
+    std::vector<std::pair<std::wstring, uint8_t*>> fieldClass;
+    uint8_t array[0x40] = {};
+    uint8_t* chunk = nullptr;
+    void* vtable[0x100] = {};
+    uint8_t codeApply[32] = {}, codeRemove[32] = {}, codeTrue[32] = {}, codeDither[32] = {}, codeDepth[32] = {}, codeRt[32] = {};
+    uint8_t *cWorld, *cLevel, *pack;
+    uint8_t *cPackage, *cActor, *cPawn, *cMaker, *cMesh, *cBpc, *cMic, *cMid, *cForm, *cEntry, *cOther;
+    std::vector<uint8_t*> cItem;  // Gauntlets, Shirt, Mitts, Mail, Shoes, Pants, Ring, Bow, Quiver
+    uint8_t *fnApply, *fnRemove, *fnCreate, *fnUber;
+    uint8_t *transient, *world, *level, *fxParent, *own0;
+    uint8_t *formObj[kRForms], *entry[kRForms];
+    std::vector<uint8_t*> mic;  // the pieces' materials that are files
+    ROptions opt;
+    uint32_t gen = 0, midNo = 0;
+    int serials = 1000;
+
+    int at(const uint8_t* p) const { return static_cast<int>(reinterpret_cast<const FakeObj*>(p) - obj.get()); }
+    int32_t flagsOf(const uint8_t* p) const { int32_t v = 0; memcpy(&v, items.get() + kItemSize * at(p) + kItemFlags, 4); return v; }
+    void setFlags(const uint8_t* p, int32_t v) { memcpy(items.get() + kItemSize * at(p) + kItemFlags, &v, 4); }
+    bool dead(const uint8_t* p) const { return (flagsOf(p) & kItemDead) != 0; }
+    void destroy(uint8_t* p) { setFlags(p, flagsOf(p) | (1 << 29)); }
+    uint8_t* block(size_t n) { blocks.emplace_back(new uint8_t[n]()); return blocks.back().get(); }
+    NameId name(const wchar_t* text, uint32_t number = 0)
+    {
+        for (size_t i = 0; i < names.size(); ++i)
+            if (names[i] == text) return NameId{static_cast<uint32_t>(i + 1), number};
+        names.emplace_back(text);
+        return NameId{static_cast<uint32_t>(names.size()), number};
+    }
+    void setName(uint8_t* p, NameId n) { memcpy(p + kObjName, &n, 8); }
+    static void put(uint8_t* p, size_t off, const void* v) { memcpy(p + off, &v, 8); }
+    uint8_t* make(RKind k, const uint8_t* cls, const uint8_t* outer, const wchar_t* text, uint32_t number = 0, int32_t serial = 0)
+    {
+        if (freed.empty()) return nullptr;
+        const int32_t i = freed.back();
+        freed.pop_back();
+        uint8_t* const p = obj[static_cast<size_t>(i)].b;
+        memset(p, 0, sizeof(FakeObj));
+        memcpy(p + kObjIndex, &i, 4);
+        put(p, 0, vtable);
+        put(p, kObjClass, cls);
+        put(p, kObjOuter, outer);
+        setName(p, name(text, number));
+        uint8_t* const it = items.get() + kItemSize * i;
+        memset(it, 0, kItemSize);
+        memcpy(it, &p, 8);
+        memcpy(it + kItemSerial, &serial, 4);
+        const size_t s = static_cast<size_t>(i);
+        kind[s] = k;
+        slots[s] = 0;
+        slot[s] = asIs[s] = RSlots{};
+        form[s] = -1;
+        return p;
+    }
+    void release(int i)
+    {
+        memset(items.get() + kItemSize * i, 0, kItemSize);
+        memset(obj[static_cast<size_t>(i)].b, 0xDD, sizeof(FakeObj));
+        kind[static_cast<size_t>(i)] = kRFree;
+        freed.push_back(i);
+    }
+    uint8_t* classOf(const wchar_t* text, const uint8_t* super)
+    {
+        uint8_t* const c = make(kRFixed, nullptr, nullptr, text);
+        put(c, kStructSuper, super);
+        return c;
+    }
+    uint8_t* propClass(const wchar_t* text)
+    {
+        for (auto& f : fieldClass)
+            if (f.first == text) return f.second;
+        uint8_t* const c = block(0x40);
+        const NameId n = name(text);
+        memcpy(c, &n, 8);
+        fieldClass.emplace_back(text, c);
+        return c;
+    }
+    uint8_t* prop(uint8_t* owner, const wchar_t* text, const wchar_t* cls, int32_t off, uint8_t mask = 0)
+    {
+        uint8_t* const p = block(0x80);
+        put(p, kFieldClass, propClass(cls));
+        const NameId n = name(text);
+        memcpy(p + kFieldName, &n, 8);
+        memcpy(p + kPropOffset, &off, 4);
+        p[kBoolByteMask] = p[kBoolFieldMask] = mask;
+        if (owner) {
+            put(p, kFieldNext, Ptr(owner, kStructProps));
+            put(owner, kStructProps, p);
+        }
+        return p;
+    }
+    static void locals2(uint8_t* c, const uint8_t* a, const uint8_t* b)
+    {
+        c[0] = kExLocal;
+        put(c, 1, a);
+        c[9] = kExLocal;
+        put(c, 10, b);
+        c[18] = kExEndParms;
+    }
+
+    Replay()
+    {
+        for (int i = kRObjs - 1; i >= 0; --i) freed.push_back(i);
+        chunk = items.get();
+        put(array, kArrayChunks, &chunk);
+        const int32_t num = kRObjs;
+        memcpy(array + kArrayNum, &num, 4);
+        vtable[0x658 / 8] = reinterpret_cast<void*>(&RGetMaterial);
+        vtable[0x668 / 8] = reinterpret_cast<void*>(&RSetMaterial);
+        cPackage = classOf(L"Package", nullptr);
+        cOther = classOf(L"Other", nullptr);
+        cActor = classOf(L"Actor", nullptr);
+        prop(cActor, L"ParentComponent", L"WeakObjectProperty", 0x120);
+        cPawn = classOf(L"BP_OblivionPlayerCharacter_C", cActor);
+        prop(cPawn, L"StatusEffectsList", L"ArrayProperty", 0x180);
+        uint8_t* const cComp = classOf(L"ActorComponent", nullptr);
+        uint8_t* const cScene = classOf(L"SceneComponent", cComp);
+        prop(cScene, L"AttachParent", L"ObjectProperty", 0x110);
+        uint8_t* const cPrim = classOf(L"PrimitiveComponent", cScene);
+        prop(cPrim, L"bVisibleInRayTracing", L"BoolProperty", 0x100, 1);
+        prop(cPrim, L"bRenderCustomDepth", L"BoolProperty", 0x101, 0x40);
+        prop(cPrim, L"bDoDither", L"BoolProperty", 0x102, 1);
+        prop(cPrim, L"bOwnerNoSee", L"BoolProperty", 0x103, 1);
+        prop(cPrim, L"bVisible", L"BoolProperty", 0x104, 2);
+        cMesh = classOf(L"MeshComponent", cPrim);
+        prop(cMesh, L"OverlayMaterial", L"ObjectProperty", 0x108);
+        cMaker = classOf(L"ChildActorComponent", cScene);
+        prop(cMaker, L"ChildActor", L"ObjectProperty", 0x128);
+        cBpc = classOf(L"BPC_StatusEffect_C", cComp);
+        prop(cBpc, L"MaterialSwitchIsFading", L"BoolProperty", 0x180, 1);
+        prop(cBpc, L"MaterialSwitch_EffectIsStarting", L"BoolProperty", 0x181, 1);
+        prop(cBpc, L"form", L"ObjectProperty", 0x188);
+        uint8_t* const cInst = classOf(L"MaterialInstance", nullptr);
+        prop(cInst, L"Parent", L"ObjectProperty", 0x130);
+        cMic = classOf(L"MaterialInstanceConstant", cInst);
+        cMid = classOf(L"MaterialInstanceDynamic", cInst);
+        cForm = classOf(L"VStatusEffectForm", nullptr);
+        prop(cForm, L"bCanSwitchMaterial", L"BoolProperty", 0x30, 1);
+        cEntry = classOf(L"VStatusEffectOnPawn", nullptr);
+        prop(cEntry, L"StatusEffectForm", L"ObjectProperty", 0x28);
+        for (const wchar_t* n : {L"Gauntlets_C", L"Shirt_C", L"Mitts_C", L"Mail_C", L"Shoes_C", L"Pants_C", L"Ring_C", L"Bow_C", L"Quiver_C"})
+            cItem.push_back(classOf(n, cActor));
+        fnApply = make(kRFixed, nullptr, cBpc, L"Apply All MID Data");
+        uint8_t* const am = prop(fnApply, L"CallFunc_Array_Get_Item_1", L"ObjectProperty", 0x18);
+        uint8_t* const ai = prop(fnApply, L"Temp_int_Array_Index_Variable_1", L"IntProperty", 0x10);
+        locals2(codeApply, ai, am);
+        fnRemove = make(kRFixed, nullptr, cBpc, L"Remove Material Switch");
+        uint8_t* const data = prop(fnRemove, L"CompData", L"StructProperty", 0x40);
+        uint8_t* const rm = prop(fnRemove, L"CallFunc_Array_Get_Item", L"ObjectProperty", 0x28);
+        uint8_t* const ri = prop(fnRemove, L"Temp_int_Array_Index_Variable", L"IntProperty", 0x20);
+        locals2(codeRemove, ri, rm);
+        fnCreate = make(kRFixed, nullptr, cBpc, L"Create Invisibility Data For Component");
+        fnUber = make(kRFixed, nullptr, cBpc, L"ExecuteUbergraph_BPC_StatusEffect");
+        codeTrue[0] = 0x27;
+        codeTrue[1] = kExEndParms;
+        uint8_t* const lRt = prop(nullptr, L"Not", L"BoolProperty", 0x60, 1);
+        codeRt[0] = kExLocal;
+        put(codeRt, 1, lRt);
+        codeRt[9] = kExEndParms;
+        const auto member = [&](uint8_t* c, int32_t off) {
+            c[0] = kExStructMember;
+            put(c, 1, prop(nullptr, L"Saved", L"BoolProperty", off, 1));
+            c[9] = kExLocal;
+            put(c, 10, data);
+            c[18] = kExEndParms;
+        };
+        member(codeDither, 0);
+        member(codeDepth, 1);
+        transient = make(kRFixed, cPackage, nullptr, L"/Engine/Transient");
+        fxParent = make(kRFixed, cMic, nullptr, L"MIC_StatusEffect_Chameleon_PlayerOnly");
+        own0 = make(kRFixed, cMic, nullptr, L"MIC_Own");
+        const wchar_t* const fn[kRForms] = {L"Default__BP_effectChameleon_C", L"Default__BP_effectInvisibility_C", L"Default__BP_effectShield_C"};
+        for (int i = 0; i < kRForms; ++i) {
+            formObj[i] = make(kRFixed, cForm, nullptr, fn[i]);
+            formObj[i][0x30] = i != kRShield ? 1 : 0;
+            entry[i] = make(kRFixed, cEntry, nullptr, L"VStatusEffectOnPawn", static_cast<uint32_t>(i + 1));
+            put(entry[i], 0x28, formObj[i]);
+        }
+        for (int i = 0; i < 16; ++i) mic.push_back(make(kRFixed, cMic, nullptr, L"MIC_Item", static_cast<uint32_t>(i + 1)));
+        pack = make(kRFixed, cPackage, nullptr, L"/Game/World");
+        cWorld = classOf(L"World", nullptr);
+        cLevel = classOf(L"Level", nullptr);
+        newWorld();
+    }
+    void newWorld()
+    {
+        world = make(kRFixed, cWorld, pack, L"World");
+        level = make(kRFixed, cLevel, world, L"PersistentLevel");
+    }
+    uint8_t* shows(const uint8_t* m, size_t k) const  // GetMaterial: the slot's own entry, else the mesh asset's
+    {
+        const size_t i = static_cast<size_t>(at(m));
+        return slot[i][k] ? slot[i][k] : asIs[i][k];
+    }
+
+    // the module as at start-up, with this world's object array
+    void plug()
+    {
+        {
+            const std::unique_ptr<State> fresh(new State());
+            g = *fresh;
+        }
+        g.objArray = array;
+        g.fname = &RFName;
+        g.getSlot = 0x658;
+        g.info.setSlot = 0x668;
+        g.original = &RExec;
+        g.preGc = true;
+        g.installed = true;
+        g.gen = g_gen.load();
+        g.bitOrig[kRt] = &TestBitExec<kRt>;
+        g.bitOrig[kCd] = &TestBitExec<kCd>;
+        g.bitOrig[kDither] = &TestBitExec<kDither>;
+        g.bitSet[kRt] = &TestSetBit<kRt>;
+        g.bitSet[kCd] = &TestSetBit<kCd>;
+        g.bitSet[kDither] = &TestSetBit<kDither>;
+        for (int k = 0; k < kBits; ++k) g.bitOn[k] = true;
+        g_idle = IdleState{};
+        for (IdleWatch& w : g_watch) w = IdleWatch{};
+    }
+
+    // ---- the character ----
+    void showList()
+    {
+        int32_t n = 0;
+        for (int f : effects) list[n++] = entry[f];
+        put(pawn, 0x180, list);
+        memcpy(pawn + 0x188, &n, 4);
+    }
+    uint8_t* newMid(const uint8_t* outer, const uint8_t* parent, int f = -1)
+    {
+        uint8_t* const m = make(kRMid, cMid, outer, L"MaterialInstanceDynamic", ++midNo);
+        put(m, 0x130, parent);
+        form[static_cast<size_t>(at(m))] = f;
+        return m;
+    }
+    uint8_t* newMesh(const uint8_t* actor, const wchar_t* text, int assetNo, const std::vector<uint8_t*>& mats, const uint8_t* attach, bool isStatic)
+    {
+        uint8_t* const m = make(kRMesh, cMesh, actor, text);
+        const size_t i = static_cast<size_t>(at(m));
+        asset[i] = assetNo;
+        slots[i] = static_cast<uint8_t>(mats.size());
+        for (size_t k = 0; k < mats.size(); ++k) slot[i][k] = asIs[i][k] = mats[k];
+        m[0x104] = 2;
+        rt0[i] = isStatic ? 1 : 2;  // (2: the effect never touches this mesh's ray-tracing flag)
+        TestSetBitAt(kRt, m, true);
+        put(m, 0x110, attach);
+        return m;
+    }
+    void spawn(RPiece& p, const std::vector<uint8_t*>& old)
+    {
+        const wchar_t* const nm = names[NameOf(cItem[static_cast<size_t>(p.cls)]).index - 1].c_str();
+        const std::wstring text = nm;  // (names may grow below)
+        uint8_t* const a = make(kRActor, cItem[static_cast<size_t>(p.cls)], level, text.c_str(), opt.nameNew ? 9000 + ++gen : static_cast<uint32_t>(at(p.maker)));
+        const int32_t w[2] = {at(p.maker), [&] { int32_t s = 0; memcpy(&s, items.get() + kItemSize * at(p.maker) + kItemSerial, 4); return s; }()};
+        memcpy(a + 0x120, w, 8);
+        put(p.maker, 0x128, a);
+        p.actor = a;
+        p.mesh.clear();
+        for (size_t i = 0; i < p.def.size(); ++i) {
+            uint8_t* const m = newMesh(a, p.def[i].name, p.def[i].asset, p.def[i].mats, i ? p.mesh[0] : p.maker, false);
+            p.mesh.push_back(m);
+            const size_t to = static_cast<size_t>(at(m));
+            if (!old.empty() && opt.carry) {
+                slot[to] = slot[static_cast<size_t>(at(old[i]))];
+                memcpy(m + 0x100, old[i] + 0x100, 3);
+            } else if (i < p.own.size()) {
+                for (size_t k = 0; k < p.own[i].size(); ++k) slot[to][k] = p.own[i][k];
+            }
+        }
+    }
+    void keepOwn(RPiece& p)
+    {
+        p.own.clear();
+        for (uint8_t* m : p.mesh) {
+            const size_t i = static_cast<size_t>(at(m));
+            p.own.push_back(slot[i].first(slots[i]));
+        }
+    }
+    void ownMids(RPiece& p)  // the game's own instances, made on these meshes
+    {
+        for (uint8_t* m : p.mesh)
+            for (size_t k = 0; k < slots[static_cast<size_t>(at(m))]; ++k) slot[static_cast<size_t>(at(m))][k] = newMid(m, shows(m, k));
+        keepOwn(p);
+    }
+    void fpUpdate(const RPiece& p)  // the blueprint's UpdateFPComponent: the new first-person meshes by their name
+    {
+        for (uint8_t* m : p.mesh)
+            for (const auto& k : bpc.key)
+                if (k.first.first == Ptr(p.actor, kObjClass) && k.first.second == asset[static_cast<size_t>(at(m))]) bpc.prim.emplace_back(m, k.second);
+    }
+    void renew(RPiece& p)
+    {
+        const std::vector<uint8_t*> old = p.mesh;
+        for (uint8_t* m : old) destroy(m);
+        if (opt.actorNew) {
+            destroy(p.actor);
+            const NameId n = NameOf(p.actor);
+            setName(p.actor, name(L"DESTROYED_Clothing", n.number));
+            spawn(p, old);
+        } else {
+            for (size_t i = 0; i < old.size(); ++i) {
+                const size_t from = static_cast<size_t>(at(old[i]));
+                const std::vector<uint8_t*> mats = slot[from].first(slots[from]);
+                p.mesh[i] = newMesh(p.actor, p.def[i].name, p.def[i].asset, opt.carry ? mats : p.own[i], i ? p.mesh[0] : p.maker, false);
+                if (opt.carry) memcpy(p.mesh[i] + 0x100, old[i] + 0x100, 3);
+            }
+        }
+        fpUpdate(p);
+    }
+    void rebuild()  // what the game does before each ring on or off (and at a change of view)
+    {
+        for (RPiece& p : p1) renew(p);
+        for (auto& o : owns)
+            if (o.first == body[2])
+                for (size_t k = 0; k < o.second.size(); ++k) slot[static_cast<size_t>(at(body[2]))][k] = o.second[k];
+    }
+    void newComp(RBpc& b, const uint8_t* owner)
+    {
+        b = RBpc{};
+        b.obj = make(kRFixed, cBpc, owner, L"BPC_StatusEffect");
+    }
+    void arms(RBpc& b, int cls, int n, int assetNo, uint8_t* m, bool mid)
+    {
+        uint8_t* const a = make(kRActor, cItem[static_cast<size_t>(cls)], level, cls == 7 ? L"BP_Iron_Bow_C" : L"BP_Iron_Arrow_Equipped_C", ++gen);
+        newComp(b, a);
+        for (int i = 0; i < n; ++i) {
+            uint8_t* const x = newMesh(a, i ? L"ArrowMesh" : L"Main", i ? assetNo + 1 : assetNo, {m}, i ? weapon.back() : body[0], cls == 8);
+            if (mid) slot[static_cast<size_t>(at(x))][0] = newMid(x, m);
+            setName(x, name(i ? L"ArrowMesh" : L"Main", static_cast<uint32_t>(i)));
+            owns.push_back({x, {slot[static_cast<size_t>(at(x))][0]}});
+            weapon.push_back(x);
+        }
+    }
+    void weapons()  // bow and quiver
+    {
+        weapon.clear();
+        owns.resize(body.size());
+        arms(bow, 7, 1, 20, mic[9], true);
+        arms(quiver, 8, 7, 21, mic[10], false);
+    }
+    void person(const ROptions& options)
+    {
+        opt = options;
+        pawn = make(kRFixed, cPawn, level, L"BP_OblivionPlayerCharacter_C", static_cast<uint32_t>(++gen));
+        list = reinterpret_cast<uint8_t**>(block(8 * sizeof(uint8_t*)));
+        newComp(bpc, pawn);
+        const auto fixedMesh = [&](const wchar_t* text, int assetNo, std::vector<uint8_t*> mats, int mids) {
+            uint8_t* const m = newMesh(pawn, text, assetNo, mats, nullptr, false);
+            const size_t i = static_cast<size_t>(at(m));
+            for (int k = 0; k < mids; ++k) slot[i][static_cast<size_t>(k)] = mats[static_cast<size_t>(k)] = newMid(m, mats[static_cast<size_t>(k)]);
+            owns.emplace_back(m, mats);
+            body.push_back(m);
+        };
+        fixedMesh(L"CharacterMesh0", 1, {mic[0], mic[1]}, 1);
+        fixedMesh(L"Head Component", 2, {mic[2], mic[2], mic[2], mic[2], mic[2], mic[2]}, 6);
+        fixedMesh(L"First Person Skeletal Mesh", 1, {mic[0], mic[1]}, 0);
+        fixedMesh(L"SkeletalMeshComponent", 3, {mic[3]}, 1);
+        fixedMesh(L"MergedMeshComponent", 4, {mic[4], mic[5], mic[6], mic[7], mic[8], mic[2], mic[2], mic[2], mic[2], mic[2], mic[2], mic[0], mic[1]}, 0);
+        const auto piece = [&](std::vector<RPiece>& to, int cls, std::vector<RMeshDef> def) {
+            RPiece p;
+            p.maker = make(kRFixed, cMaker, pawn, L"ChildActorComponent", static_cast<uint32_t>(++gen), ++serials);
+            p.cls = cls;
+            p.def = std::move(def);
+            to.push_back(std::move(p));
+        };
+        uint8_t *const gl = mic[7], *const sh = mic[4], *const fr = mic[5];
+        const wchar_t *const R = L"Root Skeletal Mesh", *const C = L"ChaosCloth_0";
+        piece(p1, 0, {{R, 10, {gl, gl}}, {C, 11, {gl, gl, gl}}});
+        piece(p1, 1, {{R, 12, {sh, sh, fr}}});
+        piece(p3, 4, {{R, 13, {fr, mic[8]}}});
+        piece(p3, 0, {{R, 10, {gl, gl}}, {C, 11, {gl, gl, gl}}});
+        piece(p3, 5, {{R, 14, {mic[6], fr}}});
+        piece(p3, 1, {{R, 12, {sh, sh, fr}}, {C, 15, {sh, fr, sh, fr, sh, fr}}});
+        for (std::vector<RPiece>* v : {&p3, &p1})
+            for (RPiece& p : *v) spawn(p, {});
+        for (RPiece& p : p1) ownMids(p);
+        for (RPiece& p : p3) keepOwn(p);
+        weapons();
+        effects.clear();
+        showList();
+        const bool carry = opt.carry;
+        opt.carry = true;
+        for (int i = 0; i < 2; ++i)
+            for (RPiece& p : p1) renew(p);  // the instances are older than the actor that wears them
+        opt.carry = carry;
+    }
+    void turn() { std::swap(static_cast<RPerson&>(*this), other); }  // the other character's turn
+    void item(int n)  // gauntlets or shirt changed for the other pair, both copies
+    {
+        RPiece &a = p1[static_cast<size_t>(n)], &b = p3[n ? 3u : 1u];
+        const int to = a.cls < 2 ? a.cls + 2 : a.cls - 2;
+        for (RPiece* p : {&a, &b}) {
+            for (uint8_t* m : p->mesh) destroy(m);
+            destroy(p->actor);
+            p->cls = to;
+            p->own.clear();
+            for (RMeshDef& d : p->def) d.asset += to >= 2 ? 100 : -100;
+            spawn(*p, {});
+            if (p == &a) ownMids(*p); else keepOwn(*p);
+        }
+        fpUpdate(a);
+    }
+    // the player's tick in first person: a first-person slot that shows a file gets an instance of it
+    void playerTick()
+    {
+        for (RPiece& p : p1)
+            for (size_t i = 0; i < p.mesh.size(); ++i)
+                for (size_t k = 0; k < p.own[i].size(); ++k) {
+                    uint8_t* const was = shows(p.mesh[i], k);
+                    if (Ptr(was, kObjClass) == cMid) {
+                        if (maps && form[static_cast<size_t>(at(was))] < 0) p.own[i][k] = was;
+                        continue;
+                    }
+                    uint8_t* const m = slot[static_cast<size_t>(at(p.mesh[i]))][k] = newMid(p.mesh[i], was);
+                    if (p.own[i][k] == was) p.own[i][k] = m;
+                }
+    }
+    void dress(bool wearCarried)  // all clothing made anew (`wearCarried`: in what is left of what it wore)
+    {
+        size_t n = 0;
+        for (std::vector<RPiece>* v : {&p1, &p3})
+            for (RPiece& p : *v) {
+                p.own.clear();  // (what a piece made in this world shows: the mesh asset's materials)
+                spawn(p, {});
+                keepOwn(p);
+                for (uint8_t* m : p.mesh) {
+                    if (!wearCarried) continue;
+                    slot[static_cast<size_t>(at(m))] = carried[n].first;
+                    memcpy(m + 0x100, carried[n++].second.data(), 3);
+                }
+            }
+        carried.clear();
+        fpUpdate(p1[0]);
+        fpUpdate(p1[1]);
+    }
+    void undress()  // the clothing's actors go; their makers keep what the meshes wore
+    {
+        carried.clear();
+        for (std::vector<RPiece>* v : {&p1, &p3})
+            for (RPiece& p : *v) {
+                for (uint8_t* m : p.mesh) {
+                    carried.push_back({slot[static_cast<size_t>(at(m))], {m[0x100], m[0x101], m[0x102]}});
+                    destroy(m);
+                }
+                destroy(p.actor);
+                put(p.maker, 0x128, nullptr);
+                p.mesh.clear();
+            }
+    }
+    bool within(const uint8_t* p, const uint8_t* what) const
+    {
+        for (; p; p = Ptr(p, kObjOuter))
+            if (p == what) return true;
+        return false;
+    }
+    void newMap(bool clean = true)  // the character goes to a new world; the old one and everything in it is destroyed and collected
+    {
+        uint8_t *const w = world, *const l = level;
+        maps = true;
+        newWorld();
+        put(pawn, kObjOuter, level);
+        if (other.pawn) put(other.pawn, kObjOuter, level);
+        undress();
+        for (int i = 0; i < kRObjs; ++i) {
+            const size_t k = static_cast<size_t>(i);
+            if (kind[k] == kRFree || !within(obj[k].b, l)) continue;
+            destroy(obj[k].b);
+            if (kind[k] == kRFixed) kind[k] = kRActor;  // (nothing keeps it any more)
+        }
+        destroy(w);
+        kind[static_cast<size_t>(at(w))] = kRActor;
+        if (!clean) return;
+        collect();
+        leaks += kind[static_cast<size_t>(at(w))] != kRFree;
+    }
+    // a fast travel or a door with a loading screen, in the order of the recorded one (run pr127c, arm trav-60): while the
+    // game loads, the effect's restore runs once on what is there; then its start on everything, twice more a second later
+    void travel(bool wait = true)
+    {
+        const bool hadRings = !ring.empty();
+        const std::vector<int> on = effects;
+        const auto last = [&] { for (size_t i = on.size(); i-- > 0;) if (on[i] != kRShield) return on[i]; return -1; }();
+        ring.clear();
+        newMap();
+        dress(true);
+        if (last >= 0) bodyBack();
+        rebuild();
+        if (hadRings) rings();
+        weapons();
+        if (last >= 0) {
+            cast(last, true, false);
+            if (wait) frames(30);
+            cast(last, false, true);
+            if (wait) frames(30);
+            gap = on.size() > 1;
+            apply(bpc);
+            apply(bpc);
+        }
+    }
+    void newGame()  // from the menu in the same process: the same character object, everything on it new
+    {
+        const bool on = !effects.empty();
+        gap = false;
+        effects.clear();
+        showList();
+        if (on) {  // (the effect's restore runs as the player leaves)
+            weaponsBack();
+            bodyBack();
+        }
+        ring.clear();
+        newMap();
+        dress(false);
+        weapons();
+        for (RPiece& p : p1) ownMids(p);
+        for (int i = 0; i < 2; ++i)
+            for (RPiece& p : p1) renew(p);
+    }
+    void rings()
+    {
+        for (int k = 0; k < 2; ++k) {
+            uint8_t* const a = make(kRActor, cItem[6], level, L"Ring_C", ++gen);
+            ring.push_back(newMesh(a, L"StaticMesh", 30, {mic[11]}, body[0], true));
+        }
+    }
+    void noRings()
+    {
+        for (uint8_t* m : ring) {
+            destroy(m);
+            destroy(Ptr(m, kObjOuter));
+        }
+        ring.clear();
+    }
+
+    // ---- the stock blueprint ----
+    void set(Kind k, const RBpc& b, uint8_t* mesh, int32_t idx, uint8_t* mat)
+    {
+        uint8_t loc[0x80] = {}, frame[0x40] = {};
+        memcpy(loc + (k == kApply ? 0x10 : 0x20), &idx, 4);
+        put(loc, k == kApply ? 0x18 : 0x28, mat);
+        put(frame, kFrameNode, k == kApply ? fnApply : fnRemove);
+        put(frame, kFrameObject, b.obj);
+        put(frame, kFrameCode, k == kApply ? codeApply : codeRemove);
+        put(frame, kFrameLocals, loc);
+        (raw ? &RExec : &ExecHook)(mesh, frame, nullptr);
+    }
+    void bit(int k, const RBpc& b, uint8_t* node, uint8_t* mesh, const uint8_t* code, bool v)
+    {
+        uint8_t loc[0x80] = {}, frame[0x40] = {};
+        loc[0x40] = loc[0x41] = loc[0x60] = v ? 1 : 0;
+        put(frame, kFrameNode, node);
+        put(frame, kFrameObject, b.obj);
+        put(frame, kFrameCode, code);
+        put(frame, kFrameLocals, loc);
+        (raw ? g.bitOrig[k] : kBitHook[k])(mesh, frame, nullptr);
+    }
+    bool isStatic(const uint8_t* m) const { return rt0[static_cast<size_t>(at(m))] != 2; }
+    void start(RBpc& b, int f, const std::vector<uint8_t*>& meshes)
+    {
+        if (b.form != f || b.data.empty()) {
+            b.key.clear();
+            b.data.clear();
+            b.prim.clear();
+        }
+        b.form = f;
+        put(b.obj, 0x188, formObj[f]);
+        b.obj[0x181] = 1;
+        std::vector<uint8_t*> have;
+        for (const auto& p : b.prim) have.push_back(p.first);
+        for (uint8_t* m : meshes) {
+            const size_t mi = static_cast<size_t>(at(m));
+            const std::pair<const uint8_t*, int> key{Ptr(Ptr(m, kObjOuter), kObjClass), asset[mi]};
+            int d = -1;
+            for (const auto& k : b.key)
+                if (k.first == key) d = k.second;
+            if (isStatic(m)) bit(kRt, b, fnUber, m, codeRt, false);
+            bit(kCd, b, fnCreate, m, codeTrue, true);
+            bit(kDither, b, fnCreate, m, codeTrue, true);
+            if (d < 0) {  // the list of this name: the flags are set before they are saved
+                d = static_cast<int>(b.data.size());
+                b.key.emplace_back(key, d);
+                RData x;
+                x.di = (m[0x102] & 1) != 0;
+                x.cd = (m[0x101] & 0x40) != 0;
+                for (size_t k = 0; k < slots[mi]; ++k) {
+                    x.saved.push_back(shows(m, k));
+                    x.fx.push_back(newMid(transient, fxParent, f));
+                }
+                b.data.push_back(std::move(x));
+            }
+            bool in = false;
+            for (const uint8_t* h : have) in |= h == m;
+            if (!in) b.prim.emplace_back(m, d);
+        }
+        b.obj[0x181] = 0;
+    }
+    void apply(RBpc& b)
+    {
+        b.obj[0x180] = 1;
+        for (size_t i = 0; i < b.prim.size(); ++i) {
+            uint8_t* const m = b.prim[i].first;
+            if (dead(m)) continue;
+            const RData& d = b.data[static_cast<size_t>(b.prim[i].second)];
+            for (size_t k = 0; k < d.fx.size(); ++k) set(kApply, b, m, static_cast<int32_t>(k), d.fx[k]);
+        }
+        b.obj[0x180] = 0;
+    }
+    void restore(RBpc& b)
+    {
+        for (size_t i = 0; i < b.prim.size(); ++i) {
+            uint8_t* const m = b.prim[i].first;
+            if (dead(m)) continue;
+            const RData& d = b.data[static_cast<size_t>(b.prim[i].second)];
+            if (isStatic(m)) bit(kRt, b, fnRemove, m, codeRt, true);
+            bit(kDither, b, fnRemove, m, codeDither, d.di);
+            bit(kCd, b, fnRemove, m, codeDepth, d.cd);
+            for (size_t k = 0; k < d.saved.size(); ++k) set(kRemove, b, m, static_cast<int32_t>(k), d.saved[k]);
+        }
+    }
+    std::vector<uint8_t*> bodyMeshes() const
+    {
+        std::vector<uint8_t*> r = ring;
+        r.insert(r.end(), body.begin(), body.end());
+        for (int turn = 0; turn < 2; ++turn)
+            for (const RPiece& p : (turn == 0) == opt.firstPerson ? p1 : p3) r.insert(r.end(), p.mesh.begin(), p.mesh.end());
+        return r;
+    }
+    // an effect starts on bow and quiver first, then on the body
+    void cast(int f, bool onBody = true, bool onWeapons = true)
+    {
+        bool in = false;
+        for (int e : effects) in |= e == f;
+        if (!in) effects.push_back(f);
+        showList();
+        if (onWeapons) {
+            start(bow, f, {weapon[0]});
+            apply(bow);
+            start(quiver, f, std::vector<uint8_t*>(weapon.begin() + 1, weapon.end()));
+            apply(quiver);
+        }
+        if (onBody) {
+            start(bpc, f, bodyMeshes());
+            apply(bpc);
+        }
+    }
+    void ends(int f)
+    {
+        for (size_t i = 0; i < effects.size(); ++i)
+            if (effects[i] == f) effects.erase(effects.begin() + static_cast<std::ptrdiff_t>(i--));
+        showList();
+    }
+    void weaponsBack() { fade(true); restore(bow); restore(quiver); fade(false); }
+    void bodyBack() { fade(true); restore(bpc); fade(false); }
+    void fade(bool on) { bpc.obj[0x180] = bow.obj[0x180] = quiver.obj[0x180] = on ? 1 : 0; }
+    // everything off: the game makes the first-person clothing anew first, then come the restores
+    void off(bool make1 = true, bool weapons = true)
+    {
+        effects.clear();
+        showList();
+        if (make1) rebuild();
+        noRings();
+        if (weapons) weaponsBack();
+        bodyBack();
+    }
+    void frames(int n)
+    {
+        for (int i = 0; i < n; ++i) {
+            g_tIdleMs += 17;
+            playerTick();
+            SwitchLookRestoreFrameEnd();
+        }
+    }
+    void collect()
+    {
+        PreGcHook();
+        const auto drop = [&](uint8_t*& m) { if (m && dead(m)) m = nullptr; };  // (a reference to something destroyed is emptied)
+        for (int i = 0; i < kRObjs; ++i)
+            if (kind[static_cast<size_t>(i)] == kRMesh)
+                for (uint8_t*& m : slot[static_cast<size_t>(i)].m) drop(m);
+        for (auto& c : carried)
+            for (uint8_t*& m : c.first.m) drop(m);
+        for (RBpc* b : {&bpc, &bow, &quiver, &other.bpc, &other.bow, &other.quiver})
+            for (RData& d : b->data)
+                for (uint8_t*& m : d.saved) drop(m);
+        std::vector<uint8_t> seen(kRObjs);
+        std::vector<const uint8_t*> todo;
+        const auto reach = [&](const uint8_t* p) {
+            if (!p || seen[static_cast<size_t>(at(p))]) return;
+            seen[static_cast<size_t>(at(p))] = 1;
+            todo.push_back(p);
+        };
+        for (int i = 0; i < kRObjs; ++i) {
+            const uint8_t* const p = obj[static_cast<size_t>(i)].b;
+            const uint8_t k = kind[static_cast<size_t>(i)];
+            if (k == kRFree) continue;
+            if (k == kRFixed || (flagsOf(p) & kItemRootSet) || (k != kRMid && !dead(p))) reach(p);
+        }
+        for (const RBpc* b : {&bpc, &bow, &quiver, &other.bpc, &other.bow, &other.quiver})
+            for (const RData& d : b->data) {
+                for (const uint8_t* m : d.saved) reach(m);
+                for (const uint8_t* m : d.fx) reach(m);
+            }
+        for (const auto& c : carried)
+            for (const uint8_t* m : c.first.m) reach(m);
+        while (!todo.empty()) {
+            const uint8_t* const p = todo.back();
+            todo.pop_back();
+            const size_t i = static_cast<size_t>(at(p));
+            if (kind[i] != kRFixed) reach(Ptr(p, kObjOuter));
+            for (size_t k = 0; k < slots[i]; ++k) reach(slot[i][k]);
+        }
+        for (RBpc* b : {&bpc, &bow, &quiver, &other.bpc, &other.bow, &other.quiver})  // (references to destroyed objects are emptied)
+            for (size_t i = 0; i < b->prim.size(); ++i)
+                if (dead(b->prim[i].first)) b->prim.erase(b->prim.begin() + static_cast<std::ptrdiff_t>(i--));
+        for (int i = 0; i < kRObjs; ++i)
+            if (kind[static_cast<size_t>(i)] != kRFree && !seen[static_cast<size_t>(i)]) release(i);
+        for (RPiece& p : p1)  // (a first-person instance nothing held: its file, until the next tick makes a new one)
+            for (size_t i = 0; maps && i < p.mesh.size(); ++i)
+                for (size_t k = 0; k < p.own[i].size(); ++k)
+                    if (!seen[static_cast<size_t>(at(p.own[i][k]))]) p.own[i][k] = asIs[static_cast<size_t>(at(p.mesh[i]))][k];
+    }
+
+    const uint8_t* madeFrom(const uint8_t* m) const { return Ptr(m, kObjClass) == cMid ? Ptr(m, 0x130) : nullptr; }
+
+    // ---- what is to be seen (a map change empties the saved list's references to own instances: the slot then shows its mesh
+    // asset's file, and in first person the next tick's instance of it) ----
+    void look(RSeen* s, const uint8_t* m, const std::vector<uint8_t*>& own, bool isWeapon) const
+    {
+        const size_t i = static_cast<size_t>(at(m));
+        for (size_t k = 0; k < own.size(); ++k) {
+            const uint8_t* const x = shows(m, k);
+            const int f = x && kind[static_cast<size_t>(at(x))] == kRMid ? form[static_cast<size_t>(at(x))] : -1;
+            if (f >= 0) {
+                ++s->shown;
+                ++s->effect[f];
+                if (isWeapon) ++s->weapon[f];
+            } else if (x != own[k] && !(maps && x && (x == asIs[i][k] || madeFrom(x) == asIs[i][k]))) {
+                ++s->other;
+            }
+        }
+        const bool cd = (m[0x101] & 0x40) != 0, di = (m[0x102] & 1) != 0, rt = rt0[i] == 1 && !(m[0x100] & 1);
+        s->depth += cd;
+        s->dither += di;
+        s->rt += rt;
+        s->flags += cd + di + rt;
+    }
+    RSeen seen() const
+    {
+        RSeen s;
+        for (const auto& o : owns) {
+            bool isWeapon = false;
+            for (const uint8_t* w : weapon) isWeapon |= w == o.first;
+            look(&s, o.first, o.second, isWeapon);
+        }
+        for (const std::vector<RPiece>* v : {&p1, &p3})
+            for (const RPiece& p : *v)
+                for (size_t i = 0; i < p.mesh.size(); ++i) look(&s, p.mesh[i], p.own[i], false);
+        return s;
+    }
+    std::vector<int> picture() const  // every slot and flag as it is
+    {
+        std::vector<int> r;
+        for (int i = 0; i < kRObjs; ++i) {
+            const size_t k = static_cast<size_t>(i);
+            if (kind[k] != kRMesh || dead(obj[k].b)) continue;
+            for (size_t n = 0; n < slots[k]; ++n) r.push_back(at(shows(obj[k].b, n)));
+            for (size_t n = 0; n < 3; ++n) r.push_back(obj[k].b[0x100 + n]);
+        }
+        return r;
+    }
+    bool plain() const { const RSeen s = seen(); return !s.shown && !s.other && !s.flags; }  // every slot and flag its own
+};
+Replay* g_r = nullptr;
+uint8_t* RGetMaterial(uint8_t* comp, int32_t idx)
+{
+    return idx >= 0 && idx < kRSlots ? g_r->shows(comp, static_cast<size_t>(idx)) : nullptr;
+}
+void RSetMaterial(uint8_t* comp, int32_t idx, uint8_t* mat)
+{
+    if (idx >= 0 && idx < kRSlots) g_r->slot[static_cast<size_t>(g_r->at(comp))][static_cast<size_t>(idx)] = mat;
+}
+void RExec(uint8_t* context, uint8_t* stack, void*)
+{
+    const uint8_t* const code = Ptr(stack, kFrameCode);
+    uint8_t* const locals = Ptr(stack, kFrameLocals);
+    int32_t idx = 0;
+    uint8_t* mat = nullptr;
+    memcpy(&idx, locals + OffsetOf(Ptr(code, 1)), 4);
+    memcpy(&mat, locals + OffsetOf(Ptr(code, 10)), 8);
+    RSetMaterial(context, idx, mat);
+}
+NameId* RFName(NameId* out, const wchar_t* name, int)
+{
+    *out = g_rMissing && !wcscmp(name, g_rMissing) ? NameId{} : g_r->name(name);
+    return out;
+}
+struct RWorld {  // one made-up world with one character, the module plugged into it
+    Replay r;
+    explicit RWorld(const ROptions& o = {}) { g_r = &r; r.person(o); r.plug(); }
+    ~RWorld() { g_r = nullptr; }
+};
+
+// the run's order of events; what is to be seen after each step
+constexpr int kRStages = 11;
+int ReplayRun(Replay& r, RStage* st)
+{
+    int n = 0;
+    const auto mark = [&](const char* what) { st[n++] = RStage{what, g.count, g.rooted, r.seen()}; };
+    const auto sweep = [&](int k) { r.frames(16 * k); };
+    r.rings();
+    r.rebuild();
+    r.cast(kRChameleon);
+    mark("ring on");
+    sweep(1);
+    r.collect();
+    mark("16 frames on");
+    sweep(3);
+    r.off();
+    mark("P ring off");
+    sweep(8);
+    r.collect();
+    r.opt.firstPerson = !r.opt.firstPerson;  // (the second time the third-person copies come first)
+    r.rings();
+    r.rebuild();
+    r.cast(kRChameleon);
+    mark("A ring on again");
+    sweep(1);
+    mark("16 frames on");
+    sweep(3);
+    r.collect();
+    r.opt.firstPerson = !r.opt.firstPerson;
+    r.cast(kRInvisibility);
+    mark("B Invisibility");
+    sweep(8);
+    r.collect();
+    r.ends(kRInvisibility);
+    r.weaponsBack();
+    mark("its end, bow/arrows");
+    r.cast(kRChameleon, true, false);
+    mark("C the body again");
+    sweep(8);
+    r.collect();
+    r.off();
+    mark("D ring off");
+    sweep(1);
+    mark("16 frames later");
+    sweep(8);
+    r.collect();
+    mark("2 s later");
+    return n;
+}
+// 140-153: a whole character through the effects, as the game does it (see "the order of events of a real run" above)
+int SwitchLookReplayTest()
+{
+    int fail = 0;
+    auto check = [&](int id, bool ok) { if (!ok && !fail) fail = id; };
+    const bool missWas = g_missOn.exchange(false);
+    constexpr int kSlots = 58, kHeld = 17;  // the character's slots; the ones whose own material is an instance the game made
+    const auto counts = [](std::initializer_list<std::atomic<uint64_t>*> c) {
+        std::vector<uint64_t> v;
+        for (const auto* a : c) v.push_back(a->load());
+        return v;
+    };
+    // everything on again as before: the effects' instances on every slot, their flags on, the own materials held
+    // (`renewed`: the first-person clothing was made anew since: the game gives the first-person body its files back then)
+    const auto wears = [&](const Replay& r, int form, bool renewed = false) {
+        const RSeen x = r.seen();
+        return x.effect[form] == kSlots - (renewed ? 2 : 0) && !x.other && x.depth == 22 && x.dither == 22 && g.rooted == kHeld;
+    };
+    // (`items`: an item was changed under the effect: its place is let go with the sweeps of the next second)
+    const auto done = [&](Replay& r, bool items = false) {
+        const bool plain = r.plain();
+        if (items) r.frames(120);
+        return plain && r.plain() && !g.rooted && !g.anyShown;
+    };
+    // 140: the run, five times: a new clothing actor at each ring change (the game); under a new name (EquipRefreshOneSpawn
+    // off); in its real materials; only new meshes in the living actor; the third-person copies first
+    for (int c = 0; c < 5; ++c) {
+        ROptions o;
+        o.nameNew = c == 1;
+        o.carry = c != 2;
+        o.actorNew = c != 3;
+        o.firstPerson = c != 4;
+        const auto w = std::make_unique<RWorld>(o);
+        const auto n0 = counts({&g_stillOn, &g_untracked, &g_otherWrite, &g_full, &g_againRemove, &g_waitEnded, &g_idleRestored, &g_stillOnSwept});
+        RStage st[kRStages];
+        const int n = ReplayRun(w->r, st);
+        check(140, n == kRStages);
+        for (int i : {0, 1, 3, 4, 7})  // the ring on: every slot Chameleon, all held, also after the sweeps and a collection
+            check(140, st[i].seen.effect[kRChameleon] == kSlots && st[i].entries >= 60 && st[i].entries <= 62 && st[i].held == kHeld);
+        check(140, st[1].entries == st[0].entries && st[4].entries == st[3].entries);  // (none forgotten in between)
+        check(140, st[2].seen.shown == 0 && st[2].seen.other == 0 && st[2].seen.flags == 0 && st[2].held == 0);  // off: its own
+        check(140, st[5].seen.effect[kRInvisibility] == kSlots && st[5].held == kHeld);
+        // Invisibility's end with the ring on: bow and arrows Chameleon again, with its two flags, still followed and held
+        check(141, st[6].seen.weapon[kRChameleon] == 8 && st[6].seen.depth == 22 && st[6].seen.dither == 22 && st[6].held == kHeld);
+        check(141, st[7].seen.weapon[kRChameleon] == 8);
+        for (int i : {8, 9, 10})  // the ring off: every slot and flag its own, nothing held
+            check(140, st[i].seen.shown == 0 && st[i].seen.other == 0 && st[i].seen.flags == 0 && st[i].held == 0 && st[i].entries <= 4);
+        const auto n1 = counts({&g_stillOn, &g_untracked, &g_otherWrite, &g_full, &g_againRemove, &g_waitEnded, &g_idleRestored, &g_stillOnSwept});
+        check(141, n1[0] == n0[0] + 8);
+        check(140, n1[1] == n0[1] && n1[2] == n0[2] && n1[3] == n0[3] && n1[4] == n0[4] + 16);
+        check(140, n1[5] == n0[5] && n1[6] == n0[6] && n1[7] == n0[7]);
+    }
+    // 142: the key off: slot for slot and flag for flag what the game alone does (58 slots kept at the end), nothing
+    // remembered, nothing held
+    {
+        std::vector<int> pic[2];
+        for (int c = 0; c < 2; ++c) {
+            const auto w = std::make_unique<RWorld>();
+            w->r.raw = c == 0;
+            g_on.store(false);
+            RStage st[kRStages];
+            ReplayRun(w->r, st);
+            check(142, st[2].seen.other == 9 && st[6].seen.weapon[kRChameleon] == 8 && st[10].seen.shown == kSlots && st[10].seen.depth);
+            check(142, g.count == 0 && g.places == 0 && g.rooted == 0 && g.caps == 0);
+            pic[c] = w->r.picture();
+            g_on.store(true);
+        }
+        check(142, pic[0] == pic[1] && pic[0].size() > 100);
+    }
+    const auto on2 = [&](Replay& r) {  // the ring, Invisibility over it
+        r.rebuild();
+        r.cast(kRChameleon);
+        r.cast(kRInvisibility);
+    };
+    // 143: which effect is still on decides, not that one is
+    {
+        const auto w = std::make_unique<RWorld>();
+        Replay& r = w->r;
+        on2(r);  // both end in one frame
+        r.off();
+        check(143, done(r));
+        on2(r);  // the ring goes first: Invisibility stays; at its end the ring's instance is written, its effect gone
+        r.ends(kRChameleon);
+        r.rebuild();
+        r.frames(200);
+        r.collect();
+        check(143, wears(r, kRInvisibility, true));
+        r.off(false);
+        check(143, done(r));
+        on2(r);  // the ring goes first and bow and arrows are cleaned up at once: the ring's instances are written while only
+        r.ends(kRChameleon);  // Invisibility is on: leftovers
+        r.weaponsBack();
+        check(143, !r.seen().weapon[kRChameleon] && !r.seen().weapon[kRInvisibility]);
+        r.off();
+        check(143, done(r));
+        for (int i = 0; i < 6; ++i) {  // Invisibility again and again over one ring: the ring's instance is not pushed out
+            if (!i) on2(r); else r.cast(kRInvisibility);
+            r.ends(kRInvisibility);
+            r.weaponsBack();
+            r.cast(kRChameleon, true, false);
+            r.frames(32);
+            r.collect();
+            check(143, wears(r, kRChameleon));
+            r.bow.form = r.quiver.form = -1;  // (their next start takes a new list)
+        }
+        r.off();
+        check(143, done(r));
+        r.rebuild();  // the same effect twice, another value: the first one's instances are written and right
+        r.cast(kRChameleon);
+        r.bow.form = r.quiver.form = r.bpc.form = -1;
+        r.cast(kRChameleon);
+        r.weaponsBack();
+        r.bodyBack();
+        check(143, wears(r, kRChameleon));
+        r.off();
+        check(143, done(r));
+        on2(r);  // the body's restore while the ring is on, its clothing made anew in its real materials just before
+        r.ends(kRInvisibility);
+        r.opt.carry = false;
+        r.rebuild();
+        r.opt.carry = true;
+        r.weaponsBack();
+        r.bodyBack();
+        r.frames(160);
+        check(143, r.seen().effect[kRChameleon] == kSlots && g.rooted == kHeld);
+        r.off();
+        check(143, done(r));
+    }
+    // 144: let through, and the ring goes before any other restore (or the list is a step late): the game never takes the
+    // look off bow and arrows then; own materials and flags a second later, not while the component fades, not while an
+    // effect is on again
+    for (int c = 0; c < 3; ++c) {
+        const auto w = std::make_unique<RWorld>();
+        Replay& r = w->r;
+        const uint64_t sw0 = g_stillOnSwept.load();
+        const auto left = [&] { const RSeen x = r.seen(); return x.weapon[kRChameleon] == 8 && x.shown == 8 && x.other == 0 && x.dither == 8 && x.depth == 8; };
+        on2(r);
+        r.ends(kRInvisibility);
+        r.weaponsBack();
+        r.frames(200);
+        if (c == 1) {  // the list still names the ring at its own restore
+            r.cast(kRChameleon, true, false);
+            r.weaponsBack();
+        }
+        r.off(true, false);
+        if (c == 2) {
+            r.fade(true);
+            r.frames(200);
+            check(144, left());
+            r.fade(false);
+        }
+        r.frames(48);
+        check(144, left());
+        r.effects = {kRChameleon};
+        r.showList();
+        r.frames(100);
+        check(144, left());
+        r.effects = {kRShield};  // (an effect that does not switch materials)
+        r.showList();
+        r.frames(48);
+        check(144, left());
+        r.collect();
+        r.frames(48);
+        check(144, done(r) && g_stillOnSwept.load() == sw0 + 8);
+        on2(r);
+        r.off();
+        check(144, done(r));
+    }
+    // 145: nobody wears the bow, its effect unknown, gone, or another object at its address, the names of all this not found:
+    // its own material at once, as before; and without the child actor component's name a piece is its mesh again
+    for (int c = 0; c < 8; ++c) {
+        const wchar_t* const missing[] = {L"form", L"AttachParent", L"StatusEffectsList", L"ParentComponent", L"/Engine/Transient"};
+        g_rMissing = c < 5 ? missing[c] : nullptr;
+        const auto w = std::make_unique<RWorld>();
+        Replay& r = w->r;
+        on2(r);
+        if (c == 5) Replay::put(r.weapon[0], 0x110, nullptr);
+        if (c == 6) r.destroy(r.formObj[kRChameleon]);
+        if (c == 7) r.setName(r.formObj[kRChameleon], r.name(L"Default__Something_C"));
+        r.ends(kRInvisibility);
+        r.weaponsBack();
+        const RSeen x = r.seen();
+        check(145, x.weapon[kRChameleon] == (c == 5 ? 7 : c < 3 || c > 5 ? 0 : 8) && x.other == 0);
+        if (c != 6 && c != 7) r.cast(kRChameleon, true, false);
+        r.off();
+        const RSeen y = r.seen();
+        r.frames(16);  // (their old meshes' holds go with the next sweep)
+        if (c == 3) {
+            check(145, y.other == 0 && y.shown <= 8 && !g.rooted);  // (the first-person pieces only)
+        } else {
+            check(145, y.shown == 0 && y.other == 0 && y.flags == 0 && !g.rooted);
+        }
+        g_rMissing = nullptr;
+    }
+    // 146: another item under the effect; back again; the piece in new materials of its own; the same slots restored twice;
+    // changes of view; a new game in the same process
+    {
+        const auto w = std::make_unique<RWorld>();
+        Replay& r = w->r;
+        for (int piece = 0; piece < 2; ++piece) {
+            r.rebuild();
+            r.cast(kRChameleon);
+            r.item(piece);  // not switched yet: it shows its own
+            r.frames(100);
+            r.collect();
+            r.off();
+            check(146, done(r));
+            r.rebuild();
+            r.cast(kRChameleon);
+            r.item(piece);  // back to the first one
+            r.cast(kRInvisibility);
+            r.frames(100);
+            r.collect();
+            r.item(piece);
+            r.cast(kRChameleon);
+            r.frames(100);
+            r.collect();
+            r.item(piece);
+            r.cast(kRInvisibility);
+            r.off();
+            check(146, done(r, true));
+        }
+        on2(r);
+        for (RPiece& p : r.p1)
+            for (size_t i = 0; i < p.own.size(); ++i)
+                for (size_t k = 0; k < p.own[i].size(); ++k) p.own[i][k] = r.newMid(p.mesh[i], r.own0);
+        r.opt.carry = false;
+        r.off();  // (the clothing made anew in them as the ring comes off)
+        r.opt.carry = true;
+        check(146, r.seen().shown == 0 && r.seen().other == 0 && !g.rooted);
+        for (int i = 0; i < 2; ++i) {
+            r.cast(kRChameleon);
+            r.off();
+            r.weaponsBack();
+            r.bodyBack();
+            check(146, done(r));
+        }
+        r.rebuild();
+        r.cast(kRChameleon);
+        for (int i = 0; i < 5; ++i) {
+            r.rebuild();
+            r.frames(40);
+            r.collect();
+            check(146, wears(r, kRChameleon, true));
+        }
+        r.off();
+        check(146, done(r));
+        for (auto& o : r.owns)
+            for (size_t k = 0; k < o.second.size(); ++k) r.slot[static_cast<size_t>(r.at(o.first))][k] = o.second[k] = r.mic[(k + 3) % 16];
+        on2(r);
+        r.off();
+        check(146, r.plain() && !g.rooted);
+    }
+    // 147: two people in the same armour: each its own places; then the world goes: nothing held, nothing remembered
+    {
+        const auto w = std::make_unique<RWorld>();
+        Replay& r = w->r;
+        r.turn();
+        r.person(ROptions{});
+        on2(r);
+        r.turn();
+        on2(r);
+        r.frames(48);
+        r.collect();
+        check(147, g.rooted == 2 * kHeld);
+        r.off();
+        check(147, r.plain() && g.rooted == kHeld);
+        r.turn();
+        check(147, r.seen().effect[kRInvisibility] == kSlots && r.seen().other == 0);
+        r.ends(kRInvisibility);
+        r.weaponsBack();
+        check(147, r.seen().weapon[kRChameleon] == 8);
+        r.off();
+        check(147, done(r));
+        r.cast(kRChameleon);
+        r.destroy(r.world);
+        r.collect();
+        check(147, g.rooted == 0 && g.places == g.count);
+        r.frames(32);
+        check(147, g.rooted == 0);
+    }
+    // 148: the table full of places at rest: the ones that are gone, then the oldest make room; an open one never goes
+    {
+        const auto w = std::make_unique<RWorld>();
+        Replay& r = w->r;
+        const auto fill = [&](const uint8_t* by) {
+            while (g.places < kMaxEntries) {
+                Entry* const e = Insert();
+                if (!e) break;
+                e->comp = MakeRef(r.body[0]);
+                e->by = MakeRef(const_cast<uint8_t*>(by));
+                e->slot = 1000 + g.places;
+            }
+        };
+        const uint64_t full0 = g_full.load();
+        r.rebuild();
+        r.cast(kRChameleon);
+        fill(r.bpc.obj);
+        check(148, g.places == kMaxEntries && g.count == kSlots);
+        r.cast(kRInvisibility);
+        r.item(0);
+        r.item(1);
+        r.cast(kRChameleon);
+        r.rings();
+        r.cast(kRInvisibility);
+        check(148, g.places == kMaxEntries && g_full.load() == full0);
+        r.off();
+        check(148, done(r, true));
+        for (int i = 0; i < g.places; ++i) check(148, Alive(g.e[i].by));
+    }
+    // 149: 1000 mixed rounds: ring, Invisibility, changes of view, waits, both ends at once, collections, in every variant;
+    // whenever nothing is on every slot and flag is its own and nothing is held; while one is on exactly the 17; one effect
+    // left over: bow and arrows wear it. Then 700 with changes of item too (the last three: a mesh at an earlier one's address,
+    // an item put on again with its former mesh's instances still in the saved list; rare, found in 42 000 rounds). 153: 1400
+    // rounds more with map changes and new games in between
+    for (int n = 0; n < 31; ++n) {
+        const bool maps = n >= 17;
+        const int c = n < 14 ? n : n == 14 ? 26 : n == 15 ? 221 : n == 16 ? 418 : n - 17;
+        const int id = maps ? 153 : 149;
+        const bool items = c % 14 >= 10;
+        uint32_t rng = 1000u + static_cast<uint32_t>(c);
+        const auto dice = [&](uint32_t n) { rng = rng * 1664525u + 1013904223u; return (rng >> 16) % n; };
+        ROptions o;
+        o.nameNew = (c & 1) != 0;
+        o.carry = c % 5 != 4;
+        const auto w = std::make_unique<RWorld>(o);
+        Replay& r = w->r;
+        int rests = 0, most = 0, least = kMaxRooted, objects = 0;
+        bool ok = true;
+        for (int round = 0; round < 100 && ok; ++round) {
+            r.opt.firstPerson = dice(2) != 0;
+            const uint32_t what = dice(maps ? 10 : items ? 8 : 7);
+            bool off = false;
+            if (what < 4) {  // the ring or Invisibility on, or its end
+                const int f = what < 2 ? kRChameleon : kRInvisibility;
+                bool mine = false;
+                for (int e : r.effects) mine |= e == f;
+                if (!mine) {
+                    if (f == kRChameleon) r.rebuild();
+                    r.cast(f);
+                } else {
+                    r.ends(f);
+                    if (f == kRChameleon) r.rebuild();
+                    if (r.effects.empty()) {
+                        r.off(false);
+                        off = true;
+                    } else {  // the other one stays: a restore for the weapons, a new start for the body
+                        if (r.bow.form == f) r.weaponsBack();
+                        if (r.bpc.form == f) r.cast(r.effects[0], true, false);
+                    }
+                }
+                if (r.effects.size() == 1) ok = r.gap || r.seen().weapon[r.effects[0]] == 8;
+            } else if (what == 4) {
+                r.rebuild();
+            } else if (what == 5) {
+                r.frames(dice(2) ? 16 : 80);
+            } else if (what == 6) {
+                off = !r.effects.empty();
+                if (off) r.off();
+            } else if (what == 7) {
+                r.item(static_cast<int>(dice(2)));
+            } else if (what == 8 || dice(3)) {
+                r.travel();
+            } else {
+                r.newGame();
+            }
+            if (dice(3) == 0 || r.freed.size() < 1200) r.collect();
+            if (off && (items || maps)) r.frames(120);
+            if (r.effects.empty()) r.gap = false;
+            if (r.effects.empty()) ok = ok && r.seen().other == 0 && r.seen().shown == 0 && r.seen().flags == 0 && g.rooted == 0;
+            if (!r.effects.empty()) {
+                most = g.rooted > most ? g.rooted : most;
+                least = g.rooted < least ? g.rooted : least;
+            }
+            ok = ok && r.seen().other == 0 && !r.leaks;
+            rests += off;
+            int rooted = 0;
+            for (int i = 0; i < g.count; ++i) rooted += g.e[i].rooted;
+            ok = ok && rooted == g.rooted;
+        }
+        check(id, ok && rests >= 5);
+        check(id, items || maps ? most <= kHeld + 8 : most == kHeld && least == kHeld);
+        r.off();
+        r.collect();
+        for (int i = 0; i < kRObjs; ++i) objects += r.kind[static_cast<size_t>(i)] != kRFree;
+        if (items || maps) r.frames(120);
+        check(id, done(r) && objects < 600 && g.places < 300);  // (nothing of ours keeps old clothing in memory)
+    }
+    // 150: the recorded fast travel (run pr127c, arm trav-60): a ring earlier, with an Invisibility whose switch never came
+    // (so the saved list holds the ring's instances), a new game; ring on, 10 s, travel, ring off: every slot its own.
+    // f30a6051 left the look on the 8 first-person slots here, as in the game
+    for (int c = 0; c < 4; ++c) {
+        ROptions o;
+        o.nameNew = c == 1;
+        o.firstPerson = c != 2;
+        const auto w = std::make_unique<RWorld>(o);
+        Replay& r = w->r;
+        r.rings();
+        r.rebuild();
+        r.cast(kRChameleon);
+        r.frames(200);
+        r.start(r.bpc, kRInvisibility, r.bodyMeshes());
+        r.cast(kRChameleon, true, false);
+        r.off();
+        check(150, done(r));
+        if (c != 3) r.newGame();
+        r.frames(100);
+        check(150, done(r) && !r.leaks);
+        r.rings();
+        r.rebuild();
+        r.cast(kRChameleon);
+        r.frames(600);
+        check(150, wears(r, kRChameleon));
+        const auto n0 = counts({&g_untracked, &g_otherWrite, &g_full});
+        r.travel();
+        check(150, r.seen().effect[kRChameleon] == kSlots && !r.leaks && g.count >= kSlots);
+        r.frames(300);
+        check(150, r.seen().effect[kRChameleon] == kSlots && r.seen().other == 0);
+        r.off();
+        check(150, r.seen().shown == 0);
+        check(150, r.plain());
+        r.frames(300);
+        r.collect();
+        check(150, done(r) && n0 == counts({&g_untracked, &g_otherWrite, &g_full}));
+        on2(r);  // and once more in the new world: held again as before
+        r.frames(100);
+        check(150, wears(r, kRInvisibility));
+        r.off();
+        check(150, done(r));
+    }
+    // 151: the rest of the family: doors in and out with the effect on, the ring off at once or later, Invisibility over it and
+    // its end in the other world, the effect gone while the game loads, a map change with nothing on, an item changed before or
+    // after it (and back), a new game or a load with the effect on
+    for (int c = 0; c < 2; ++c) {
+        ROptions o;
+        o.nameNew = c == 1;
+        const auto w = std::make_unique<RWorld>(o);
+        Replay& r = w->r;
+        const auto off = [&] { r.off(); r.frames(100); r.collect(); check(151, done(r, true) && !r.leaks); };
+        const auto wearsAll = [&](int f) { const RSeen x = r.seen(); return x.effect[f] == kSlots && x.other == 0 && x.weapon[f] == 8; };
+        for (int k = 0; k < 4; ++k) {  // in and out, both effects
+            r.rebuild();
+            r.cast(kRChameleon);
+            if (k & 1) r.cast(kRInvisibility);
+            r.frames(k < 2 ? 100 : 0);
+            r.travel();
+            check(151, wearsAll(k & 1 ? kRInvisibility : kRChameleon));
+            r.travel();
+            r.frames(100);
+            check(151, wearsAll(k & 1 ? kRInvisibility : kRChameleon));
+            if (k == 3) {
+                r.ends(kRInvisibility);
+                r.weaponsBack();
+                r.cast(kRChameleon, true, false);
+                r.frames(100);
+                check(151, r.seen().effect[kRChameleon] == kSlots - 8 && r.seen().other == 0);  // (bow and quiver, new in this
+                // world, never wore the ring's: they show plainly, the game's own gap)
+            }
+            off();
+        }
+        r.rebuild();  // the ring off at once in the new world, before any sweep of ours, its saved list holding Invisibility's
+        r.cast(kRChameleon);
+        r.cast(kRInvisibility);
+        r.cast(kRChameleon);
+        r.travel(false);
+        r.off();
+        check(151, r.plain());
+        off();
+        r.travel();  // nothing on
+        r.frames(100);
+        check(151, done(r) && !r.leaks);
+        on2(r);
+        off();
+        for (int k = 0; k < 4; ++k) {  // gloves or shirt changed under the effect, before and after the map change, and back
+            r.rebuild();
+            r.cast(kRChameleon);
+            if (k & 1) r.travel();
+            r.item(k / 2);
+            r.cast(kRInvisibility);
+            r.frames(100);
+            r.collect();  // (the first one's own instances are gone: nothing shows them)
+            r.travel();
+            r.item(k / 2);
+            r.cast(kRChameleon);
+            r.frames(100);
+            r.collect();
+            check(151, r.seen().effect[kRChameleon] == kSlots && r.seen().other == 0);
+            off();
+        }
+        r.rebuild();  // a start between the end of the old world and the collection: its holds are let go then
+        r.cast(kRChameleon);
+        r.cast(kRInvisibility);
+        uint8_t* const old = r.world;
+        r.newMap(false);
+        r.dress(true);
+        r.weapons();
+        r.cast(kRInvisibility);
+        r.off();
+        check(151, r.kind[static_cast<size_t>(r.at(old))] != kRFree);
+        r.collect();
+        check(151, r.kind[static_cast<size_t>(r.at(old))] == kRFree);
+        off();
+        r.rebuild();  // a shirt put on again under an effect (what it shows is its own then), its instance gone since, and a
+        r.cast(kRChameleon);  // restore from the old list once more
+        r.cast(kRInvisibility);
+        uint8_t* const look = r.shows(r.p1[1].mesh[0], 0);
+        r.item(1);
+        r.item(1);
+        const uint64_t kept0 = g_keptShown.load();
+        r.off(false);
+        check(151, g_keptShown.load() > kept0 && r.plain());
+        uint8_t*& at0 = r.slot[static_cast<size_t>(r.at(r.p1[1].mesh[0]))][0];
+        at0 = look;
+        r.collect();
+        r.bodyBack();
+        check(151, at0 != look && r.plain());
+        off();
+        for (int k = 0; k < 2; ++k) {  // everything new, the effect on again at once (its saved lists from before)
+            r.rebuild();
+            r.cast(kRChameleon);
+            r.cast(kRInvisibility);
+            r.newGame();
+            r.cast(kRInvisibility);
+            if (k) r.cast(kRChameleon);
+            r.frames(100);
+            check(151, wearsAll(k ? kRChameleon : kRInvisibility));
+            off();
+        }
+    }
+    // nothing can be held (no pre-collection hook): the clothing's own instances go at the next collection, in one world too;
+    // its files come back at the restore or, without one, with the sweep of S-124. (Head and body: no guess, the game's write)
+    for (int c = 0; c < 4; ++c) {
+        const auto w = std::make_unique<RWorld>();
+        Replay& r = w->r;
+        g.preGc = false;
+        r.maps = true;  // (own instances go: their files count as well)
+        on2(r);
+        if (c & 1) r.travel();
+        r.collect();
+        const uint64_t own0 = g_ownFile.load();
+        const auto clothes = [&] {
+            RSeen x;
+            for (const std::vector<RPiece>* v : {&r.p1, &r.p3})
+                for (const RPiece& p : *v)
+                    for (size_t i = 0; i < p.mesh.size(); ++i) r.look(&x, p.mesh[i], p.own[i], false);
+            return x.shown + x.other + x.flags;
+        };
+        check(151, !g.rooted && clothes() > 0);
+        if (c < 2) {
+            r.off();
+        } else {
+            r.effects.clear();
+            r.showList();
+            r.frames(200);
+        }
+        check(151, clothes() == 0 && (c & 1 || g_ownFile.load() == own0 + 8));
+        r.frames(100);
+        r.collect();
+        check(151, clothes() == 0 && !r.leaks);
+        g.preGc = true;
+    }
+    // 152: no file to go back to: gone too, or the one effects' instances are made from. Then the own material is not known and
+    // the game's write stays; nothing destroyed is written, nothing of the old world held
+    for (int c = 0; c < 2; ++c) {
+        const auto w = std::make_unique<RWorld>();
+        Replay& r = w->r;
+        uint8_t* const file = r.make(kRFixed, r.cMic, nullptr, L"MIC_Other", 1);
+        const size_t root = static_cast<size_t>(r.at(r.p1[1].mesh[0]));
+        r.slot[root][0] = r.p1[1].own[0][0] = r.newMid(r.p1[1].mesh[0], c ? r.fxParent : file);
+        r.start(r.bpc, kRInvisibility, r.bodyMeshes());
+        r.rebuild();
+        r.cast(kRChameleon);
+        r.cast(kRInvisibility);
+        r.cast(kRChameleon);
+        const uint64_t ow0 = g_otherWrite.load(), own0 = g_ownFile.load();
+        if (!c) r.destroy(file);
+        r.travel(false);
+        check(152, !r.leaks && g_ownFile.load() == own0 + 7);
+        r.off();
+        const uint8_t* const x = r.shows(r.p1[1].mesh[0], 0);
+        check(152, x && !r.dead(x) && x != file && x != r.fxParent && r.seen().shown == 1 && r.seen().other == 0);
+        check(152, g_otherWrite.load() == ow0 && !g.rooted);
+    }
+    g_missOn.store(missWas);
+    return fail;
 }
 }  // namespace
 
@@ -2189,8 +4656,9 @@ int SwitchLookRestoreTestLogic()
     check(7, slot(9, 0) == O1 && slot(9, 1) == O2 && g_corrected.load() == 4 && s.count == 0);
     // 8: a re-cast of the same spell (refresh: the same instances again): one entry each, normal restore
     apply2(fxP, C1, C1);
+    const int noted8 = s.e[0].n;
     apply2(fxP, C1, C1);
-    check(8, s.count == 2 && s.e[0].n == 1);
+    check(8, s.count == 2 && s.e[0].n == noted8 && s.e[0].placed[noted8 - 1].p == C1);
     remove2(fxP, O1, O2);
     check(9, slot(9, 0) == O1 && g_corrected.load() == 4 && s.count == 0);
     // 10: something else changed the slot during the effect, then a restore with the old snapshot: as the game does it
@@ -2238,7 +4706,8 @@ int SwitchLookRestoreTestLogic()
     check(18, slot(10, 0) == C3 && g_corrected.load() == 4);
     g_tSlots[10][0] = O3;
     // 19: the apply's slot shows a status-effect instance with no entry (key switched on mid-effect, entry of another
-    // slot): not followed
+    // slot): not followed, nor anything written for it; with the slot's own material still remembered: followed
+    s.count = s.places = 0;
     call(kApply, fxP, head, 0, C4);
     g_tSlots[9][0] = C4;
     call(kApply, fxP, body, 0, I1);
@@ -2246,6 +4715,16 @@ int SwitchLookRestoreTestLogic()
     call(kRemove, fxP, head, 0, O3);
     call(kRemove, fxP, body, 0, O1);
     check(20, s.count == 0 && slot(9, 0) == O1);
+    call(kApply, fxP, body, 0, I1);
+    call(kRemove, fxP, body, 0, O1);
+    call(kApply, fxP, head, 0, C4);
+    g_tSlots[9][0] = C4;
+    call(kApply, fxP, body, 0, I1);
+    check(19, Find(body, 0) != nullptr && Find(body, 0)->orig.p == O1);
+    call(kRemove, fxP, body, 0, C4);
+    call(kRemove, fxP, head, 0, O3);
+    check(20, s.count == 0 && slot(9, 0) == O1 && slot(10, 0) == O3);
+    g_corrected.store(4);
     // 21: other callers: another blueprint, another function of the blueprint, the call with other arguments: not looked at
     const uint64_t applies = g_applies.load();
     call(kApply, otherBp, body, 0, C1);
@@ -2263,14 +4742,9 @@ int SwitchLookRestoreTestLogic()
     check(22, slot(9, 0) == C1 && g_corrected.load() == 4);
     g_on.store(true);
     {
-        bool recentSeen = false, formerSeen = false;  // before: restores (recent) and instances (former) remembered
-        for (const Recent& r : s.recent) recentSeen |= r.by.p != nullptr;
-        for (const Former& f : s.former) formerSeen |= f.mid.p != nullptr;
+        const bool restSeen = s.places > s.count;  // before: restored places remembered
         call(kApply, otherBp, body, 0, C1);  // the first call after the switch-on forgets them too
-        bool recentLeft = false, formerLeft = false;
-        for (const Recent& r : s.recent) recentLeft |= r.by.p != nullptr;
-        for (const Former& f : s.former) formerLeft |= f.mid.p != nullptr;
-        check(22, recentSeen && formerSeen && !recentLeft && !formerLeft && s.recentNext == 0 && s.formerNext == 0);
+        check(22, restSeen && s.places == 0);
     }
     remove2(fxP, C1, C1);
     check(23, slot(9, 0) == C1 && s.count == 0 && g_corrected.load() == 4);
@@ -2295,7 +4769,7 @@ int SwitchLookRestoreTestLogic()
     // 26: the table full: not followed (the game's restore as is), counted once
     {
         g_tSlots[9][0] = O1;
-        s.count = kMaxEntries;
+        s.count = s.places = kMaxEntries;
         for (int i = 0; i < kMaxEntries; ++i) {
             s.e[i] = Entry{};
             s.e[i].comp = MakeRef(head);
@@ -2310,7 +4784,7 @@ int SwitchLookRestoreTestLogic()
         call(kApply, fxP, body, 0, C1);
         check(27, s.count == 1 && Find(body, 0) != nullptr);
         memset(items + kItemSize * 10 + kItemFlags, 0, 4);
-        s.count = 0;
+        s.count = s.places = 0;
     }
     // 28, 45-48: the order at start-up, with no reset by hand: the blueprint class's name is not there yet (nothing looked
     // at); then the name exists before the class is loaded (a cooked export path) while its functions' names do not, and a
@@ -2322,7 +4796,7 @@ int SwitchLookRestoreTestLogic()
         s.namesLogged = false;
         s.fn[1] = Fn{};
         s.fn[2] = Fn{};
-        s.count = 0;
+        s.count = s.places = 0;
         g_tSlots[9][0] = O1;
         g_tMissing = L"BPC_StatusEffect_C";
         const uint64_t a00 = g_applies.load();
@@ -2361,9 +4835,7 @@ int SwitchLookRestoreTestLogic()
     // 32-35: one saved list for two meshes of one name: the second mesh's restore writes the first one's original; its own
     // instead (either order); a slot whose original was taken anew mid-effect is left as the game does it
     {
-        s.count = 0;
-        for (auto& r : s.recent) r = Recent{};
-        for (auto& f : s.former) f = Former{};
+        s.count = s.places = 0;
         g_tSlots[9][0] = O1;
         g_tSlots[10][0] = O3;
         call(kApply, fxP, body, 0, C1);
@@ -2386,7 +4858,6 @@ int SwitchLookRestoreTestLogic()
         check(34, slot(9, 0) == O1 && slot(10, 0) == O3 && s.count == 0);
         // body's slot changed by something else mid-effect and switched again (original taken anew): its restore of the old
         // saved O1 (head's original too) stays as the game does it
-        for (auto& r : s.recent) r = Recent{};
         g_tSlots[10][0] = O1;
         call(kApply, fxP, head, 0, C2);
         call(kApply, fxP, body, 0, C2);
@@ -2402,8 +4873,7 @@ int SwitchLookRestoreTestLogic()
     // without applying, restore corrected); the next Chameleon reuses that list: its restore writes the old instance:
     // the original instead; an apply over an old instance of the slot does not take it as the original
     {
-        s.count = 0;
-        for (auto& f : s.former) f = Former{};
+        s.count = s.places = 0;
         g_tSlots[9][0] = O1;
         call(kApply, fxP, body, 0, I1);
         call(kRemove, fxP, body, 0, I1);
@@ -2413,7 +4883,7 @@ int SwitchLookRestoreTestLogic()
         check(38, slot(9, 0) == O1 && s.count == 0);
         g_tSlots[9][0] = I1;
         call(kApply, fxP, body, 0, C2);
-        check(39, Find(body, 0) == nullptr);
+        check(39, Find(body, 0) && Find(body, 0)->orig.p == O1);
         call(kRemove, fxP, body, 0, O1);
         g_tSlots[9][0] = O1;
         // another component's former instance is not this one's: head restored by the horse with I1 stays as is
@@ -2427,9 +4897,7 @@ int SwitchLookRestoreTestLogic()
     // end restores again, no apply between): each mesh keeps its own original; a leftover instance is not written back;
     // a slot changed since then is left to the game
     {
-        s.count = 0;
-        for (auto& r : s.recent) r = Recent{};
-        for (auto& f : s.former) f = Former{};
+        s.count = s.places = 0;
         g_tSlots[9][0] = O1;
         g_tSlots[10][0] = O3;
         call(kApply, fxP, body, 0, C1);
@@ -2457,9 +4925,7 @@ int SwitchLookRestoreTestLogic()
     // substituted, the game's write; the same with another outer; the mesh itself replaced at its address: its entry
     // forgotten; a former instance's address reused: not taken as the component's own; the real ones still corrected
     {
-        s.count = 0;
-        for (auto& r : s.recent) r = Recent{};
-        for (auto& f : s.former) f = Former{};
+        s.count = s.places = 0;
         const int32_t zero = 0;
         for (int i : {9, 10, 12, 13, 14, 15, 16, 17, 20, 21}) memcpy(items + kItemSize * i + kItemSerial, &zero, 4);
         const uint64_t co = g_corrected.load();
@@ -2485,7 +4951,7 @@ int SwitchLookRestoreTestLogic()
         call(kApply, fxP, head, 0, I2);
         call(kRemove, fxP, head, 0, C3);
         check(51, slot(10, 0) == O3 && g_corrected.load() == co + 1 && s.count == 0);
-        // the mesh replaced at its address mid-effect: its entry (and the restores remembered of it) forgotten
+        // the mesh replaced at its address mid-effect: its place forgotten
         call(kApply, fxP, head, 0, C3);
         call(kApply, fxP, head, 0, I2);
         setName(head, 201);
@@ -2514,11 +4980,9 @@ int SwitchLookRestoreTestLogic()
     // (root-set bit in the item), released at the restore, by the off switch, when the character goes, never past the cap;
     // assets and objects the game rooted itself are left alone; two entries of one object hand the hold over
     {
-        s.count = 0;
+        s.count = s.places = 0;
         s.rooted = 0;
         s.preGc = true;  // the pre-collection hook "installed" (63: without it nothing is rooted)
-        for (auto& r : s.recent) r = Recent{};
-        for (auto& f : s.former) f = Former{};
         uint8_t* const clsMid = reg(23);
         setName(clsMid, 71);
         uint8_t* const M1 = make(24, clsMid, head);
@@ -2811,7 +5275,7 @@ int SwitchLookRestoreTestLogic()
         uint8_t* const clsMid2 = make(44, nullptr);
         setName(clsMid2, 71);
         // the status-effect component's instances: in game their outer is the transient package (s124-review 3), not the
-        // component, so UnderEffect sees them through PlacedAnywhere or the transient outer
+        // component, so UnderEffect sees them through Noted or the transient outer
         uint8_t* const tpkg = make(59, nullptr);
         setName(tpkg, 300);
         uint8_t* const fxMid = make(45, clsMid2, tpkg);
@@ -2890,7 +5354,7 @@ int SwitchLookRestoreTestLogic()
         g_tSlots[idx(w1)][0] = O1;
         check(77, bits(w1) == 0);
         // 77 (s124-review 3): the second start over an instance the component placed whose outer is neither the
-        // component nor the transient package (PlacedAnywhere): the remembered flags kept, the restore puts them back
+        // component nor the transient package (Noted): the remembered flags kept, the restore puts them back
         {
             uint8_t* const plain = make(60, clsMid2, w5);
             start(w1);
@@ -2901,7 +5365,7 @@ int SwitchLookRestoreTestLogic()
             restoreFlags(w1);
             call(kRemove, fxP, w1, 0, plain);
             check(77, bits(w1) == 0 && slot(idx(w1), 0) == O1);
-            s.count = 0;
+            s.count = s.places = 0;
             reset();
         }
         // 78: a restore that left the instances on (the stuck case), then a new start over them, then its restore: still back
@@ -3139,7 +5603,7 @@ int SwitchLookRestoreTestLogic()
                 memcpy(pawn + 0x188, &n, 4);
             };
             memcpy(fxP + kObjOuter, &pawn, 8);  // the component's actor
-            s.count = 0;
+            s.count = s.places = 0;
             s.caps = 0;
             auto fresh = [&] {
                 for (IdleWatch& w : g_watch) w = IdleWatch{};
@@ -3203,7 +5667,7 @@ int SwitchLookRestoreTestLogic()
             on2();
             g_tSlots[idx(w1)][0] = X;
             check(100, sweeps(3) == 3 && shown(X, O2) && s.count == 1);
-            s.count = 0;
+            s.count = s.places = 0;
             reset();
             // 101: the original gone: nothing written, counted
             fresh();
@@ -3242,7 +5706,7 @@ int SwitchLookRestoreTestLogic()
             check(103, shown(fxMid, fxOv));
             g_on.store(true);
             s.installed = inst;
-            s.count = 0;
+            s.count = s.places = 0;
             s.caps = 0;
             reset();
             // 104 (s124-review 1): idle for many sweeps at a high frame rate but under 1 s: nothing; after 1 s: written
@@ -3265,7 +5729,7 @@ int SwitchLookRestoreTestLogic()
             w3[0x103] = 3;
             check(105, sweeps(3) == 3 && slot(idx(w3), 0) == O2 && bits(w3) == 0);
             w3[0x103] = 1;
-            s.count = 0;
+            s.count = s.places = 0;
             s.caps = 0;
             reset();
             // 106: a component whose outer is not a pawn with the list (unknown): nothing written, counted (its identity
@@ -3278,7 +5742,7 @@ int SwitchLookRestoreTestLogic()
                 check(106, sweeps(5) == 0 && shown(fxMid, fxOv) && bits(w1) == 3 && g_idleUnknown.load() >= u0 + 5);
             }
             memcpy(fxP + kObjOuter, &pawn, 8);
-            s.count = 0;
+            s.count = s.places = 0;
             s.caps = 0;
             reset();
             // 107: a re-cast listed between the first and the third idle sweep: the count starts again
@@ -3295,7 +5759,467 @@ int SwitchLookRestoreTestLogic()
             on2();
             bcall(kCd, otherBp, fnOther, w1, bc[1]);
             check(108, sweeps(3) == 3 && shown(O1, O2) && bits(w1) == 2);
-            s.count = 0;
+            // 127-139: meshes made anew in the middle of an effect (the first-person clothing, when a ring or a weapon is
+            // put on or taken off). A small game: a shirt's first-person mesh (two slots, instances made on its first mesh)
+            // and its third-person one (two assets), one saved list for both (the first mesh's materials, taken at each
+            // cast), new first-person meshes that wear what the old one wore, and a garbage collection that frees what
+            // nothing holds. Twice: new meshes in the living actor, and (what the game does) a new actor each time, made by
+            // the same child actor component.
+            for (const bool newActor : {false, true}) {
+                s.count = s.places = 0;
+                s.caps = 0;
+                s.rooted = 0;
+                s.preGc = true;
+                fresh();
+                uint8_t* const clsAc = make(65, nullptr);  // ActorComponent, and a mesh class below it
+                setName(clsAc, 317);
+                uint8_t* const clsMc = make(66, nullptr);
+                memcpy(clsMc + kStructSuper, &clsAc, 8);
+                setName(clsMc, 318);
+                uint8_t* const clsMid = make(67, nullptr);
+                setName(clsMid, 71);
+                static uint8_t cp[2][0x80], fcWeak[0x40];  // Actor.ParentComponent (weak) and ChildActorComponent.ChildActor
+                const auto cprop = [&](int k, uint32_t name, uint8_t* fc, int32_t off) {
+                    memset(cp[k], 0, sizeof cp[k]);
+                    memcpy(cp[k] + kFieldClass, &fc, 8);
+                    const NameId n{name, 0};
+                    memcpy(cp[k] + kFieldName, &n, 8);
+                    memcpy(cp[k] + kPropOffset, &off, 4);
+                    return cp[k];
+                };
+                const NameId nWeak{322, 0};
+                memcpy(fcWeak, &nWeak, 8);
+                uint8_t* const clsActor = make(100, nullptr);
+                setName(clsActor, 320);
+                uint8_t* const pParent = cprop(0, 321, fcWeak, 0x120);
+                memcpy(clsActor + kStructProps, &pParent, 8);
+                uint8_t* const clsMaker = make(101, nullptr);  // the child actor component's class
+                setName(clsMaker, 333);
+                memcpy(clsMaker + kStructSuper, &clsAc, 8);
+                uint8_t* const pChild = cprop(1, 323, fieldClasses[1], 0x128);
+                memcpy(clsMaker + kStructProps, &pChild, 8);
+                uint8_t* const clsShirt = make(68, nullptr);
+                setName(clsShirt, 319);
+                memcpy(clsShirt + kStructSuper, &clsActor, 8);
+                uint8_t* const world = make(69, clsOther);
+                uint8_t* const level = make(70, clsOther, world);
+                uint8_t* const wearer = make(99, clsActor, level);  // the character: the two makers' owner
+                uint8_t* const makerF = make(98, clsMaker, wearer);
+                uint8_t* const makerT = make(97, clsMaker, wearer);
+                setName(makerF, 334);
+                setName(makerT, 335);
+                const auto link = [&](uint8_t* maker, uint8_t* actor) {
+                    int32_t weak[2] = {};
+                    memcpy(&weak[0], maker + kObjIndex, 4);
+                    weak[1] = 100 + weak[0];
+                    memcpy(actor + 0x120, weak, 8);
+                    memcpy(maker + 0x128, &actor, 8);
+                };
+                uint8_t* actF = make(71, clsShirt, level);  // the shirt's two actors, and another item's
+                setName(actF, 330);
+                uint8_t* const actT = make(72, clsShirt, level);
+                setName(actT, 331);
+                link(makerT, actT);
+                uint8_t* const actB = make(73, clsOther, level);
+                setName(actB, 332);
+                constexpr int kM = 80, kMs = 8;  // the first-person meshes' places
+                uint8_t* const tMesh = make(74, clsMc, actT);
+                setName(tMesh, 340);
+                uint8_t* const T0 = make(75, clsOther);
+                uint8_t* const T1 = make(76, clsOther);
+                uint8_t* const fxI[4] = {make(77, clsMid, fxP), make(78, clsMid, fxP), make(79, clsMid, fxP), make(88, clsMid, fxP)};
+                for (int i = 0; i < 4; ++i) setName(fxI[i], 350 + i);
+                uint8_t *O0 = nullptr, *OO1 = nullptr;  // the first-person instances (89, 90)
+                uint8_t* fp = nullptr;                  // the first-person mesh now
+                uint8_t* saved[2] = {};
+                bool listOn = false;
+                // (an object's place: also of one freed, whose bytes are overwritten)
+                auto at = [&](const uint8_t* p) { return static_cast<int>(reinterpret_cast<const FakeObj*>(p) - g_tObjs); };
+                auto fl = [&](uint8_t* p) { int32_t v = 0; memcpy(&v, items + kItemSize * at(p) + kItemFlags, 4); return v; };
+                auto setFl = [&](uint8_t* p, int32_t v) { memcpy(items + kItemSize * at(p) + kItemFlags, &v, 4); };
+                auto isRoot = [&](uint8_t* p) { return (fl(p) & kItemRootSet) != 0; };
+                auto here = [&](int i) { uint8_t* p = nullptr; memcpy(&p, items + kItemSize * i, 8); return p != nullptr; };
+                auto freeObj = [&](int i) { memset(items + kItemSize * i, 0, kItemSize); memset(g_tObjs[i].b, 0xDD, sizeof g_tObjs[i].b); };
+                constexpr int32_t kDead = 1 << 29;
+                auto newMesh = [&](int place) {
+                    uint8_t* const m = make(place, clsMc, actF);
+                    setFl(m, 0);
+                    setName(m, 340);
+                    return m;
+                };
+                constexpr int kA = 102, kAs = 8;  // the first-person actors' places (and 71)
+                auto worn = [&](int i) {  // (a mesh still names this actor as its outer: not freed)
+                    for (int m = kM; m < kM + kMs; ++m)
+                        if (here(m) && Ptr(g_tObjs[m].b, kObjOuter) == g_tObjs[i].b) return true;
+                    return false;
+                };
+                auto gone = [&] {  // the piece is taken off
+                    setFl(fp, kDead);
+                    if (!newActor) return;
+                    setFl(actF, kDead);
+                    memset(makerF + 0x128, 0, 8);
+                };
+                auto rebuild = [&](bool real, int place = -1) {  // the old mesh destroyed, a new one: wears the same, or its real ones
+                    uint8_t* const old = fp;
+                    uint8_t *a = slot(at(old), 0), *b = slot(at(old), 1);
+                    setFl(old, fl(old) | kDead);
+                    if (newActor) {
+                        setFl(actF, fl(actF) | kDead);
+                        setName(actF, 336);
+                        int to = kA;
+                        while (to < kA + kAs - 1 && here(to) && (!(fl(g_tObjs[to].b) & kDead) || worn(to))) ++to;
+                        actF = make(to, clsShirt, level);
+                        setFl(actF, 0);
+                        setName(actF, 330);
+                        link(makerF, actF);
+                    }
+                    for (int i = kM; place < 0 && i < kM + kMs; ++i)
+                        if (!here(i)) place = i;
+                    if (place == at(old)) freeObj(place);
+                    fp = newMesh(place);
+                    g_tSlots[place][0] = real ? O0 : a;
+                    g_tSlots[place][1] = real ? OO1 : b;
+                };
+                auto gc = [&] {
+                    PreGcHook();
+                    for (int i : {89, 90}) {
+                        if (!here(i)) continue;
+                        uint8_t* const p = g_tObjs[i].b;
+                        bool held = isRoot(p) || (listOn && (saved[0] == p || saved[1] == p));
+                        for (uint8_t* m : {fp, tMesh}) held |= here(at(m)) && !(fl(m) & kDead) && (slot(at(m), 0) == p || slot(at(m), 1) == p);
+                        if (!held) freeObj(i);
+                    }
+                    for (int i = kM; i < kM + kMs; ++i) {
+                        if (!here(i) || !(fl(g_tObjs[i].b) & kDead)) continue;
+                        bool held = false;
+                        for (int o : {89, 90}) held |= here(o) && Ptr(g_tObjs[o].b, kObjOuter) == g_tObjs[i].b;
+                        if (!held) freeObj(i);
+                    }
+                    for (int i = kA; i < kA + kAs; ++i)
+                        if (here(i) && (fl(g_tObjs[i].b) & kDead) && !worn(i)) freeObj(i);
+                };
+                auto anew = [&] {  // a new shirt, nothing on
+                    s.count = s.places = 0;
+                    s.rooted = 0;
+                    s.anyShown = false;
+                    actF = make(71, clsShirt, level);
+                    setName(actF, 330);
+                    link(makerF, actF);
+                    for (uint8_t* p : {world, level, actF, actT, actB, tMesh, wearer, makerF, makerT}) setFl(p, 0);
+                    for (int i = kM; i < kM + kMs; ++i) freeObj(i);
+                    fp = newMesh(kM);
+                    O0 = make(89, clsMid, fp);
+                    OO1 = make(90, clsMid, fp);
+                    setName(O0, 360);
+                    setName(OO1, 361);
+                    setFl(O0, 0);
+                    setFl(OO1, 0);
+                    g_tSlots[kM][0] = O0;
+                    g_tSlots[kM][1] = OO1;
+                    g_tSlots[74][0] = T0;
+                    g_tSlots[74][1] = T1;
+                    listOn = false;
+                    setList(nullptr, nullptr);
+                    fxP[0x180] = 0;
+                };
+                auto cast = [&](int k, bool tFirst = false) {  // the list emptied and taken anew, the instances of effect k put on
+                    uint8_t* const first = tFirst ? tMesh : fp;
+                    saved[0] = slot(at(first), 0);
+                    saved[1] = slot(at(first), 1);
+                    listOn = true;
+                    setList(el1, nullptr);
+                    for (uint8_t* m : {fp, tMesh})
+                        for (int i = 0; i < 2; ++i) call(kApply, fxP, m, i, fxI[2 * k + i]);
+                };
+                auto restore = [&](bool tFirst = false) {
+                    for (uint8_t* m : {tFirst ? tMesh : fp, tFirst ? fp : tMesh})
+                        for (int i = 0; i < 2; ++i) call(kRemove, fxP, m, i, saved[i]);
+                };
+                auto off = [&] { setList(nullptr, nullptr); fxP[0x180] = 1; };  // the last effect fades out
+                auto ended = [&] { fxP[0x180] = 0; listOn = false; };
+                auto sw = [&](int n) { for (int i = 0; i < n; ++i) { g_tIdleMs += 200; SweepRooted(); } };
+                auto real = [&] { return slot(at(fp), 0) == O0 && slot(at(fp), 1) == OO1 && slot(74, 0) == T0 && slot(74, 1) == T1; };
+                auto rootSum = [&] { int n = 0; for (int i = 0; i < s.count; ++i) n += s.e[i].rooted ? 1 : 0; return n; };
+
+                // 127: the ring, Invisibility over it, the mesh made anew as the ring comes off: the list holds the ring's
+                // instances; collections and many sweeps in between: every slot gets its own material, nothing stays held
+                const uint64_t ar0 = g_againRemove.load();
+                anew();
+                cast(0);
+                check(127, s.count == 4 && s.rooted == 2 && isRoot(O0) && isRoot(OO1));
+                cast(1);
+                gc();
+                off();
+                rebuild(false);
+                sw(20);
+                gc();
+                check(127, here(89) && here(90) && s.rooted == 2 && s.count == 4);
+                restore(true);
+                ended();
+                check(127, real() && s.rooted == 0 && s.count == 0 && !isRoot(O0) && g_againRemove.load() == ar0 + 2);
+                gc();
+                check(127, here(89) && here(90) && real());
+                // 128: one effect, the mesh made anew before the restore, the third-person mesh restored first: the list's
+                // first-person instances are not left on it
+                cast(0);
+                rebuild(false);
+                gc();
+                off();
+                restore(true);
+                ended();
+                check(128, real() && s.rooted == 0 && s.count == 0);
+                // 129: the instances' first mesh is long gone now: their slots stay followed and held through sweeps and
+                // collections, and the next overlap ends right too
+                cast(0);
+                const uint64_t un0 = g_untracked.load();
+                sw(40);
+                gc();
+                check(129, s.count == 4 && s.rooted == 2 && isRoot(O0) && isRoot(OO1));
+                cast(1);
+                check(129, g_untracked.load() == un0);
+                off();
+                restore();
+                ended();
+                check(129, real() && s.rooted == 0 && s.count == 0);
+                // 130: the new mesh wears the instances and is switched again: the piece's original stays (one hold each)
+                cast(0);
+                rebuild(false);
+                sw(4);
+                const uint64_t aa0 = g_againApply.load();
+                cast(1);
+                check(130, g_againApply.load() == aa0 + 2 && s.count == 4 && s.rooted == 2 && rootSum() == 2 && g_untracked.load() == un0);
+                off();
+                restore();
+                ended();
+                check(130, real() && s.rooted == 0 && s.count == 0);
+                // 131: the new mesh wears its real materials: switched again, they are its originals; restored without that,
+                // from a list of instances and with nothing remembered: they stay
+                cast(0);
+                rebuild(true);
+                cast(1);
+                check(131, s.count == 4 && s.rooted == 2);
+                off();
+                restore();
+                ended();
+                check(131, real() && s.rooted == 0 && s.count == 0);
+                cast(0);
+                cast(1);
+                rebuild(true);
+                for (int i = s.count - 1; i >= 0; --i)
+                    if (!Alive(s.e[i].comp)) Forget(&s.e[i]);
+                const uint64_t ks0 = g_keptShown.load();
+                off();
+                restore();
+                ended();
+                check(131, real() && g_keptShown.load() == ks0 + 2 && s.count == 0);
+                // ... and new materials on it (another look of the piece) are its originals from then on
+                anew();
+                cast(0);
+                rebuild(true);
+                g_tSlots[at(fp)][0] = T1;
+                cast(1);
+                cast(0);
+                off();
+                restore();
+                ended();
+                check(131, slot(at(fp), 0) == T1 && slot(at(fp), 1) == OO1 && slot(74, 0) == T0 && s.rooted == 0 && s.count == 0);
+                anew();
+                // 132: the piece taken off (its mesh destroyed, no new one) and the effect ends: held while the effect is on,
+                // let go a second after its end, not before
+                cast(0);
+                gone();
+                sw(30);
+                gc();
+                check(132, s.rooted == 2 && s.count == 4 && here(89));
+                off();
+                sw(30);
+                check(132, s.rooted == 2);
+                ended();
+                sw(4);
+                check(132, s.rooted == 2);
+                const uint64_t we0 = g_waitEnded.load();
+                sw(4);
+                check(132, s.rooted == 0 && s.count == 2 && g_waitEnded.load() == we0 + 2 && !isRoot(O0) && !isRoot(OO1));
+                gc();
+                check(132, !here(89) && !here(90) && !here(kM));  // (freed: the instances and the mesh they were made on)
+                // 133: the component that makes it destroyed with it, then the level, then the world, each while waiting and while the new mesh
+                // wears instances whose first mesh is gone: let go before the very next collection
+                for (int what = 0; what < 6; ++what) {
+                    anew();
+                    if (what & 1) rebuild(true);  // (the first mesh gone before the effect: the entry's own mesh lives)
+                    cast(0);
+                    if (!(what & 1)) gone();
+                    sw(2);
+                    check(133, s.rooted == 2);
+                    uint8_t* const goes = what / 2 == 0 ? makerF : what / 2 == 1 ? level : world;
+                    setFl(goes, kDead);
+                    if (what & 1) setFl(fp, kDead);
+                    const uint64_t pre0 = g_releasedPreGc.load();
+                    gc();
+                    check(133, s.rooted == 0 && !isRoot(O0) && !isRoot(OO1) && g_releasedPreGc.load() == pre0 + 2);
+                }
+                // ... and an original on another actor's piece (the first-person instance on the third-person mesh, as an
+                // earlier leftover): its own piece goes, the one that shows it stays and takes the hold over; then the level
+                anew();
+                g_tSlots[74][0] = O0;
+                cast(0);
+                check(133, s.count == 4 && s.rooted == 2);
+                gone();
+                sw(1);
+                check(133, s.rooted == 2);
+                setFl(actF, kDead);
+                setFl(makerF, kDead);
+                gc();
+                check(133, s.rooted == 1 && isRoot(O0) && !isRoot(OO1) && s.count == 2);
+                setFl(level, kDead);
+                gc();
+                check(133, s.rooted == 0 && !isRoot(O0) && s.places == s.count);
+                // 134: another actor's mesh of the same name is another piece: the game's write stays
+                anew();
+                cast(0);
+                setFl(fp, kDead);
+                uint8_t* const mB = make(91, clsMc, actB);
+                setName(mB, 340);
+                g_tSlots[91][0] = fxI[0];
+                call(kRemove, fxP, mB, 0, fxI[2]);
+                check(134, slot(91, 0) == fxI[2] && s.count == 4 && s.rooted == 2);
+                // ... and so is one of another status-effect component
+                g_tSlots[91][0] = fxI[0];
+                fp = newMesh(kM + 1);
+                g_tSlots[kM + 1][0] = fxI[0];
+                call(kRemove, fxH, fp, 0, fxI[2]);
+                check(134, slot(kM + 1, 0) == fxI[2] && s.count == 4);
+                // ... and a gone mesh of another item's: its original written on this piece is the game's own choice
+                g_tSlots[91][0] = T1;
+                call(kApply, fxP, mB, 0, fxI[0]);
+                call(kRemove, fxP, mB, 0, O0);
+                check(134, slot(91, 0) == O0);
+                g_tSlots[91][0] = nullptr;
+                // 135: the new mesh at the old one's address
+                anew();
+                rebuild(true);  // (the instances' own first mesh is not the one that goes)
+                cast(0);
+                cast(1);
+                const int32_t serial2 = 9001;
+                off();
+                rebuild(false, at(fp));
+                memcpy(items + kItemSize * at(fp) + kItemSerial, &serial2, 4);
+                check(135, Find(fp, 0) == nullptr && s.count == 4);
+                restore();
+                ended();
+                check(135, real() && s.rooted == 0 && s.count == 0);
+                // 136: a destroyed outer that is neither a component nor an actor, or one already being freed: not held on
+                anew();
+                cast(0);
+                memcpy(fp + kObjClass, &clsOther, 8);
+                memcpy(O0 + kObjOuter, &fp, 8);
+                setFl(fp, kDead);
+                sw(1);
+                check(136, s.rooted == 0 && !isRoot(O0) && !isRoot(OO1));
+                anew();
+                cast(0);
+                setFl(fp, 1 << 28);
+                sw(1);
+                check(136, s.rooted == 0 && !isRoot(O0) && !isRoot(OO1));
+                // 137: the key off while waiting; a component whose owner has no effect list (a weapon): waits one second
+                anew();
+                cast(0);
+                gone();
+                g_on.store(false);
+                gc();
+                check(137, s.rooted == 0 && s.count == 0 && !isRoot(O0));
+                g_on.store(true);
+                anew();
+                memcpy(fxP + kObjOuter, &w5, 8);
+                cast(0);
+                gone();
+                sw(4);
+                check(137, s.rooted == 2);
+                sw(4);
+                check(137, s.rooted == 0);
+                memcpy(fxP + kObjOuter, &pawn, 8);
+                // ... and nothing held at all (originals from the game's files): given up the same way
+                anew();
+                s.preGc = false;
+                cast(0);
+                gone();
+                sw(12);
+                check(137, s.rooted == 0 && s.count == 4);
+                ended();
+                setList(nullptr, nullptr);
+                sw(8);
+                check(137, s.count == 2);
+                s.preGc = true;
+                // 138: ActorComponent's or Actor's name missing (renamed by an update): an original with such a destroyed
+                // outer is not held
+                anew();
+                s.compName = NameId{};
+                cast(0);
+                gone();
+                sw(1);
+                check(138, s.rooted == 0);
+                s.compName = NameId{317, 0};
+                anew();
+                s.actorName = NameId{};
+                cast(0);
+                gone();
+                sw(1);
+                check(138, s.rooted == (newActor ? 0 : 2));
+                s.actorName = NameId{320, 0};
+                // 139: 1000 mixed rounds of the two effects, new meshes, sweeps and collections: each time all are off every
+                // slot shows its own material; never more than the two holds, none at rest
+                anew();
+                {
+                    uint32_t rng = 12345;
+                    auto dice = [&](uint32_t n) { rng = rng * 1664525u + 1013904223u; return (rng >> 16) % n; };
+                    bool ok = true, onA = false, onB = false;
+                    int most = 0, least = 9, mostEntries = 0, rests = 0;
+                    for (int round = 0; round < 1000 && ok; ++round) {
+                        switch (dice(6)) {
+                        case 0:  // the ring on or off
+                        case 1: {  // Invisibility on or its end
+                            bool& mine = dice(2) ? onA : onB;
+                            mine = !mine;
+                            if (dice(3) == 0) rebuild(false);
+                            if (mine) {
+                                cast(&mine == &onA ? 0 : 1, dice(2) != 0);
+                            } else if (onA || onB) {  // the other one goes on: with or without a restore between
+                                if (dice(2)) restore(dice(2) != 0);
+                                cast(onA ? 0 : 1, dice(2) != 0);
+                            } else {
+                                off();
+                                if (dice(3) == 0) rebuild(false);
+                                if (dice(2)) { sw(3); gc(); }
+                                restore(dice(2) != 0);
+                                if (dice(4) == 0) restore(dice(2) != 0);  // (the end restores once more)
+                                ended();
+                                ++rests;
+                                ok = real() && s.rooted == 0;
+                            }
+                            break;
+                        }
+                        case 2: rebuild(false); break;
+                        case 3: gc(); break;
+                        default: sw(1 + static_cast<int>(dice(12))); break;
+                        }
+                        int waitNow = 0, places = 0;
+                        for (int i = kM; i < kM + kMs; ++i) places += here(i) ? 1 : 0;
+                        if (places >= kMs - 3) gc();  // (a round makes up to three meshes)
+                        for (int i = 0; i < s.count; ++i) waitNow += Alive(s.e[i].comp) ? 0 : 1;
+                        ok = ok && here(89) && here(90) && rootSum() == s.rooted && waitNow <= 2;
+                        if (onA || onB) least = s.rooted < least ? s.rooted : least;
+                        most = s.rooted > most ? s.rooted : most;
+                        mostEntries = s.count > mostEntries ? s.count : mostEntries;
+                    }
+                    check(139, ok && rests > 40);
+                    check(139, most == 2 && least == 2 && mostEntries == 4);
+                }
+                s.count = s.places = 0;
+                s.rooted = 0;
+                s.anyShown = false;
+                setList(nullptr, nullptr);
+            }
+            s.count = s.places = 0;
             s.caps = 0;
             g_tIdleMs = -1;
             g_tSlots[idx(w1)][1] = nullptr;
@@ -3306,13 +6230,492 @@ int SwitchLookRestoreTestLogic()
             g_idle = IdleState{};
             reset();
         }
+        // 110-126: SwitchLookApplyFix (GitHub #107): a switch effect's fade-in that ended without "Apply All MID Data"
+        {
+            static uint8_t mp[5][0x80];
+            memset(mp, 0, sizeof mp);
+            auto mprop = [&](int k, uint32_t name, uint8_t* fc, int32_t off, uint8_t* next, uint8_t mask) {
+                uint8_t* const p = mp[k];
+                memcpy(p + kFieldClass, &fc, 8);
+                memcpy(p + kFieldNext, &next, 8);
+                const NameId n{name, 0};
+                memcpy(p + kFieldName, &n, 8);
+                memcpy(p + kPropOffset, &off, 4);
+                p[kBoolByteMask] = mask;
+                p[kBoolFieldMask] = mask;
+                return p;
+            };
+            auto setFlags = [&](int i, int32_t f) { memcpy(items + kItemSize * i + kItemFlags, &f, 4); };
+            // the component: fading +0x180, starting +0x181, fade-in +0x182 (bit 2), switch wanted +0x183, form +0x188
+            uint8_t* const pForm2 = mprop(4, 312, fieldClasses[1], 0x188, nullptr, 0);
+            uint8_t* const pWant = mprop(3, 311, bfc[0], 0x183, pForm2, 1);
+            uint8_t* const pIn = mprop(2, 310, bfc[0], 0x182, pWant, 2);
+            uint8_t* const pStart2 = mprop(1, 86, bfc[0], 0x181, pIn, 1);
+            uint8_t* const pFade2 = mprop(0, 85, bfc[0], 0x180, pStart2, 1);
+            memcpy(clsBpc + kStructProps, &pFade2, 8);
+            // the blueprint class's functions: remove, apply, the tick; the child class (fxP's) has its own tick.
+            // Func = the stand-in script runner
+            uint8_t* const fnTick = make(63, nullptr, clsBpc);
+            setName(fnTick, 313);
+            uint8_t* const fnTickChild = make(61, nullptr, clsChild);
+            setName(fnTickChild, 313);
+            const void* const runner = reinterpret_cast<void*>(&TestMissTick);
+            memcpy(fnTick + kFnFunc, &runner, 8);
+            memcpy(fnTickChild + kFnFunc, &runner, 8);
+            memcpy(clsBpc + kStructChildren, &fnRemove, 8);
+            memcpy(fnRemove + kFieldNextObj, &fnApply, 8);
+            memcpy(fnApply + kFieldNextObj, &fnTick, 8);
+            memcpy(clsChild + kStructChildren, &fnTickChild, 8);
+            // the fade value setter: one float parameter `Value` at 0
+            static uint8_t fadeProp[0x80], floatClass[0x40];
+            memset(fadeProp, 0, sizeof fadeProp);
+            memset(floatClass, 0, sizeof floatClass);
+            uint8_t* const fnFade = make(64, nullptr, clsBpc);
+            {
+                const NameId nFn{314, 0}, nVal{315, 0}, nFloat{316, 0};
+                uint8_t* const fcp = floatClass;
+                uint8_t* const pp = fadeProp;
+                memcpy(floatClass, &nFloat, 8);
+                memcpy(fadeProp + kFieldClass, &fcp, 8);
+                memcpy(fadeProp + kFieldName, &nVal, 8);
+                memcpy(fnFade + kObjName, &nFn, 8);
+                memcpy(fnFade + kStructProps, &pp, 8);
+                fnFade[kFnNumParms] = 1;
+                const uint16_t four = 4;
+                memcpy(fnFade + kFnParmsSize, &four, 2);
+                memcpy(fnTick + kFieldNextObj, &fnFade, 8);
+            }
+            g_tFadeFn = fnFade;
+            uint8_t* const form = make(62, clsOther);
+            uint8_t* const actor = O3;  // (any live object; the fake table has no free row left)
+            memcpy(fxP + kObjOuter, &actor, 8);  // (before the first watch: the component's identity includes its outer)
+            memcpy(fxH + kObjOuter, &actor, 8);  // (the horse's too: a component always has its actor, MissEffectOn asks for it)
+            const MissState msKeep = g_ms;
+            const bool missWas = g_missOn.load();
+            g_idle = IdleState{};
+            g_ms = MissState{};
+            g_ms.pe = &TestMissPe;
+            g_ms.test = true;
+            for (MissWatch& w : g_miss) w = MissWatch{};
+            s.count = s.places = 0;
+            s.caps = 0;
+            g_tIdleMs = 100000;
+            std::function<void(uint8_t*)> peDo, tickDo;
+            g_tPeDo = &peDo;
+            g_tTickDo = &tickDo;
+            auto state = [&](uint8_t* fx, bool fading, bool starting, bool in, bool want, uint8_t* f) {
+                fx[0x180] = fading;
+                fx[0x181] = starting;
+                fx[0x182] = in ? 2 : 0;
+                fx[0x183] = want;
+                memcpy(fx + 0x188, &f, 8);
+            };
+            auto zero = [&] {
+                g_missFades = 0; g_missNormal = 0; g_missCalls = 0; g_missWrote = 0; g_missEnded = 0; g_missGaveUp = 0;
+                g_missFull = 0; g_missUnknown = 0; g_missGone = 0;
+                g_tPeCalls = 0;
+                g_tFadeCalls = 0;
+                g_tFadeValue = -1.0f;
+                g_tTickCalls = 0;
+                for (MissWatch& w : g_miss) w = MissWatch{};
+                g_ms.count = 0;
+                g_ms.blindUntil = 0;
+                g_tSlots[idx(w1)][0] = O1;
+                s.count = s.places = 0;
+                s.caps = 0;
+                tickDo = nullptr;
+                peDo = nullptr;
+                state(fxP, false, false, false, false, nullptr);
+                state(fxH, false, false, false, false, nullptr);
+            };
+            auto funcOf = [&](uint8_t* fn) { void* f = nullptr; memcpy(&f, fn + kFnFunc, 8); return f; };
+            void* const hook = reinterpret_cast<void*>(&MissTickHook);
+            // a tick as the engine runs it: through the function's Func, the frame's node = that function
+            auto tick = [&](uint8_t* fx, uint8_t* fn) {
+                memset(frame, 0, sizeof frame);
+                memcpy(frame + kFrameNode, &fn, 8);
+                memcpy(frame + kFrameObject, &fx, 8);
+                reinterpret_cast<ExecFn>(funcOf(fn))(fx, frame, nullptr);
+            };
+            auto create = [&](uint8_t* fx) {  // the start's custom depth and dither on a mesh
+                bcall(kCd, fx, fnCreate, w1, bc[1]);
+                bcall(kDither, fx, fnCreate, w1, bc[1]);
+            };
+            // 110: not installed: a component's call leaves the ticks alone; installed: the horse's component (the
+            // blueprint class) hooks that class's tick, the player's (a child class) its own too; the ticks still reach
+            // the script runner; a tick without the fading flag begins no watch
+            zero();
+            g_missOn.store(true);
+            call(kApply, fxH, w1, 0, C1);
+            check(110, funcOf(fnTick) == runner && g_ms.ticks == 0);
+            g_ms.installed = true;
+            call(kApply, fxH, w1, 0, C1);
+            check(110, g_ms.ticks == 1 && funcOf(fnTick) == hook && funcOf(fnTickChild) == runner && g_ms.applyFn == fnApply &&
+                           g_ms.fadeFn == fnFade);
+            call(kApply, fxP, w1, 0, C1);
+            check(110, g_ms.ticks == 2 && funcOf(fnTickChild) == hook && g_ms.tick[1].fn == fnTickChild && g_ms.tick[1].orig == &TestMissTick);
+            call(kApply, fxP, w1, 0, C1);
+            check(110, g_ms.ticks == 2);
+            zero();
+            tick(fxP, fnTickChild);
+            tick(fxH, fnTick);
+            check(110, g_tTickCalls == 2 && g_ms.count == 0);
+            // 111: a normal fade-in: watched from its first tick, the game's apply in a middle tick, ended at a frame's
+            // end: no call
+            zero();
+            state(fxP, true, false, true, true, form);
+            tick(fxP, fnTickChild);
+            check(111, g_ms.count == 1 && g_missFades.load() == 1);
+            MissFrameEnd();
+            tickDo = [&](uint8_t* c) { call(kApply, c, w1, 0, fxMid); };
+            tick(fxP, fnTickChild);
+            MissFrameEnd();
+            check(111, g_ms.count == 1 && g_tPeCalls == 0);
+            state(fxP, false, false, true, true, form);
+            MissFrameEnd();
+            check(111, g_tTickCalls == 2 && g_ms.count == 0 && g_tPeCalls == 0 && g_tFadeCalls == 0 && g_missNormal.load() == 1 &&
+                           g_missCalls.load() == 0);
+            // 112: the fade-in ends without the apply (the long frame): the component's own function called once at that
+            // frame's end, its SetMaterial call followed as the game's; nothing more at the next
+            zero();
+            state(fxP, true, false, true, true, form);
+            tick(fxP, fnTickChild);
+            MissFrameEnd();
+            tickDo = [&](uint8_t* c) { c[0x180] = 0; };
+            tick(fxP, fnTickChild);
+            peDo = [&](uint8_t* c) { call(kApply, c, w1, 0, fxMid); };
+            MissFrameEnd();
+            check(112, g_tPeCalls == 1 && g_tPeObj == fxP && g_tPeFn == fnApply && g_missCalls.load() == 1 && g_missWrote.load() == 1 &&
+                           g_ms.count == 0 && slot(idx(w1), 0) == fxMid && s.count == 1);
+            check(112, g_tFadeCalls == 1 && g_tFadeValue == 1.0f);  // then the fade value's end, once
+            MissFrameEnd();
+            check(112, g_tPeCalls == 1 && g_tFadeCalls == 1);
+            // 113: the fade's first tick is its last (start and end inside one long frame), on the blueprint class's own tick
+            zero();
+            state(fxH, true, false, true, true, form);
+            tickDo = [&](uint8_t* c) { c[0x180] = 0; };
+            tick(fxH, fnTick);
+            MissFrameEnd();
+            check(113, g_tPeCalls == 1 && g_tPeObj == fxH && g_missCalls.load() == 1 && g_missWrote.load() == 0);
+            // 114: the fade that ended was a fade-out, the switch is not wanted, or no form: no call
+            for (int v = 0; v < 3; ++v) {
+                zero();
+                state(fxP, true, false, v != 0, v != 1, v != 2 ? form : nullptr);
+                tick(fxP, fnTickChild);
+                fxP[0x180] = 0;
+                MissFrameEnd();
+                check(114, g_tPeCalls == 0 && g_tFadeCalls == 0 && g_missEnded.load() == 1 && g_ms.count == 0);
+            }
+            // 115: the form is being destroyed: no call; the component's actor is: the watch dropped
+            zero();
+            state(fxP, true, false, true, true, form);
+            tick(fxP, fnTickChild);
+            fxP[0x180] = 0;
+            kill(62);
+            MissFrameEnd();
+            setFlags(62, 0);
+            check(115, g_tPeCalls == 0 && g_missEnded.load() == 1);
+            state(fxP, true, false, true, true, form);
+            tick(fxP, fnTickChild);
+            fxP[0x180] = 0;
+            kill(idx(O3));
+            MissFrameEnd();
+            setFlags(idx(O3), 0);
+            check(115, g_tPeCalls == 0 && g_ms.count == 0);
+            // 116: an apply seen, then a restore (the fade turned into a fade-out and back): the restore unmarks it, a
+            // fade-in ending after that without a new apply gets the call
+            zero();
+            state(fxP, true, false, true, true, form);
+            tickDo = [&](uint8_t* c) { call(kApply, c, w1, 0, fxMid); };
+            tick(fxP, fnTickChild);
+            tickDo = [&](uint8_t* c) { call(kRemove, c, w1, 0, O1); };
+            tick(fxP, fnTickChild);
+            fxP[0x180] = 0;
+            MissFrameEnd();
+            check(116, g_tPeCalls == 1);
+            // 117: the start's sign (custom depth / dither from Create Invisibility Data): watched while starting; a fade
+            // that came and went between two frame ends without a tick is judged kMissLateMs after the sign, not before
+            zero();
+            state(fxP, false, true, true, true, form);
+            create(fxP);
+            check(117, g_ms.count == 1 && g_missFades.load() == 1);
+            MissFrameEnd();
+            state(fxP, false, false, true, true, form);
+            MissFrameEnd();
+            check(117, g_tPeCalls == 1);
+            zero();
+            state(fxP, false, false, true, true, form);
+            create(fxP);
+            MissFrameEnd();
+            g_tIdleMs += kMissLateMs - 1;
+            MissFrameEnd();
+            check(117, g_tPeCalls == 0 && g_ms.count == 1);
+            g_tIdleMs += 2;
+            MissFrameEnd();
+            check(117, g_tPeCalls == 1 && g_ms.count == 0);
+            // the same calls from another function of the blueprint, from another blueprint, and the ray-tracing setter: no sign
+            zero();
+            bcall(kCd, fxP, fnUber, w1, bc[1]);
+            bcall(kCd, otherBp, fnCreate, w1, bc[1]);
+            bcall(kRt, fxP, fnCreate, w1, bc[1]);
+            check(117, g_ms.count == 0 && g_missFades.load() == 0);
+            // 118: the key switched on during a fade, or the table full: that fade's ticks begin no watch for a second
+            zero();
+            g_missOn.store(false);
+            state(fxP, true, false, true, true, form);
+            tick(fxP, fnTickChild);
+            check(118, g_ms.count == 0 && g_tTickCalls == 1);
+            g_ms.blindUntil = g_tIdleMs + kMissBlindMs;  // (what the live switch sets)
+            g_missOn.store(true);
+            tick(fxP, fnTickChild);
+            fxP[0x180] = 0;
+            MissFrameEnd();
+            check(118, g_tPeCalls == 0 && g_missFades.load() == 0);
+            g_tIdleMs += kMissBlindMs + 1;
+            zero();
+            for (int i = 0; i < kMissWatch; ++i) {
+                g_miss[i].bpc = MakeRef(form);  // (any live object: the table's rows are in use)
+                g_miss[i].since = g_tIdleMs;
+            }
+            g_ms.count = kMissWatch;
+            state(fxP, true, false, true, true, form);
+            tick(fxP, fnTickChild);
+            check(118, g_missFull.load() == 1 && g_ms.count == kMissWatch && g_ms.blindUntil == g_tIdleMs + kMissBlindMs);
+            // 119: off the game thread: the tick passes straight through, a start's sign is not taken; the key off while
+            // watched: the watch emptied, no call
+            zero();
+            state(fxP, true, false, true, true, form);
+            g_testGt.store(GetCurrentThreadId() + 1);
+            tick(fxP, fnTickChild);
+            create(fxP);
+            g_testGt.store(GetCurrentThreadId());
+            check(119, g_tTickCalls == 1 && g_ms.count == 0);
+            tick(fxP, fnTickChild);
+            fxP[0x180] = 0;
+            g_missOn.store(false);
+            MissFrameEnd();
+            g_missOn.store(true);
+            MissFrameEnd();
+            check(119, g_ms.count == 0 && g_tPeCalls == 0);
+            // 120: a watched component gone and another object at its address: not taken for it; still fading after
+            // kMissGiveUpMs: given up
+            zero();
+            state(fxP, true, false, true, true, form);
+            tick(fxP, fnTickChild);
+            setName(fxP, 97);
+            fxP[0x180] = 0;
+            MissFrameEnd();
+            setName(fxP, 0);
+            check(120, g_tPeCalls == 0 && g_ms.count == 0);
+            state(fxP, true, false, true, true, form);
+            tick(fxP, fnTickChild);
+            g_tIdleMs += kMissGiveUpMs + 1;
+            MissFrameEnd();
+            fxP[0x180] = 0;
+            MissFrameEnd();
+            check(120, g_tPeCalls == 0 && g_ms.count == 0 && g_missGaveUp.load() == 1);
+            // 121: "Apply All MID Data" with a parameter (an update changed it): nothing hooked, nothing called
+            zero();
+            memcpy(fnTick + kFnFunc, &runner, 8);
+            memcpy(fnTickChild + kFnFunc, &runner, 8);
+            g_ms = MissState{};
+            g_ms.pe = &TestMissPe;
+            g_ms.test = true;
+            g_ms.installed = true;
+            fnApply[kFnNumParms] = 1;
+            create(fxP);
+            state(fxP, false, false, true, true, form);
+            g_tIdleMs += kMissLateMs + 1;
+            MissFrameEnd();
+            check(121, g_ms.applyBad && g_ms.ticks == 0 && funcOf(fnTick) == runner && funcOf(fnTickChild) == runner && g_tPeCalls == 0);
+            fnApply[kFnNumParms] = 0;
+            // the same when the fade value setter's parameter is not a float
+            g_ms = MissState{};
+            g_ms.pe = &TestMissPe;
+            g_ms.test = true;
+            g_ms.installed = true;
+            floatClass[0] ^= 1;
+            create(fxP);
+            g_tIdleMs += kMissLateMs + 1;
+            MissFrameEnd();
+            check(121, g_ms.applyBad && g_ms.ticks == 0 && funcOf(fnTick) == runner && g_tPeCalls == 0 && g_tFadeCalls == 0);
+            floatClass[0] ^= 1;
+            // 126: the blueprint class or a function of it gone or changed: nothing called, everything of it forgotten, looked
+            // up again at the next call; a tick with our Func still reaches the script runner
+            {
+                g_ms = MissState{};
+                g_ms.pe = &TestMissPe;
+                g_ms.test = true;
+                g_ms.installed = true;
+                auto missed = [&] {  // up to the frame's end that finds the miss
+                    zero();
+                    create(fxP);
+                    state(fxP, true, false, true, true, form);
+                    MissFrameEnd();
+                    fxP[0x180] = 0;
+                };
+                auto forgotten = [&] {
+                    return g_tPeCalls == 0 && g_tFadeCalls == 0 && g_ms.count == 0 && g_ms.ticks == 0 && !g_ms.cls && !g_ms.applyFn &&
+                           !g_ms.fadeFn;
+                };
+                auto repaired = [&] {
+                    missed();
+                    MissFrameEnd();
+                    return g_tPeCalls == 1 && g_tFadeCalls == 1 && g_ms.cls == clsBpc && g_ms.ticks == 2 && funcOf(fnTick) == hook &&
+                           funcOf(fnTickChild) == hook && g_ms.tick[0].orig == &TestMissTick && g_ms.tick[1].orig == &TestMissTick;
+                };
+                check(126, repaired());
+                missed();
+                kill(64);  // one function going
+                MissFrameEnd();
+                setFlags(64, 0);
+                check(126, forgotten() && g_missUnknown.load() == 1);
+                tick(fxP, fnTickChild);
+                check(126, g_tTickCalls == 1);
+                check(126, repaired());
+                missed();
+                memcpy(fnApply + kObjOuter, &clsOther, 8);  // another class's function at the address
+                MissFrameEnd();
+                memcpy(fnApply + kObjOuter, &clsBpc, 8);
+                check(126, forgotten() && repaired());
+                missed();  // the class seen is another than the one kept: the old watch goes, the new class is looked up
+                g_ms.cls = clsOther;
+                g_ms.clsRef = MakeRef(clsOther);
+                create(fxH);
+                check(126, g_ms.cls == clsBpc && g_ms.applyFn == fnApply && g_ms.ticks == 1 && g_ms.count == 1 &&
+                               g_miss[0].bpc.p == fxH && g_ms.blindUntil == g_tIdleMs + kMissBlindMs);
+                kill(0);  // the class itself going: nothing kept until it is there again
+                create(fxH);
+                check(126, forgotten());
+                setFlags(0, 0);
+                check(126, repaired());
+                memcpy(fnTick + kFnFunc, &runner, 8);
+                memcpy(fnTickChild + kFnFunc, &runner, 8);
+            }
+            // 122-125: the component's owner is a pawn with an effect list (StatusEffectsList): the call only while the list
+            // holds an effect that switches materials
+            {
+                static uint8_t lp[3][0x80], lafc[0x40];
+                static uint8_t* lData[4];
+                memset(lp, 0, sizeof lp);
+                memset(lafc, 0, sizeof lafc);
+                const NameId nArr{90, 0};
+                memcpy(lafc, &nArr, 8);
+                auto lprop = [&](int k, uint32_t name, uint8_t* fc, int32_t off, uint8_t mask) {
+                    uint8_t* const p = lp[k];
+                    memcpy(p + kFieldClass, &fc, 8);
+                    const NameId n{name, 0};
+                    memcpy(p + kFieldName, &n, 8);
+                    memcpy(p + kPropOffset, &off, 4);
+                    p[kBoolByteMask] = mask;
+                    p[kBoolFieldMask] = mask;
+                    return p;
+                };
+                // (the rows 51-58 of the S-124 checks above, made anew: list +0x180, the entry's form +0x28, its flag +0x30)
+                uint8_t* const clsPawn = make(51, nullptr);
+                setName(clsPawn, 101);
+                uint8_t* const pList = lprop(0, 87, lafc, 0x180, 0);
+                memcpy(clsPawn + kStructProps, &pList, 8);
+                uint8_t* const pawn = make(52, clsPawn);
+                uint8_t* const clsEl = make(53, nullptr);
+                setName(clsEl, 102);
+                uint8_t* const pEntry = lprop(1, 88, fieldClasses[1], 0x28, 0);
+                memcpy(clsEl + kStructProps, &pEntry, 8);
+                uint8_t* const clsForm = make(55, nullptr);
+                setName(clsForm, 103);
+                uint8_t* const pCan = lprop(2, 89, bfc[0], 0x30, 1);
+                memcpy(clsForm + kStructProps, &pCan, 8);
+                uint8_t* const formSw = make(56, clsForm);
+                formSw[0x30] = 1;
+                uint8_t* const formLight = make(57, clsForm);
+                formLight[0x30] = 0;
+                uint8_t* const el1 = make(54, clsEl);
+                memcpy(el1 + 0x28, &formSw, 8);
+                uint8_t* const el2 = make(58, clsEl);
+                memcpy(el2 + 0x28, &formLight, 8);
+                auto setList = [&](uint8_t* a, uint8_t* b) {
+                    int32_t n = 0;
+                    if (a) lData[n++] = a;
+                    if (b) lData[n++] = b;
+                    uint8_t** const d = lData;
+                    memcpy(pawn + 0x180, &d, 8);
+                    memcpy(pawn + 0x188, &n, 4);
+                };
+                g_ms = MissState{};
+                g_ms.pe = &TestMissPe;
+                g_ms.test = true;
+                g_ms.installed = true;
+                g_idle = IdleState{};
+                memcpy(fxP + kObjOuter, &pawn, 8);
+                auto miss = [&] {  // a fade-in that ends without its switch
+                    zero();
+                    create(fxP);
+                    state(fxP, true, false, true, true, form);
+                    MissFrameEnd();
+                    fxP[0x180] = 0;
+                    MissFrameEnd();
+                };
+                setList(el2, el1);  // 122: a switching effect in the list, behind another one: called
+                miss();
+                check(122, g_tPeCalls == 1 && g_tFadeCalls == 1 && g_missCalls.load() == 1 && g_missGone.load() == 0);
+                setList(el2, nullptr);  // 123: only another effect, or none, although `form` and the flag still stand: not called
+                miss();
+                check(123, g_tPeCalls == 0 && g_tFadeCalls == 0 && g_missGone.load() == 1 && g_missCalls.load() == 0 && g_ms.count == 0);
+                setList(nullptr, nullptr);
+                miss();
+                check(123, g_tPeCalls == 0 && g_missGone.load() == 1);
+                setList(el1, nullptr);  // 124: an entry being destroyed, a list that makes no sense: unknown, not called
+                kill(54);
+                miss();
+                setFlags(54, 0);
+                check(124, g_tPeCalls == 0 && g_missGone.load() == 0 && g_missUnknown.load() == 1);
+                const int32_t bad = -1;
+                memcpy(pawn + 0x188, &bad, 4);
+                miss();
+                check(124, g_tPeCalls == 0 && g_missUnknown.load() == 1);
+                memcpy(fxP + kObjOuter, &none0, 8);  // no owner at all (not so in the game): nobody to ask, not called
+                miss();
+                check(124, g_tPeCalls == 0 && g_tFadeCalls == 0 && g_missGone.load() == 0 && g_missUnknown.load() == 1);
+                setList(nullptr, nullptr);  // 125: an owner without the list (a weapon): called; its other answers as before
+                memcpy(fxP + kObjOuter, &actor, 8);
+                miss();
+                check(125, g_tPeCalls == 1 && g_missGone.load() == 0 && g_missUnknown.load() == 0);
+                check(125, BpcState(fxP) == -1);
+                memcpy(fxP + kObjOuter, &pawn, 8);
+                check(125, BpcState(fxP) == 1);
+                setList(el1, nullptr);
+                check(125, BpcState(fxP) == 0);
+                setList(nullptr, nullptr);
+                fxP[0x180] = 1;
+                check(125, BpcState(fxP) == 0 && PawnListState(fxP) == 1);
+                fxP[0x180] = 0;
+            }
+            g_tFadeFn = nullptr;
+            memcpy(fnTick + kFieldNextObj, &none0, 8);
+            zero();
+            g_tPeDo = nullptr;
+            g_tTickDo = nullptr;
+            memcpy(fxP + kObjOuter, &none0, 8);
+            memcpy(fxH + kObjOuter, &none0, 8);
+            memcpy(clsBpc + kStructProps, &none0, 8);
+            memcpy(clsBpc + kStructChildren, &none0, 8);
+            memcpy(clsChild + kStructChildren, &none0, 8);
+            memcpy(fnRemove + kFieldNextObj, &none0, 8);
+            memcpy(fnApply + kFieldNextObj, &none0, 8);
+            g_tSlots[idx(w1)][0] = O1;
+            g_ms = msKeep;
+            g_missOn.store(missWas);
+            g_idle = IdleState{};
+            g_tIdleMs = -1;
+        }
         memcpy(rMat + kFieldNext, &none, 8);
         g_tSlots[idx(w1)][0] = nullptr;
         g_tSlots[idx(w3)][0] = nullptr;
         g_tSlots[idx(w5)][0] = nullptr;
-        s.count = 0;
+        s.count = s.places = 0;
     }
     check(31, g_tExecCalls > 40);
+    if (const int replay = SwitchLookReplayTest()) check(replay, false);  // 140-153
 
     g_on.store(wasOn);
     g_testGt.store(wasGt);
@@ -3354,6 +6757,13 @@ int SwitchLookRestoreTestLogic()
         g_bitOther[k] = 0;
     }
     g_capFull = 0;
+    g_againApply = 0;
+    g_againRemove = 0;
+    g_waitEnded = 0;
+    g_keptShown = 0;
+    g_stillOn = 0;
+    g_stillOnSwept = 0;
+    g_ownFile = 0;
     return fail;
 }
 

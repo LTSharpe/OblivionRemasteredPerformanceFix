@@ -107,9 +107,12 @@ we expect those rows to be unchanged or better now; we have not re-measured them
 - **Crowds can still dip.** The game's main thread does the same work as before, and in busy places it is the limit.
 - **Some hitches remain.** Crossing into a new part of the world still costs a little, mostly the old engine's own
   loading; at normal travel speed you will rarely notice it.
-- **The image is unchanged:** screenshots with the fix on and off were compared automatically at dawn, noon, dusk and
+- **The speed fixes leave the image as it is:** in earlier versions screenshots with the fix on and off were compared automatically at dawn, noon, dusk and
   night, in clear weather, cloud, fog, rain and thunderstorms. The differences are the same size as between two runs
-  without the fix.
+  without the fix. Some game bug fixes, all on, do change what the bug got wrong. With `RayTracedLeavesFix` trees get back the leaves that
+  ray tracing was missing; less light passes through their crowns, so dense forests of these trees get darker (about 6 to 8 % in
+  a pine forest). With `WaterReflectionFogFix` the reflection in water gets the haze it was missing, and with `RayHitCloudShade`
+  clouds take the sun off what you see in ray traced reflections.
 
 ## Install (two minutes)
 
@@ -156,9 +159,9 @@ set-up, before the engine starts its threads). At start-up the DLL checks that i
 engine has not started any thread yet, and logs it (a `[stage]` line); then every fix is put in place as with `version.dll`. A few cases stay off, and the log says so for each:
 - the plugin was loaded later than that (another tool loaded it, or a future OBSE64 changes when plugins load): the
   `[stage]` line says "late", and the fixes that must be in place before the game starts stay off (as with OBSE packages
-  before this version). `NavQueryPriority` is one of them; the same setting then works as two lines in your Engine.ini
-  (`Documents\My Games\Oblivion Remastered\Saved\Config\Windows\Engine.ini`): `[SystemSettings]` and below it
-  `TaskGraph.TaskPriorities.NavTriggerAsyncQueries=nnn`;
+  before this version). Most of the settings new in 2.1.0 are among them. So is `NavQueryPriority`; its setting then
+  works as two lines in your Engine.ini (`Documents\My Games\Oblivion Remastered\Saved\Config\Windows\Engine.ini`):
+  `[SystemSettings]` and below it `TaskGraph.TaskPriorities.NavTriggerAsyncQueries=nnn`;
 - AMD's frame-generation library was already loaded by another program before the game's start: the frame-generation
   fixes (`FrameGenCrashGuard`, `FrameGenPacingTuning`, `FrameGenAsyncCompute`) stay off, as they would with `version.dll`;
 - `OsPageCache` (with `OsPageCacheAsyncRelease`) when its two patch sites cannot be switched in one step on a future game
@@ -167,7 +170,11 @@ engine has not started any thread yet, and logs it (a `[stage]` line); then ever
   in the game's code, or its pointer in one of the game's function tables): that fix stays off and a `[hook]` line names
   the other mod (on both routes). A function another mod has hooked that a fix only calls is still used, through that
   mod's hook.
-`IndirectArgBufferPool` works there too; the console then still shows the setting's old value (0), while the renderer uses 1.
+`IndirectArgBufferPool` works there too; the console then still shows the setting's old value (0), while the renderer
+uses 1.
+
+If you use the `version.dll` zip and start the game through `obse64_loader.exe`, one fix does nothing:
+`PsoPrecompileFast` (I found this by reading the code).
 
 ## Optional: AMD ML frame generation (Radeon RX 9000)
 
@@ -260,7 +267,7 @@ because the ML frame generation was already in AMD's file.
 - **Other graphics cards:** ML frame generation is for the RX 9000 only (AMD). With an NVIDIA, Intel or older AMD card
   these files fall back to FSR 3.1.6 frame generation and 3.1.5 upscaling (FSR 4.1 upscaling on an RX 7000), which may
   look a little different from the game's 3.1.0 and which we have not checked: there is no reason to swap them there.
-  Game Pass: not tested.
+  Game Pass: I have not tried it there.
 - AMD's 26.10.1 notes list a known issue on the RX 9000: a crash or hang when switching apps or opening overlays with
   in-game FSR frame generation on
   ([release notes](https://www.amd.com/en/resources/support-articles/release-notes/RN-RAD-WIN-26-10-1.html)). AMD's
@@ -287,7 +294,12 @@ race differently, in ways the game itself already varies (a horse's repeated gro
 checks look at nearby shapes). One is not identical, on by default and easy to switch off: far-away calm characters and
 horses move 30 times a second (`FarPawnMoveHalfRate`, `FarHorseMove`). Those are the performance improvements (part 1 of
 the ini). The game bug fixes (part 2) change what the game does, back to what it was meant to do, and the optional
-tweaks (part 3, all off) change the look or the play on purpose, only if you switch them on.
+tweaks (part 3) change the look or the play on purpose. They are off until you switch them on, except
+`LoadingScreenKeepsMoving`, which keeps the loading icon turning. It stays out while NVIDIA Smooth Motion's library
+(`NvPresent64.dll`) is loaded; it cannot see AMD Fluid Motion Frames or Lossless Scaling, which I have not tried, so set it
+to 0 if you use one. I have tested it on one PC with an AMD card only: if loading screens flicker, hang or take longer (I
+did not measure it with VSync or frame limiters), set it to 0. `WaterFarTrees` and `RayHitSunReach` stand at 1 there too,
+but do nothing while `WaterReflectionRayTraced` is 0.
 
 | Area | What was slow or broken | What the fix does |
 |---|---|---|
@@ -310,8 +322,8 @@ tweaks (part 3, all off) change the look or the play on purpose, only if you swi
 | **Travel and crowds: characters, routes, physics, clean-up** (1.6.0) | A character was built in one piece when its cell was switched on (6-7 ms for a person, so a crowd came as a run of long frames); loose objects of a new cell read their files from disk in that frame; one long route search, or the path-search task queued behind ray-tracing builds (frames of 116 and 161 ms in our flights), could hold up a frame; a frame over 20 ms got a second physics step; the garbage collection pass fell on busy frames | build the first half of each character ahead in frames with time to spare; load the objects' files with the cells ahead; finish a long route search in the background; run the path-search task at normal priority (Epic's setting); one physics step up to 30 ms (Epic's settings; not bit for bit); let the clean-up pass wait for a calm frame and prepare it ahead; numbers per key are in [CHANGELOG.md](../CHANGELOG.md) |
 | **Sounds and looks** (1.6.0, part 2 of the ini) | an NPC lighting a torch heard at full volume from anywhere, creature footsteps and traps without direction, another character's arrow hit heard at the shooter's bow ([#52](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/52)); a spell's colour left on your weapons and quiver after the effect ended ([#48](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/48)) | 3D sound for those 15 sound entries as the game's other world sounds have; the arrow hit heard once, where it hits; the leftover colour taken off once the effect has ended (game bugs, also without the mod) |
 | **Handhelds, integrated graphics** (1.2.4) | there the graphics use the PC's RAM, so the memory our fixes keep to avoid stutter can be missing for the game and Windows on 16 GB devices | on such a PC with Windows and under 20 GB of RAM, those fixes act as the game (`SharedMemoryGpu`; the 24 GB Ally X, Proton, CrossOver and Mac players are unaffected) |
-| **Crashes and bugs** (part 2 of the ini) | crashes in the game's name table, its trap code, Unreal's video-memory tidying (UE-217692) and AMD's frame generation library; FSR left off after an alt-tab; a bright flash when the menu opens; since 1.2.4 (pull requests #33 and #35 by Mishu117): no shader screen after a driver update, "Show VRAM" stuck at 0/0, the wrong native resolution of very wide monitors, bow sneak attacks at 1x, magenta specks on skin above 4K; since 1.3.0: a rare crash on arrival, menus opening slower after every fast travel | each guarded so the game carries on as it would have; FSR comes back by itself; the menu opens onto its normal background; the game does what it was meant to. Switch any of them off to stay closer to the stock game |
-| **Optional tweaks** (part 3 of the ini, all off) | trade-offs some players want: the world unfrozen behind the loading screen, streamed textures kept or uploaded faster, HDR gamma 2.2, HDR menu backgrounds and save thumbnails, HDR and HUD rows in the Graphics menu, DLSS Ray Reconstruction (pull requests #34 and #36 by Mishu117) | nothing unless you switch it on: they may change the look or how the game plays |
+| **Crashes and bugs** (part 2 of the ini) | crashes in the game's name table, its trap code, Unreal's video-memory tidying (UE-217692) and AMD's frame generation library; FSR left off after an alt-tab; a bright flash when the menu opens; since 1.2.4 (pull requests #33 and #35 by Mishu117): no shader screen after a driver update, "Show VRAM" stuck at 0/0, the wrong native resolution of very wide monitors, bow sneak attacks at 1x (the first shots after a game start can still do 1x), magenta specks on skin above 4K; since 1.3.0: a rare crash on arrival, menus opening slower after every fast travel | each guarded so the game carries on as it would have; FSR comes back by itself; the menu opens onto its normal background; the game does what it was meant to. Switch any of them off to stay closer to the stock game |
+| **Optional tweaks** (part 3 of the ini, all off except `LoadingScreenKeepsMoving`) | trade-offs some players want: the world unfrozen behind the loading screen, streamed textures kept or uploaded faster, HDR gamma 2.2, HDR menu backgrounds and save thumbnails, a loading icon that keeps turning (on), HDR and HUD rows in the Graphics menu, DLSS Ray Reconstruction (pull requests #34 and #36 by Mishu117) | those that are off do nothing unless you switch them on: they may change the look or how the game plays |
 
 Every fix, its switch and its numbers, in plain words: [docs/how-it-works.md](how-it-works.md). The measurements
 and the ideas we tested and rejected: [docs/research.md](research.md).
@@ -400,8 +412,8 @@ rain, and little for the CPU to do, so it shows what your graphics card can carr
 OblivionPerfFix writes a short report when the game crashes or stops responding: `OblivionPerfFix-crash.txt`, next to
 `OblivionPerfFix.log` (the previous one is kept as `OblivionPerfFix-crash.1.txt`). It says where the crash happened and
 whether any of the mod's code was involved. To send it, use the **report tool**, an optional download:
-`OblivionPerfFix-<version>-ReportTool.zip` (Nexus Files tab, optional files; or the
-[Releases](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/releases/latest) page). It is separate because some
+`OblivionPerfFix-<version>-ReportTool.zip` on the GitHub
+[Releases](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/releases/latest) page. It is separate because some
 antivirus programs flag any PowerShell script on reflex, and most players never need it. Extract it **anywhere** (the
 Desktop is fine) and double-click `OblivionPerfFix-CollectReport.bat` (or right-click `OblivionPerfFix-CollectReport.ps1`
 > *Run with PowerShell*). It finds the game itself (Steam, Game Pass, the OBSE route); if it cannot, give it the folder
@@ -417,6 +429,10 @@ itself (at most 10 MB), opens the folder with the zip selected, and **copies a s
    OneDrive, Google Drive, Dropbox or MEGA), share it as "anyone with the link", and paste the link in your bug report
    or a Nexus message. Only when asked; the summary is enough to start with.
 
+**The game just closes by itself, without an error?** Run the report tool right afterwards, before you start the game
+again, and send the same summary and zip; if the game had opened a message (it can be hidden behind the game window), they
+hold its text. Without the tool, send `OblivionPerfFix.log` and, if it is there, `OblivionPerfFix-crash.txt`.
+
 If the game has not crashed yet (you only want to report a problem), the summary holds your set-up instead: mod version,
 game build, processor, graphics card and the other DLLs the game loaded (OptiScaler, ReShade and the like). The first
 lines of `OblivionPerfFix.log` also say how the game runs: a `[host]` line with your Windows version, or on a Mac or Linux
@@ -424,7 +440,7 @@ the Wine version, the system under it (Darwin or Linux) and Proton or CrossOver.
 
 What is in the zip:
 
-- the mod's `OblivionPerfFix.log` files, `OblivionPerfFix-crash.txt` and `OblivionPerfFix.ini`;
+- the mod's `OblivionPerfFix.log` files, `OblivionPerfFix-crash.txt`, `OblivionPerfFix.ini` and `OblivionPerfFixCustom.ini` (your own settings);
 - the game's `Engine.ini` and `GameUserSettings.ini`, and the text files the game wrote into its crash folders
   (`Documents\My Games\Oblivion Remastered\Saved\Crashes`) of the same game session as the newest record (matched by
   the process id and start time the record prints; if none matches, the two newest folders, and `manifest.txt` says so);
@@ -466,18 +482,20 @@ afterwards.
 
 ## Uninstall
 
-Delete `version.dll`, `OblivionPerfFix.ini`, the `OblivionPerfFix*.log` files, `OblivionPerfFix-gpu.txt`, `OblivionPerfFix-crash*.txt`,
+Delete `version.dll`, `OblivionPerfFix.ini`, `OblivionPerfFixCustom.ini` (keep it if you want your own settings back), the `OblivionPerfFix*.log` files, `OblivionPerfFix-gpu.txt`, `OblivionPerfFix-crash*.txt`,
+`OblivionPerfFix-*.csv` (there only if you switched on a diagnostic such as `HitchLedger`),
 and, if you have them from 2.0.1 or earlier, `OblivionPerfFix-CollectReport.bat` and `.ps1` from
 `OblivionRemastered\Binaries\Win64\` (Game Pass: `Binaries\WinGDK\`; OBSE route: your file in `OBSE\Plugins\`), and any
-`OblivionPerfFix.<number>.log` in `%TEMP%` (there only if the normal log could not be written). That's all: the fix changes nothing on disk, and your saves don't depend on it. The report tool, if you downloaded it, is a folder of its own: delete that folder and its report zips.
+`OblivionPerfFix.<number>.log` in `%TEMP%` (there only if the normal log could not be written). That's all: the fix changes no file of the game, and your saves don't depend on it. The report tool, if you downloaded it, is a folder of its own: delete that folder and its report zips.
 
 ## Is it safe?
 
 - **What it does:** every change happens in memory while the game runs; the game's files are never modified.
-- **What it doesn't do:** no internet access, no registry, and it writes no files other than its own log next to itself
+- **What it doesn't do:** no internet access, no registry, and it writes no files other than these: its own log next to itself
   (this session's and the last two, at most 8 MB each; plus a stutter report if you switch that diagnostic on; if that log
-  can't be written, `OblivionPerfFix.<number>.log` there or in `%TEMP%`, at most three in each place), and
-  `OblivionPerfFix-gpu.txt`, one line naming your graphics card and driver version (`ShaderScreenAfterDriverChange`). The DLL
+  can't be written, `OblivionPerfFix.<number>.log` there or in `%TEMP%`, at most three in each place),
+  `OblivionPerfFix-gpu.txt`, one line naming your graphics card and driver version (`ShaderScreenAfterDriverChange`),
+  once an empty `OblivionPerfFixCustom.ini` for your own settings, and `OblivionPerfFix-crash.txt` after a crash or hang. The DLL
   links only to Windows' `kernel32.dll`, and the only other DLL it loads is Windows' own `version.dll`, the one it
   stands in for.
 - **Game updates:** if a piece of code isn't exactly what a fix expects, that fix switches itself off and says so in
@@ -516,19 +534,23 @@ with the count where we have one. Thin rows say **please report**: a
 | Windows 10 | should work (nothing in the fix needs Windows 11); no report yet |
 | VR (UEVR) | works ([#12](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/12)), with the `version.dll` and the OBSE64 route |
 | UE4SS, OBSE64 | compatible; the OBSE64 route works in several reports |
-| Map and minimap mods | `MapPopupSpread` adds a small step in front of the map's marker functions and patches the first bytes of ten of them (since the next release nine, and the step only in front of the functions that can touch the markers; the local map's texture loads and unloads and the read-only helpers are left as the game has them). UE4SS `RegisterHook` hooks on the same functions keep working (tested). A mod that checks or patches those functions' first bytes may not: set `MapPopupSpread=0` and restart the game, which installs none of it. Please report such a mod |
+| Map and minimap mods | `MapPopupSpread` adds a small step in front of the map's marker functions and patches the first bytes of nine of them (the step stands only in front of the functions that can touch the markers; the local map's texture loads and unloads and the read-only helpers are left as the game has them). UE4SS `RegisterHook` hooks on the same functions keep working (tested). A mod that checks or patches those functions' first bytes may not: set `MapPopupSpread=0` and restart the game, which installs none of it. Please report such a mod |
 | Large mod lists, other performance mods | large Mod Organizer 2 lists reported fine; SCSKiller reported to combine well; Engine.ini tweak packs: unclear (two reports of problems with one installed, causes not found) |
 | Other mods that install a `version.dll` | conflict: use the OBSE64 route above |
 
 ## FAQ
 
-**Does it change graphics or gameplay?** No. Every fix does the same work in a cheaper way, and screenshots with the fix
+**Does it change graphics or gameplay?** No. The exception is the game bug fixes: they change what the bug got wrong, and each has its switch. Every other fix does the same work in a cheaper way, and screenshots with the fix
 on and off match within the noise between two identical runs. Physics and AI do the same work. The only timing changes:
 far-away characters you can't see are built a few frames later, a far character still being built stays faded out for
 up to a second and then fades in a little faster (`PacingGateShownHoldMs`), and the cells you left behind are unloaded a
 few frames later (about a tenth of a second). The pose of a far character when it first comes into view can differ
 from the game's, because one that has not been drawn for 0.2 s while fading in no longer counts as seen
-(`FadeInUnseen`; it starts animating when seen, as any hidden character does). Since 1.2.3 two fixes can at most settle an exact tie or a split-second race
+(`FadeInUnseen`; it starts animating when seen, as any hidden character does). Since 2.1.0 a few more small ones: in the
+menu after Esc the highlight starts on System and a soft sound of the unseen page may be missing (`PauseOpenPageFirst`);
+settings rows below the first screen come over the next frames (`SettingsPagesSpread`); after a jump to another place a few
+pieces of trees, rocks and houses can arrive a few frames later (`NaniteReadbackTrim`); and when the sun's streaks in the
+fog come back, fine edges in the fog can differ by a trace for a few seconds (`LightShaftZeroSkip`). Since 1.2.3 two fixes can at most settle an exact tie or a split-second race
 differently, as the game itself already does from one moment to the next: a horse's repeated ground check gets the
 answer of the identical check made microseconds earlier (`RigTraceReuse`; never different in 2.6 million checked
 repeats), and collision checks look at nearby shapes in another order (`ChaosMaxPayloadSize`; they find the same ones).
@@ -603,6 +625,51 @@ GPU error, the log is still created, holding only that crash report; logs from e
 **Can I switch a fix off?** Yes, each one has its switch in `OblivionPerfFix.ini` (1 = on, 0 = off). Most can be switched
 while the game runs; the file says which.
 
+**My game got worse with 2.1.0. What now?** Put these lines into `OblivionPerfFixCustom.ini`, next to `OblivionPerfFix.ini`,
+and start the game again. They switch off everything 2.1.0 switched on, except two fixes for crashes of the game
+(`NoMonitorCrashFix`, `CrimeBlockOverflowFix`). If that helps, take lines out again until you find the one it was, and
+please tell me which.
+
+```ini
+; Everything 2.1.0 switched on, off again (except the crash guards)
+[Fixes]
+LandscapeRtRefitSkip=0
+DeepWaterBedSkip=0
+FgCopySkip=0
+NaniteReadbackTrim=0
+RtDeadInstanceTrim=0
+LightShaftZeroSkip=0
+LoadPeakHandBackInScreen=0
+SettingsPagesSpread=0
+SlateCloseFast=0
+OldRowsSlim=0
+PauseOpenPageFirst=0
+CharPageAhead=0
+TabPageAhead=0
+SaveInflateParallel=0
+QuestMenuGamepadAFix=0
+HudWeaponIconFix=0
+QualityCustomFix=0
+WaterReflectionFogFix=0
+RayTracedLeavesFix=0
+RayHitCloudShade=0
+ActiveEffectShaderAfterLoadFix=0
+ListRowStaleHighlightFix=0
+InventoryEffectsBoxFix=0
+GamepadListHoverFix=0
+BowZoomReturnFix=0
+GhostRemainsFix=0
+DialogueWeaponShadowFix=0
+SwitchLookApplyFix=0
+WaterFarTrees=0
+RayHitSunReach=0
+MenuCloseExposureFix=0
+LoadingScreenKeepsMoving=0
+```
+
+With UI mods: I have not tried the menu settings new in 2.1.0 (`PauseOpenPageFirst`, `CharPageAhead`, `TabPageAhead`,
+`SettingsPagesSpread`, `SlateCloseFast`, `OldRowsSlim`) together with one. If a menu misbehaves, set these six to 0 first.
+
 **My Documents folder is on OneDrive. Which game folder is the real one?** The game keeps its settings and saves in
 `C:\Users\<you>\Documents\My Games\Oblivion Remastered\`, even when Windows has moved *Documents* to OneDrive. The copy
 in `OneDrive\Documents\My Games\...` is Steam Cloud's copy of your saves; the game doesn't read it. (The fix itself
@@ -638,15 +705,16 @@ game update.
 
 Researched and built by Claude (Anthropic), directed and tested by [LTSharpe](https://github.com/LTSharpe). Code
 contributions by [Mishu117](https://github.com/Mishu117) (pull requests #33-#36), [mkusm](https://github.com/mkusm)
-(#25, #31), [cgisquet](https://github.com/cgisquet) (#19), [bpodwinski](https://github.com/bpodwinski) (#55) and
-[luisAzcuaga](https://github.com/luisAzcuaga) (#11, #45, #60, #61, #62),
-thank you; everyone who reported results and problems is thanked in [CHANGELOG.md](../CHANGELOG.md). Some fixes bring
-improvements from later Unreal Engine versions to the game's Unreal Engine 5.3, written here as our own hook code: the
-approach is Epic's, credited in each fix's description (e.g. `LumenScanCull`, from Unreal Engine 5.6.0; the parallel
-command translation, as Unreal Engine 5.5 does it). The division in the game's cloud shaders was found and first corrected by
-[viktor2097](https://github.com/viktor2097/CloudCoverageFix) (CloudCoverageFix, MIT licence; kernel0010 on Nexus);
-`CloudEmptyLayerFix` contains none of its code. MIT licence: see
-[LICENSE](../LICENSE).
+(#25, #31), [cgisquet](https://github.com/cgisquet) (#19), [bpodwinski](https://github.com/bpodwinski) (#55),
+[luisAzcuaga](https://github.com/luisAzcuaga) (#11, #45, #60, #61, #62, #75, #79, #91, #93, #95, #97, #102, #104, #106, #109,
+#113, #114, #117, #127), [BindiJr](https://github.com/BindiJr) (#120, #121, #122) and
+[MikalaiKryvusha](https://github.com/MikalaiKryvusha) (#129), thank you; everyone who reported results and problems is
+thanked in [CHANGELOG.md](../CHANGELOG.md). Some fixes bring improvements from later Unreal Engine versions to the
+game's Unreal Engine 5.3, written here as our own hook code: the approach is Epic's, credited in each fix's description
+(e.g. `LumenScanCull`, from Unreal Engine 5.6.0; the parallel command translation, as Unreal Engine 5.5 does it). The
+cause of the cloud flicker, a division in the game's cloud shaders, was found and first fixed by
+[viktor2097](https://github.com/viktor2097/CloudCoverageFix) (CloudCoverageFix, MIT licence; kernel0010 on Nexus), thank
+you; `CloudEmptyLayerFix` builds on that finding and contains none of its code. MIT licence: see [LICENSE](../LICENSE).
 
 Not affiliated with or endorsed by Bethesda Softworks, ZeniMax, Virtuos, Epic Games or AMD. *The Elder Scrolls*,
 *Oblivion*, *Unreal Engine* and *FSR* are trademarks of their owners. The fix contains no game files and no engine source

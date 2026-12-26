@@ -82,6 +82,7 @@ struct State {
     uint8_t* recycle = nullptr;
     uint8_t* commandVtable = nullptr;
     uint8_t* rhiThreadFlag = nullptr;
+    uint8_t* endFrame = nullptr;  // FRHICommandListImmediate::EndFrame (LoadingScreenKeepsMoving detours it)
     uint32_t refCount = 0;
     uint32_t listTop = 0, listEnd = 0;  // the immediate list's memory stack top / end, as BeginFrame reads them (+0x98 / +0xA0)
     uint8_t completeShift = 0;
@@ -99,6 +100,7 @@ void* g_first = nullptr;                 // the first fence's event since switch
 std::atomic<bool> g_needFirst{false};
 std::atomic<bool> g_ready{false};        // the first fence has run: every BeginFrame since is fenced
 std::atomic<uint64_t> g_fences{0}, g_noFence{0};
+std::atomic<void (*)()> g_beginObserver{nullptr};  // LoadingScreenKeepsMoving: the render thread has begun a frame
 
 // FrameGenOffRaceFix's late "on" check (below): the immediate command list found, and whether it has been checked to be one
 // (render thread: 0 not yet, 1 checked, -1 not a command list: no fence is ever queued on it)
@@ -123,6 +125,7 @@ void BeginFrameHook(void* cmdList)
 {
     g.original(cmdList);
     CrashReportRenderFrame();  // HangReport: the render thread's frames (one counter)
+    if (void (*const seen)() = g_beginObserver.load(std::memory_order_relaxed)) seen();  // LoadingScreenKeepsMoving
     if (g_immediateState.load(std::memory_order_relaxed) == 0 && g_immediate.load(std::memory_order_relaxed))
         CheckImmediateList(cmdList);  // BeginFrame's own list, its command just allocated: the strongest check there is
     if (!g_on.load(std::memory_order_acquire)) return;
@@ -202,6 +205,7 @@ bool FindFrameFence()
     if (sites < 2 || shift >= 64) return Fail("FGraphEvent::IsComplete not found");
 
     g.beginFrame = beginFrame;
+    g.endFrame = endFrame;
     g.threadFence = threadFence;
     g.recycle = recycle;
     g.commandVtable = vtable;
@@ -489,7 +493,102 @@ void* QueueImmediateFence()
     return ev;
 }
 
+// LoadingScreenKeepsMoving (loading_redraw.cpp): QueueImmediateFence's nullptr means "no event", which is also what a list
+// that is not checked yet gives; these tell the cases apart.
+int ImmediateFenceState() { return g_immediate.load() ? g_immediateState.load() : -1; }  // 1 checked, 0 not yet, -1 none
+int RhiThreadSeparate() { return g.rhiThreadFlag ? (*g.rhiThreadFlag != 0 ? 1 : 0) : -1; }  // -1 = the flag was not found
+uint8_t* FrameFenceEndFrame() { return g.found ? g.endFrame : nullptr; }
+void SetFrameBeginObserver(void (*seen)()) { g_beginObserver.store(seen); }
+
 bool FenceEventDone(void* ev) { return !ev || EventComplete(ev); }
 void FenceEventRelease(void* ev) { ReleaseEvent(ev); }
+
+// ---- handing the immediate list's queued commands to the RHI thread (LoadingScreenKeepsMoving) ----
+// A fence (or any command) queued on the immediate list reaches the RHI thread only at the list's next dispatch; the engine's
+// last one of a frame is in EndFrame. A redraw has no EndFrame, so its fence would lie there until the game thread comes back.
+// UE 5.3.2: FRHICommandListImmediate::ImmediateFlush(EImmediateFlushType::DispatchToRHIThread) = ExecuteAndReset(false), then
+// InitializeImmediateContexts() (= if (GDynamicRHI) SwitchPipeline(ERHIPipeline::Graphics)). It is inlined in this build:
+//   call ExecuteAndReset; cmp [GDynamicRHI],0 (or a zero register); je +0Eh; mov dl,1; lea rcx,[immediate list]; call SwitchPipeline
+// (build 19115871: ExecuteAndReset exe+0x2657780, SwitchPipeline exe+0x2660A60, GDynamicRHI exe+0x9206108, 7 such sites, two
+// of them in EndFrame). Every site that names the immediate list must agree on all three; at least two sites, and at least
+// one inside EndFrame. Render thread only, like EndFrame.
+namespace {
+constexpr char kDispatchA[] = "E8 ?? ?? ?? ?? 48 83 3D ?? ?? ?? ?? 00 74 0E B2 01 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ??";
+constexpr char kDispatchB[] = "E8 ?? ?? ?? ?? 48 39 ?? ?? ?? ?? ?? 74 0E B2 01 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ??";
+constexpr size_t kEndFrameSize = 0x180;
+struct DispatchSites {
+    uint8_t *executeAndReset = nullptr, *switchPipeline = nullptr, *dynamicRhi = nullptr;
+    size_t sites = 0, inEndFrame = 0;
+    bool tried = false, found = false;
+    const char* why = "";
+};
+DispatchSites g_dispatch;
+}  // namespace
+
+bool FindImmediateDispatch(const char** why)
+{
+    static const char* none = "";
+    if (!why) why = &none;
+    DispatchSites& d = g_dispatch;
+    if (d.tried) {
+        *why = d.why;
+        return d.found;
+    }
+    const auto fail = [&](const char* text) {
+        d = DispatchSites{};
+        d.tried = true;
+        *why = d.why = text;
+        return false;
+    };
+    d.tried = true;
+    uint8_t* const list = g_immediate.load();
+    if (!g.found || !list) return fail("the immediate command list was not found");
+    const GameModule& game = Game();
+    for (int form = 0; form < 2; ++form) {
+        const size_t cmpLen = form == 0 ? 8 : 7;  // cmp qword [rip+x],0 / cmp [rip+x],reg
+        for (uint8_t* at : FindAll(game.text, ParsePattern(form == 0 ? kDispatchA : kDispatchB))) {
+            if (form == 1 && (at[7] & 0xC7) != 0x05) continue;  // not a RIP-relative operand
+            const uint8_t* const lea = at + 5 + cmpLen + 2 + 2;
+            if (RipTarget(lea, 3, 7) != list) continue;  // another command list's flush
+            uint8_t* const exec = RipTarget(at, 1, 5);
+            uint8_t* const rhi = RipTarget(at + 5, 3, cmpLen);
+            uint8_t* const sw = RipTarget(lea + 7, 1, 5);
+            if (d.sites && (exec != d.executeAndReset || sw != d.switchPipeline || rhi != d.dynamicRhi))
+                return fail("the engine's dispatches of the immediate command list do not agree");
+            d.executeAndReset = exec;
+            d.switchPipeline = sw;
+            d.dynamicRhi = rhi;
+            ++d.sites;
+            if (g.endFrame && at >= g.endFrame && at < g.endFrame + kEndFrameSize) ++d.inEndFrame;
+        }
+    }
+    if (d.sites < 2 || !d.inEndFrame) return fail("the engine's dispatch of the immediate command list was not found (two sites, one of them in EndFrame)");
+    if (!game.text.Contains(d.executeAndReset) || !game.text.Contains(d.switchPipeline) || d.executeAndReset == d.switchPipeline ||
+        !game.data.Contains(d.dynamicRhi))
+        return fail("the engine's dispatch of the immediate command list is not as expected");
+    d.found = true;
+    return true;
+}
+
+bool DispatchImmediateList()
+{
+    const DispatchSites& d = g_dispatch;
+    uint8_t* const list = g_immediate.load(std::memory_order_relaxed);
+    if (!d.found || !list || g_immediateState.load(std::memory_order_relaxed) != 1) return false;
+    reinterpret_cast<void (*)(void*, bool)>(d.executeAndReset)(list, false);
+    const void* rhi;
+    memcpy(&rhi, d.dynamicRhi, sizeof rhi);
+    if (rhi) reinterpret_cast<uint8_t (*)(void*, uint8_t)>(d.switchPipeline)(list, 1);  // ERHIPipeline::Graphics
+    return true;
+}
+
+void ImmediateDispatchForTest(uint8_t** executeAndReset, uint8_t** switchPipeline, uint8_t** dynamicRhi, size_t* sites, size_t* inEndFrame)
+{
+    *executeAndReset = g_dispatch.executeAndReset;
+    *switchPipeline = g_dispatch.switchPipeline;
+    *dynamicRhi = g_dispatch.dynamicRhi;
+    *sites = g_dispatch.sites;
+    *inEndFrame = g_dispatch.inEndFrame;
+}
 
 }  // namespace opf

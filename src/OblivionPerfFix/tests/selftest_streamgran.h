@@ -145,11 +145,37 @@ static void StreamGranRun()
         Set(&slice, L"6", 0x04000000u);  // the player's Engine.ini [SystemSettings] 6
         StreamGranBeforeAdd(true);
         Check(async.f == 5.0f && slice.f == 6.0f, "streambudget: a console value and another ini value are left alone");
+        for (int i = 0; i < 40; ++i) StreamGranBeforeAdd(true);
+        unsigned lines = 0;
+        const unsigned left = StreamBudgetLeftAlone(&lines);
+        Check(lines == 2 && left >= 82, "streambudget: a value left alone is said once per variable, then counted");
+        Set(&slice, L"7", 0x04000000u);
+        StreamGranBeforeAdd(true);
+        StreamGranBeforeAdd(true);
+        StreamBudgetLeftAlone(&lines);
+        Check(lines == 3 && slice.f == 7.0f, "streambudget: another value is said once more");
         SetStreamInBudget(7);  // out of range = off
         StreamGranBeforeAdd(true);
-        Check(async.f == 5.0f && slice.f == 6.0f, "streambudget: out-of-range key = off");
+        Check(async.f == 5.0f && slice.f == 7.0f, "streambudget: out-of-range key = off");
         SetStreamInBudget(0);
         StreamBudgetTestSetup(nullptr, nullptr);
+    }
+    // S-161: are the game's own streaming settings in force? One plain line per start when not
+    {
+        SgCvar slice{g_sgVt, 6, 6.0f, 0, 0}, on{g_sgVt, 0, 0.0f, 0, 0}, body{g_sgVt, 0, 0.0f, 0, 0}, pre{g_sgVt, 0, 0.0f, 0, 0};
+        StreamSettingsTestSetup(&slice, &on, &body, &pre);
+        Check(StreamSettingsState() == 2 && slice.sets + on.sets + body.sets + pre.sets == 0,
+              "streaming settings: the engine's 6 ms with no ini behind it = not in force; nothing is set");
+        Check(LogContains("[streambudget] NOTE: the game's own streaming settings are not in force: s.AdaptiveAddToWorld.AddToWorldTimeSliceMax is 6.0 (the game sets 4)") &&
+                  LogContains("p.Chaos.EnableAsyncInitBody 0 (1)") && LogContains("Probably a mod with its own DefaultEngine.ini") &&
+                  LogContains("PipelinedBodyCreation and PipelinedSceneAdd do nothing"),
+              "streaming settings: the line has the values, the probable reason and what it means");
+        SgCvar game{g_sgVt, 4, 4.0f, 0x04000000u, 0}, player{g_sgVt, 6, 6.0f, 0x04000000u, 0};
+        StreamSettingsTestSetup(&game, &on, &body, &pre);
+        Check(StreamSettingsState() == 1, "streaming settings: the game's 4 ms at its ini priority = in force, no line");
+        StreamSettingsTestSetup(&player, nullptr, nullptr, nullptr);
+        Check(StreamSettingsState() == 1, "streaming settings: a value set by an ini or the player = no line");
+        StreamSettingsTestSetup(nullptr, nullptr, nullptr, nullptr);
     }
     StreamGranTestSetup(nullptr, nullptr);
     Check(StreamLoadingModeNow() == -1, "streamgran: StreamLoadingModeNow reads -1 (unknown) without the hook / variables");

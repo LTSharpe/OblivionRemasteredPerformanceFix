@@ -219,7 +219,7 @@ function Get-UE4SSDownload {
 Say 'Oblivion Remastered'
 try {
     $game = Get-OblivionGame
-    Say "  ok    $($game.GameDir) (build $($game.BuildId))"
+    Say "  ok    $($game.GameDir)$(if ($game.BuildId) { " (build $($game.BuildId))" })"
     $saved = Get-OblivionSavedDir
     if ($saved.Exists) { Say "  ok    config and saves: $($saved.Path)" }
     else { $problems.Add('the game has not been started yet: start it once and go through the first-start screens to the main menu') }

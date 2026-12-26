@@ -3,10 +3,12 @@
   Finds Oblivion Remastered on this PC: the Steam install (through Steam's own library list) and the folder where the
   game keeps its config and saves. Dot-source it for the functions, or run it to print what it found.
 
-  Get-OblivionGame      Steam root, library, game folder, Binaries\Win64, exe, Steam build id
+  Get-OblivionGame      Steam root, library, game folder, Binaries\Win64 (Game Pass: Binaries\WinGDK; property Win64 holds either), exe, Steam build id.
+                        Finds the Steam copy first, else the Xbox / Game Pass one (<drive>:\XboxGames\...).
   Get-OblivionSavedDir  ...\My Games\Oblivion Remastered\Saved (Config\Windows, SaveGames), resolved the way the game does
 
-  Overrides (for unusual setups): $env:OBLIVION_GAME_DIR (the folder that contains OblivionRemastered\Binaries),
+  Overrides (for unusual setups): $env:OBLIVION_GAME_DIR (the game folder that contains OblivionRemastered\Binaries, or the Binaries\Win64 /
+  Binaries\WinGDK folder, or the game exe; Steam, GOG and Xbox / Game Pass builds),
   $env:OBLIVION_SAVED_DIR (the Saved folder) and, with OBLIVION_GAME_DIR, $env:OBLIVION_LAUNCH_METHOD (Steam or
   Direct; default: Steam when the folder has steam_api64.dll, else Direct).
 
@@ -43,12 +45,71 @@ function Get-VdfValues([string]$Text, [string]$Key) {
     [regex]::Matches($Text, '"' + [regex]::Escape($Key) + '"\s+"((?:[^"\\]|\\.)*)"') | ForEach-Object { $_.Groups[1].Value -replace '\\\\', '\' }
 }
 
+$script:OblivionExeNames = [ordered]@{ Win64 = 'OblivionRemastered-Win64-Shipping.exe'; WinGDK = 'OblivionRemastered-WinGDK-Shipping.exe' }
+
+<# The game's process names (no .exe) of both builds: Steam / GOG (Win64) and Xbox / PC Game Pass (WinGDK). For "is the game
+   running" checks that must not care which build this PC has. #>
+function Get-OblivionProcessNames { @($script:OblivionExeNames.Values | ForEach-Object { $_ -replace '\.exe$', '' }) }
+
+<# Finds the game's binaries from whatever a person points at: the game folder (Steam: ...\steamapps\common\Oblivion Remastered;
+   Game Pass: ...\XboxGames\The Elder Scrolls IV- Oblivion Remastered, with or without \Content), its OblivionRemastered folder,
+   the Binaries folder, the Win64 or WinGDK folder, or the game exe itself. Win64 (exe OblivionRemastered-Win64-Shipping.exe)
+   is tried before WinGDK (OblivionRemastered-WinGDK-Shipping.exe) at every level. Returns $null if no exe is there; else
+   GameDir (the folder that contains OblivionRemastered\Binaries), Bin (the folder with the exe and the DLLs), Exe, ExeName,
+   ProcessName and Layout (Win64 or WinGDK). #>
+function Resolve-OblivionBinaries([string]$Path) {
+    if (-not $Path) { return $null }
+    $p = $Path.Trim().Trim('"').TrimEnd('\', '/')
+    if (-not $p) { return $null }
+    if (Test-Path -LiteralPath $p -PathType Leaf) { $p = Split-Path $p }   # the exe itself: its folder
+    foreach ($rel in '', '{L}', 'Binaries\{L}', 'OblivionRemastered\Binaries\{L}', 'Content\OblivionRemastered\Binaries\{L}') {
+        foreach ($layout in $script:OblivionExeNames.Keys) {
+            $dir = if ($rel) { Join-Path $p ($rel -replace '\{L\}', $layout) } else { $p }
+            $exe = Join-Path $dir $script:OblivionExeNames[$layout]
+            if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { continue }
+            $gameDir = if ($rel -eq '') { $dir } else { $p }
+            # the folder that contains OblivionRemastered\Binaries: when the path was the Binaries side, go up to it
+            $parent = Split-Path $dir
+            if ((Split-Path $dir -Leaf) -ieq $layout -and (Split-Path $parent -Leaf) -ieq 'Binaries' -and (Split-Path (Split-Path $parent) -Leaf) -ieq 'OblivionRemastered') {
+                $gameDir = Split-Path (Split-Path $parent)
+            }
+            return [pscustomobject]@{ GameDir = $gameDir; Bin = $dir; Exe = $exe; ExeName = $script:OblivionExeNames[$layout]
+                ProcessName = ($script:OblivionExeNames[$layout] -replace '\.exe$', ''); Layout = $layout }
+        }
+    }
+    $null
+}
+
+<# The Xbox / PC Game Pass install: <drive>:\XboxGames\The Elder Scrolls IV- Oblivion Remastered (the Xbox app's own spelling;
+   older notes say " - ") on every fixed drive; the game's files are in its Content folder. $null if there is none. #>
+function Find-GamePassOblivion {
+    try {
+        foreach ($dr in [IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady }) {
+            foreach ($gn in 'The Elder Scrolls IV- Oblivion Remastered', 'The Elder Scrolls IV - Oblivion Remastered') {
+                $r = Resolve-OblivionBinaries (Join-Path $dr.RootDirectory.FullName "XboxGames\$gn")
+                if ($r) { return $r }
+            }
+        }
+    } catch { }
+    $null
+}
+
+function New-OblivionGameInfo($r, [string]$Source, [string]$Launch, $SteamDll, $SteamRoot, $Library, $BuildId) {
+    [pscustomobject]@{ Source = $Source; LaunchMethod = $Launch; SteamDll = $SteamDll
+        SteamRoot = $SteamRoot; Library = $Library; GameDir = $r.GameDir
+        Win64 = $r.Bin; Exe = $r.Exe; BuildId = $BuildId
+        Layout = $r.Layout; ExeName = $r.ExeName; ProcessName = $r.ProcessName }
+}
+
 function Get-OblivionGame {
-    $bin = 'OblivionRemastered\Binaries\Win64'
-    $exeName = 'OblivionRemastered-Win64-Shipping.exe'
     if ($env:OBLIVION_GAME_DIR) {
-        $exe = Join-Path $env:OBLIVION_GAME_DIR "$bin\$exeName"
-        if (-not (Test-Path -LiteralPath $exe)) { throw "OBLIVION_GAME_DIR is set, but $exe does not exist" }
+        $r = Resolve-OblivionBinaries $env:OBLIVION_GAME_DIR
+        if (-not $r) {
+            throw ("OBLIVION_GAME_DIR is set to '$env:OBLIVION_GAME_DIR', but the game was not found there: no $($script:OblivionExeNames.Win64) and no $($script:OblivionExeNames.WinGDK). " +
+                   "Set it to the game folder (Steam: ...\steamapps\common\Oblivion Remastered; Xbox / Game Pass: ...\XboxGames\The Elder Scrolls IV- Oblivion Remastered\Content), " +
+                   "or to the Binaries\Win64 / Binaries\WinGDK folder, or to the game exe.")
+        }
+        $exe = $r.Exe
         $steamDll = @(
             (Join-Path $env:OBLIVION_GAME_DIR 'steam_api64.dll'),
             (Join-Path $env:OBLIVION_GAME_DIR 'steam_api.dll'),
@@ -56,7 +117,7 @@ function Get-OblivionGame {
             (Join-Path (Split-Path $exe) 'steam_api.dll')
         ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
         if (-not $steamDll) {   # where the Steam build keeps it: Engine\Binaries\ThirdParty\Steamworks\Steamv153\Win64 (2026-10)
-            $steamDll = Get-ChildItem -Path (Join-Path $env:OBLIVION_GAME_DIR 'Engine\Binaries\ThirdParty\Steamworks\*\Win64\steam_api64.dll') `
+            $steamDll = Get-ChildItem -Path (Join-Path $r.GameDir 'Engine\Binaries\ThirdParty\Steamworks\*\Win64\steam_api64.dll') `
                 -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
         }
         # OBLIVION_LAUNCH_METHOD picks the launch for this folder: a copy that has steam_api64.dll but is not the one Steam
@@ -67,33 +128,35 @@ function Get-OblivionGame {
                 'Direct' { 'Direct' }
                 default  { throw "OBLIVION_LAUNCH_METHOD must be Steam or Direct, not '$env:OBLIVION_LAUNCH_METHOD'" }
             }
-        } elseif ($steamDll) { 'Steam' } else { 'Direct' }
-        return [pscustomobject]@{ Source = 'OBLIVION_GAME_DIR'; LaunchMethod = $launch; SteamDll = $steamDll
-            SteamRoot = Get-SteamRoot; Library = $null; GameDir = $env:OBLIVION_GAME_DIR
-            Win64 = Split-Path $exe; Exe = $exe; BuildId = $null }
+        } elseif ($steamDll -and $r.Layout -eq 'Win64') { 'Steam' } else { 'Direct' }
+        return New-OblivionGameInfo $r 'OBLIVION_GAME_DIR' $launch $steamDll (Get-SteamRoot) $null $null
     }
     if ($env:OBLIVION_LAUNCH_METHOD) { Write-Warning 'OBLIVION_LAUNCH_METHOD is set but OBLIVION_GAME_DIR is not: it is ignored (the Steam install is used).' }
     $steam = Get-SteamRoot
-    if (-not $steam) { throw 'Steam not found (no Valve\Steam registry key). Set $env:OBLIVION_GAME_DIR to the game folder.' }
     $libs = New-Object System.Collections.Generic.List[string]
-    $libs.Add($steam)
-    $vdf = Join-Path $steam 'steamapps\libraryfolders.vdf'
-    if (Test-Path -LiteralPath $vdf) {
-        foreach ($p in Get-VdfValues (Get-Content -LiteralPath $vdf -Raw) 'path') { if (-not $libs.Contains($p)) { $libs.Add($p) } }
+    if ($steam) {
+        $libs.Add($steam)
+        $vdf = Join-Path $steam 'steamapps\libraryfolders.vdf'
+        if (Test-Path -LiteralPath $vdf) {
+            foreach ($p in Get-VdfValues (Get-Content -LiteralPath $vdf -Raw) 'path') { if (-not $libs.Contains($p)) { $libs.Add($p) } }
+        }
+        foreach ($lib in $libs) {
+            $acf = Join-Path $lib "steamapps\appmanifest_$script:OblivionAppId.acf"
+            if (-not (Test-Path -LiteralPath $acf)) { continue }
+            $text = Get-Content -LiteralPath $acf -Raw
+            $installDir = @(Get-VdfValues $text 'installdir')[0]
+            if (-not $installDir) { continue }
+            $gameDir = Join-Path $lib "steamapps\common\$installDir"
+            $r = Resolve-OblivionBinaries $gameDir
+            if (-not $r) { continue }
+            return New-OblivionGameInfo $r 'Steam' 'Steam' $null $steam $lib @(Get-VdfValues $text 'buildid')[0]
+        }
     }
-    foreach ($lib in $libs) {
-        $acf = Join-Path $lib "steamapps\appmanifest_$script:OblivionAppId.acf"
-        if (-not (Test-Path -LiteralPath $acf)) { continue }
-        $text = Get-Content -LiteralPath $acf -Raw
-        $installDir = @(Get-VdfValues $text 'installdir')[0]
-        if (-not $installDir) { continue }
-        $gameDir = Join-Path $lib "steamapps\common\$installDir"
-        $exe = Join-Path $gameDir "$bin\$exeName"
-        if (-not (Test-Path -LiteralPath $exe)) { continue }
-        return [pscustomobject]@{ Source = 'Steam'; LaunchMethod = 'Steam'; SteamRoot = $steam; Library = $lib; GameDir = $gameDir
-            Win64 = Split-Path $exe; Exe = $exe; BuildId = @(Get-VdfValues $text 'buildid')[0] }
-    }
-    throw "Oblivion Remastered (Steam app $script:OblivionAppId) not found in the Steam libraries: $($libs -join '; '). Set `$env:OBLIVION_GAME_DIR."
+    # No Steam copy: the Xbox / PC Game Pass install (started directly, not through Steam)
+    $gp = Find-GamePassOblivion
+    if ($gp) { return New-OblivionGameInfo $gp 'GamePass' 'Direct' $null $steam $null $null }
+    if (-not $steam) { throw 'Neither Steam (no Valve\Steam registry key) nor an Xbox / Game Pass install (<drive>:\XboxGames\The Elder Scrolls IV- Oblivion Remastered) was found. Set $env:OBLIVION_GAME_DIR to the game folder.' }
+    throw "Oblivion Remastered (Steam app $script:OblivionAppId) not found in the Steam libraries: $($libs -join '; '), and no Game Pass install under <drive>:\XboxGames. Set `$env:OBLIVION_GAME_DIR."
 }
 
 <# The folder for the benchmark's runtime files: the command and log files shared with the in-game mod, the run status,
@@ -125,7 +188,7 @@ function Get-OblivionSavedDir {
         if (-not ($candidates | Where-Object { $_.Path -eq $p })) { $candidates.Add([pscustomobject]@{ Path = $p; Rule = 'Documents known folder (fallback)' }) }
     }
     # The first candidate that has the game's config; else the first one (a game that never ran creates it there).
-    $pick = $candidates | Where-Object { Test-Path -LiteralPath (Join-Path $_.Path 'Config\Windows') } | Select-Object -First 1
+    $pick = $candidates | Where-Object { (Test-Path -LiteralPath (Join-Path $_.Path 'Config\Windows')) -or (Test-Path -LiteralPath (Join-Path $_.Path 'Config\WinGDK')) } | Select-Object -First 1
     if (-not $pick) { $pick = $candidates[0] }
     [pscustomobject]@{ Path = $pick.Path; Rule = $pick.Rule; Exists = (Test-Path -LiteralPath $pick.Path)
         Others = @($candidates | Where-Object { $_.Path -ne $pick.Path -and (Test-Path -LiteralPath $_.Path) } | ForEach-Object { $_.Path }) }
@@ -161,7 +224,7 @@ function Get-PathScrubs {
     }
     try {
         $g = Get-OblivionGame 3>$null
-        Add-Root $g.GameDir '<game folder>'; Add-Root $g.Win64 '<game folder>\OblivionRemastered\Binaries\Win64'
+        Add-Root $g.GameDir '<game folder>'; Add-Root $g.Win64 "<game folder>\OblivionRemastered\Binaries\$(if ($g.Layout) { $g.Layout } else { 'Win64' })"
         Add-Root $g.Library '<steam library>'; Add-Root $g.SteamRoot '<steam>'
     } catch { }
     if ($env:OBLIVION_GAME_DIR) { Add-Root $env:OBLIVION_GAME_DIR '<game folder>' }

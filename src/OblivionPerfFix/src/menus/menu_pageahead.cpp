@@ -129,7 +129,7 @@ struct BindStash {
     void* e[kMaxBinds] = {};
 };
 // ---- MapPageAhead: the fresh-image check and the verify signature walk the page's widget tree
-constexpr int kMaxTree = 4096;
+constexpr int kMaxTree = 8192;  // the inventory page has more than 4096 objects (hidden run "tabs", 2026-12-24)
 
 struct NameId {
     uint32_t index = 0, number = 0;
@@ -253,7 +253,13 @@ struct State {
 State g;
 std::atomic<int> g_mode{0}, g_capMb{32}, g_idle{0}, g_tabs{0}, g_slate{0};
 std::atomic<int> g_mapMode{0}, g_mapIdle{1};  // MapPageAhead, MapPageAheadIdle
-int ModeOf(int k) { return (k == kMap ? g_mapMode : g_mode).load(std::memory_order_relaxed); }
+std::atomic<int> g_charMode{0};  // CharPageAhead (namespace ch, char_page_ahead.h): with it on, the character kind is its own
+std::atomic<int> g_tabMode{0};   // TabPageAhead (namespace tp, tab_page_ahead.h)
+int ModeOf(int k)
+{
+    if (k == kStats && g_charMode.load(std::memory_order_relaxed) != 0) return 0;
+    return (k == kMap ? g_mapMode : g_mode).load(std::memory_order_relaxed);
+}
 // The class fingerprints (shell, page) of the stock game this key may make the map page ahead for (allow-list: a UI mod
 // that replaces either Blueprint changes its fingerprint, and the map is then made as stock with one log line). Filled
 // from verify runs (MapPageAhead=2 logs both values at a stock map open); mode 2 / 3 (lab) allow any fingerprint and
@@ -273,6 +279,10 @@ uint32_t g_testFade = 0;
 bool g_testOn = false;
 void* (*g_testMake)(int kind) = nullptr;
 int g_testDepth = -1;  // -1 = the real shell take depth
+const void* g_testDead = nullptr;  // self-test: this object is gone (Live)
+int g_testUnrooted = 0;            // self-test: root flags taken off
+const void* g_testNeverRoot = nullptr;  // self-test: an object of the game whose root flag is not ours to touch
+bool g_testRootTouched = false;    // it was
 void* g_testWorld = nullptr;  // WorldNow under the self-test
 bool g_testPrebuildHeld = false;
 int g_testGameUp = -1;        // self-test: MapMarkerGameUp()
@@ -348,7 +358,7 @@ Weak WeakOf(void* obj)
 }
 bool Live(const Weak& w)
 {
-    if (g_testOn) return w.obj != nullptr;
+    if (g_testOn) return w.obj && w.obj != g_testDead;
     uint8_t* const it = ItemAt(w.index);
     int32_t s = 0, f = 0;
     return w.obj && it && Ptr(it, 0) == w.obj && Rd(it + 0x10, &s) && s == w.serial && Rd(it + kItemFlags, &f) &&
@@ -366,7 +376,7 @@ bool LiveArg(Weak& w)
 }
 bool SetRoot(const Weak& w, bool on)
 {
-    if (g_testOn) return true;
+    if (g_testOn) return g_testRootTouched |= w.obj && w.obj == g_testNeverRoot, g_testUnrooted += !on, true;
     uint8_t* const it = ItemAt(w.index);
     if (!it || Ptr(it, 0) != w.obj) return false;
     volatile long* const f = reinterpret_cast<volatile long*>(it + kItemFlags);
@@ -580,13 +590,15 @@ uint64_t ClassPrint(const uint8_t* cls)
     return h;
 }
 
-// per-class offsets of the four tree properties and the class's fingerprint (GT only; 128 classes, then uncached)
+// per-class offsets of the four tree properties and the class's fingerprint (GT only; 512 classes, then uncached: the map page has
+// 56, the Character, Inventory and Magic pages have their own)
 struct ClsInfo {
     const uint8_t* cls = nullptr;
     int tree = -1, root = -1, slots = -1, content = -1;
     uint64_t print = 0;
 };
-ClsInfo g_clsCache[128];
+constexpr int kClsCache = 512;
+ClsInfo g_clsCache[kClsCache];
 int g_clsN = 0;
 ClsInfo g_clsTmp;
 const ClsInfo& InfoOf(const uint8_t* cls)
@@ -598,7 +610,7 @@ const ClsInfo& InfoOf(const uint8_t* cls)
     c.tree = PropOffset(cls, g.nTree), c.root = PropOffset(cls, g.nRoot), c.slots = PropOffset(cls, g.nSlots);
     c.content = PropOffset(cls, g.nContent);
     c.print = ClassPrint(cls);
-    if (g_clsN < 128) return g_clsCache[g_clsN++] = c;
+    if (g_clsN < kClsCache) return g_clsCache[g_clsN++] = c;
     return g_clsTmp = c;
 }
 
@@ -613,16 +625,19 @@ struct ImgSeg {
     uint32_t bytes;
 };
 constexpr int kMaxSeg = 2 * kMaxTree;
-ImgSeg g_seg[kMaxSeg];
-int g_nSeg = 0;
-bool g_segOn = false, g_segFull = false;
-const void* g_segPage = nullptr;  // whose record it is
-int g_segTree = 0;
-void AddSeg(const void* p, size_t bytes)
+struct ImgRec {
+    ImgSeg seg[kMaxSeg];
+    int n = 0, tree = 0;
+    bool full = false;
+    const void* page = nullptr;  // whose record it is
+};
+ImgRec g_mapImg, g_charImg;  // one per page that may be held at the same time (the map's, CharPageAhead's)
+ImgRec* g_segInto = nullptr;  // the record ImageOf's walk fills (nullptr: no record)
+void AddSeg(ImgRec& r, const void* p, size_t bytes)
 {
     if (!p || bytes < 8) return;
-    if (g_nSeg >= kMaxSeg) g_segFull = true;
-    else g_seg[g_nSeg++] = {static_cast<const uint8_t*>(p), static_cast<uint32_t>(bytes)};
+    if (r.n >= kMaxSeg) r.full = true;
+    else r.seg[r.n++] = {static_cast<const uint8_t*>(p), static_cast<uint32_t>(bytes)};
 }
 bool g_treeCut = false;  // the last CollectTree stopped at a cap (objects, stack, slots): its image / fingerprint is partial
 int CollectTree(void* root, void** out, int max)
@@ -659,7 +674,7 @@ int CollectTree(void* root, void** out, int max)
                 g_treeCut = g_treeCut || num > 4096;
                 continue;
             }
-            if (g_segOn) AddSeg(data, static_cast<size_t>(num) * 8);
+            if (g_segInto) AddSeg(*g_segInto, data, static_cast<size_t>(num) * 8);
             // slots in order: push their contents in reverse so the first slot's subtree comes first
             const int first = n;
             for (int i = 0; i < num && n < max; ++i) out[n++] = Ptr(data, static_cast<size_t>(i) * 8);
@@ -682,15 +697,15 @@ int CollectTree(void* root, void** out, int max)
 // one multiply after the other). Now the walk is made once, when the image is taken, and the check hashes the noted memory, four words side
 // by side. It answers at least what the second walk answered: every pointer the walk follows (the widget tree, its root, a panel's slots,
 // a slot's content) and every class pointer lies in the hashed memory, so with an equal hash a new walk gives the same objects.
-bool SegHash(uint64_t* out)
+bool SegHashOf(const ImgSeg* seg, int count, uint64_t* out)
 {
     constexpr uint64_t kA = 0xC2B2AE3D27D4EB4Full, kB = 0x9E3779B185EBCA87ull;
     uint64_t a = 1, b = 2, c = 3, d = 4;
     __try {
-        for (int i = 0; i < g_nSeg; ++i) {
-            if (i + 6 < g_nSeg) _mm_prefetch(reinterpret_cast<const char*>(g_seg[i + 6].p), _MM_HINT_T0);
-            const auto* w = reinterpret_cast<const uint64_t*>(g_seg[i].p);
-            uint32_t n = g_seg[i].bytes / 8;
+        for (int i = 0; i < count; ++i) {
+            if (i + 6 < count) _mm_prefetch(reinterpret_cast<const char*>(seg[i + 6].p), _MM_HINT_T0);
+            const auto* w = reinterpret_cast<const uint64_t*>(seg[i].p);
+            uint32_t n = seg[i].bytes / 8;
             a = (a ^ n) * kB;
             for (; n >= 4; n -= 4, w += 4) {
                 a = _rotl64(a + w[0] * kA, 31) * kB;
@@ -707,35 +722,37 @@ bool SegHash(uint64_t* out)
     *out = Mix(Mix(Mix(Mix(0x243F6A8885A308D3ull, a), b), c), d);
     return true;
 }
+bool SegHash(const ImgRec& r, uint64_t* out) { return SegHashOf(r.seg, r.n, out); }
 uint64_t (*g_testImage)(void* page, int* n) = nullptr;
-uint64_t ImageOf(void* page, int* nOut)
+uint64_t ImageOf(void* page, int* nOut, ImgRec& r = g_mapImg)
 {
     if (g_testImage) return g_testImage(page, nOut);
-    g_nSeg = 0, g_segOn = true, g_segFull = false, g_segPage = nullptr;
+    r.n = 0, r.full = false, r.page = nullptr;
+    g_segInto = &r;
     const int n = CollectTree(page, g_tree, kMaxTree);
-    g_segOn = false;
+    g_segInto = nullptr;
     *nOut = n;
     for (int i = 0; i < n; ++i) {
         const uint8_t* const o = static_cast<const uint8_t*>(g_tree[i]);
         int32_t size = 0;
         Rd(Ptr(o, kObjClass) + kStructSize, &size);
-        AddSeg(o ? o + kObjClass : nullptr, size < 0x30 || size > 0x10000 ? 8 : static_cast<size_t>(size) - kObjClass);
+        AddSeg(r, o ? o + kObjClass : nullptr, size < 0x30 || size > 0x10000 ? 8 : static_cast<size_t>(size) - kObjClass);
     }
-    g_treeCut = g_treeCut || g_segFull;
+    g_treeCut = g_treeCut || r.full;
     uint64_t h = 0;
-    if (g_treeCut || !SegHash(&h)) return 0;  // no record: no hand-out
-    g_segPage = page, g_segTree = n;
+    if (g_treeCut || !SegHash(r, &h)) return 0;  // no record: no hand-out
+    r.page = page, r.tree = n;
     return h;
 }
-// Is the page still as its image was taken? (the newest image taken is the held map spare's: at its build or its Slate's)
-bool ImageSame(void* page, uint64_t image, int treeN)
+// Is the page still as its image was taken? (the newest image in a record is its owner's held spare's: at its build or its Slate's)
+bool ImageSame(void* page, uint64_t image, int treeN, const ImgRec& r = g_mapImg)
 {
     if (g_testImage) {
         int n = 0;
         return g_testImage(page, &n) == image && n == treeN && !g_treeCut;
     }
     uint64_t h = 0;
-    return page && page == g_segPage && treeN == g_segTree && SegHash(&h) && h == image;
+    return page && page == r.page && treeN == r.tree && SegHash(r, &h) && h == image;
 }
 
 // The page fingerprint for the allow-list: every tree object's class fingerprint, in tree order (a mod replacing a nested
@@ -801,6 +818,11 @@ constexpr char kResetBytes[] =
     "48 8B 8B ?? ?? 00 00 48 8B 01 FF 90 ?? ?? 00 00 48 8B 8B ?? ?? 00 00 B2 01 48 8B 01 FF 90 ?? ?? 00 00 48 C7 83 ?? ?? 00 00 00 00 00 00";
 constexpr size_t kSite1 = 6, kSite2 = 18;  // the two FF 90 calls in kTailBytes
 constexpr int kMaxRoots = 256, kMaxRec = 8192, kMaxRel = 512, kRelPerFrame = 24;
+// a dropped tab page's Slate comes back in an open menu: at most this long per frame (one subtree at least), and not in a frame whose edge just
+// made something of 1 ms or more (another page was asked for: its make falls in the same picture), for 10 frames at the longest
+constexpr double kRelMs = 2.0;
+constexpr uint64_t kRelEdgeUs = 1000;
+constexpr int kRelHoldFrames = 10;
 // classes whose subtrees are not built ahead (any class in a widget's chain with one of these names)
 constexpr const wchar_t* kDeny[] = {L"CommonActivatableWidget", L"CommonActionWidget", L"CommonLazyImage", L"CommonLazyWidget",
                                     L"CommonLoadGuard",         L"CommonVideoPlayer",  L"CommonBoundActionBar", L"RetainerBox",
@@ -850,12 +872,24 @@ struct Root {
     int rec0 = 0, rec1 = 0;  // its held calls: rec[rec0, rec1)
     int node = 0;            // index in the selection walk (lab log)
     bool done = false;
+    uint64_t image = 0;      // a guarded set: its subtree's memory right after the build (0: not known), noted in seg[seg0, seg1)
+    int seg0 = 0, seg1 = 0;
 };
 struct Rec {
     void* w;
     uint8_t what;  // 0 SynchronizeProperties, 1 OnWidgetRebuilt
     bool stashed;  // (OnWidgetRebuilt records) the widget's MyWidget / MyGCWidget set aside in pair, zero in the widget
     uint8_t pair[32];
+    Weak wk;  // a kept page's widget: is it still there? (RecLive)
+};
+constexpr int kHash = 2 * kMaxTree;  // node -> index (open addressing; a power of two)
+struct Cnt {  // per set: what the stats line of its key shows
+    uint64_t builds = 0, roots = 0, recs = 0, replays = 0, adopted = 0, notAdopted = 0, released = 0, armedLost = 0, earlyTakes = 0, changed = 0;
+    uint64_t earlyAdds = 0, partAdds = 0;  // see NoteAdded
+    uint64_t gone = 0;                     // widgets of a kept page that went while its Slate waited (RecLive)
+    double relMs = 0, relWorstMs = 0;      // a frame's give-backs of dropped pages: the last, the longest
+    double lastMb = 0, lastMs = 0, lastReplayMs = 0, replayMsOpen = 0;
+    int lastRoots = 0, lastWidgets = 0, lastRecs = 0;
 };
 struct Held {
     void* page = nullptr;
@@ -866,9 +900,27 @@ struct Held {
     bool armed = false;  // handed out: replay at each root's take
     int armedFrames = 0;
     int widgets = 0;  // nodes covered by the roots
+    // not cleared by ResetHeld: the set's counters, its page's image record (nullptr: the map's), and the last selection walk
+    // (widgets in pre-order with their parent, the clean flags, node -> index, and after a build the held root of each widget;
+    // BeforeTake reads it for as long as the set is held, so each set has its own)
+    Cnt c;
+    ImgRec* img = nullptr;
+    bool guard = false;  // see NoteRoot
+    bool kept = false;   // the page is the game's own and lives on after its Slate went (the container's menu): see OldSlate
+    bool added = false;  // a widget was added below a held root while nothing was handed out (AddedTo)
+    int replay = -1;     // the held call that is being made now (index in rec), -1: none
+    ImgSeg seg[kMaxSeg];
+    int nSeg = 0;
+    void* node[kMaxTree];
+    int parent[kMaxTree];
+    int hashIx[kHash];
+    bool clean[kMaxTree];
+    int rootOf[kMaxTree];
+    int nNode = 0;
 };
 struct Rel {  // a root waiting for its release (and, with page set, the page to un-root once its last root went)
     Root r;
+    int set = 0;  // whose counters its release belongs to
     Weak page;
     bool unroot = false;
 };
@@ -879,6 +931,7 @@ struct St {
     int myOff = -1;  // UWidget::MyWidget (TWeakPtr, then MyGCWidget: 32 bytes), from GetCachedWidget
     TakeFn take = nullptr;
     bool found = false, patched = false, stopped = false;
+    bool contStopped = false;  // the container's set alone: what it meets says nothing about a fresh page
     // the build
     bool recording = false;
     bool overflow = false;
@@ -888,33 +941,56 @@ struct St {
     double est[4] = {0, 0, 0, 0};
     int estAt = 0;
     // stats
-    uint64_t builds = 0, idleBuilds = 0, roots = 0, recs = 0, replays = 0, adopted = 0, notAdopted = 0, released = 0, refused = 0,
-             skips = 0, armedLost = 0, earlyTakes = 0, stillSlate = 0, leaked = 0, restoreClash = 0;
-    double lastMb = 0;
-    double lastMs = 0, lastReplayMs = 0, replayMsOpen = 0;
-    int lastRoots = 0, lastWidgets = 0, lastRecs = 0;
+    uint64_t idleBuilds = 0, refused = 0, skips = 0, stillSlate = 0, leaked = 0, restoreClash = 0;  // the rest: Cnt, per set
     const char* lastSkip = "";
 };
-Held h;
+// Three sets: the map page's spare, the Inventory or Magic page that waits for its page change (worker invslate 2026-12-25;
+// TabPageSlateAhead, tab_page_slate.h), and the container's menu between two openings (worker contahead 2026-12-25;
+// ContainerSlateAhead, container_ahead.h). Each has its own roots, held calls and walk; all can be held at the same time (a map
+// spare keeps its Slate until the map opens). Everything below works on the set hp points at: the map's unless a caller chose
+// another with Use; the take callbacks and the frame end go through every set. One game thread, so no lock.
+constexpr int kSetMap = 0, kSetTab = 1, kSetCont = 2, kSets = 3;
+Held hs[kSets];
+Held* hp = &hs[kSetMap];
+struct Use {
+    Held* const was;
+    explicit Use(int set) : was(hp) { hp = &hs[set]; }
+    ~Use() { hp = was; }
+    Use(const Use&) = delete;
+};
+int SetNow() { return static_cast<int>(hp - hs); }
 St s;
-void ResetHeld() { h.page = nullptr, h.n = 0, h.nRec = 0, h.armed = false, h.armedFrames = 0, h.widgets = 0; }  // no 140 KB temporary
+void ResetHeld() { hp->page = nullptr, hp->n = 0, hp->nRec = 0, hp->armed = false, hp->armedFrames = 0, hp->widgets = 0, hp->nSeg = 0, hp->replay = -1, hp->added = false; }  // no 140 KB temporary
 Rel rel[kMaxRel];
 int nRel = 0;
-std::atomic<int> mode{0};
+std::atomic<int> mode{0};     // MapPageSlateAhead
+std::atomic<int> tabMode{0};  // TabPageSlateAhead: 0 off, 1 the audited classes, 2 (lab) the deny list alone, each class logged
+std::atomic<int> contMode{0};  // ContainerSlateAhead's drawing objects: 0 off, 1 the audited classes
+int ModeNow() { return (hp == &hs[kSetCont] ? contMode : hp == &hs[kSetTab] ? tabMode : mode).load(std::memory_order_relaxed); }
+// this set's switch-off for the session, and its names in the log
+bool Stopped() { return s.stopped || (SetNow() == kSetCont && s.contStopped); }
+void SetOff() { (SetNow() == kSetCont ? s.contStopped : s.stopped) = true; }
+const char* MomentName() { return SetNow() == kSetCont ? "container open" : SetNow() == kSetTab ? "page change" : "map open"; }
+const char* KeyName() { return SetNow() == kSetCont ? "ContainerSlateAhead's drawing objects" : SetNow() == kSetTab ? "MapPageSlateAhead and TabPageSlateAhead (met at a waiting tab page)" : "MapPageSlateAhead"; }
 // self-test seams
 int (*testChildren)(void* w, void** out, int max) = nullptr;
 bool (*testDenied)(void* w) = nullptr;
 void (*testTake)(void* root) = nullptr;     // records the root subtree's tail calls through the thunks
 void (*testRelease)(void* root) = nullptr;  // the release of one root (counted)
 bool testHasSlate = false;
+const void* testOldSlate = nullptr;      // the one widget whose Slate of the last opening is still alive
+void* (*testParent)(void* w) = nullptr;  // the panel a widget hangs in
+double testRelMs = 0;                    // what the release of one root takes
+uint64_t testEdgeUs = 0;                 // what the edge before this frame end took
 
 void VCall(void* w, int off) { reinterpret_cast<VFn>((*reinterpret_cast<void***>(w))[off / 8])(w); }
 // the tail's thunks: record while our build runs on the game thread, else the virtual call the tail makes
 void Record(void* w, uint8_t what)
 {
-    if (h.nRec < kMaxRec) {
-        Rec& r = h.rec[h.nRec++];
+    if (hp->nRec < kMaxRec) {
+        Rec& r = hp->rec[hp->nRec++];
         r.w = w, r.what = what, r.stashed = false;
+        r.wk = !hp->kept ? Weak{} : g_testOn ? Weak{w, 0, 0} : WeakOf(w);
     } else {
         s.overflow = true;
     }
@@ -932,9 +1008,19 @@ void Stash(Rec& r)
     memset(at, 0, 32);
     r.stashed = true;
 }
+// The map's and the tab page's pages are spares of ours, which nobody can take a child from. The kept page is the game's live object: something may
+// remove a widget from it while its Slate waits, and garbage collection then frees that widget, though the subtree's root lives. Such a widget is
+// never read or written again (its set-aside weak references are lost with it: a few bytes).
+bool LiveSl(const Weak& w);
+bool RecLive(const Rec& r) { return !hp->kept || !r.wk.obj || LiveSl(r.wk); }  // no wk: Build refuses the set in the frame it was made
 void Restore(Rec& r)
 {
     if (!r.stashed) return;
+    if (!RecLive(r)) {
+        r.stashed = false;
+        if (hp->c.gone++ < 3) Log("[pageahead] %s: a widget of a held part is gone: nothing is written to it", KeyName());
+        return;
+    }
     uint8_t* const at = static_cast<uint8_t*>(r.w) + s.myOff;
     for (int i = 0; i < 32; ++i)
         if (at[i]) {  // something gave the widget other Slate meanwhile: keep it, leave ours aside (counted, an error)
@@ -945,19 +1031,25 @@ void Restore(Rec& r)
     r.stashed = false;
 }
 DWORD recThread = 0;
+// the call the tail makes (what: 0 SynchronizeProperties, 1 OnWidgetRebuilt)
+void Call(void* w, int what)
+{
+    const int off = what ? s.vtRebuilt : s.vtSync;
+    VCall(w, off);
+}
 void SyncThunk(void* w)
 {
     if (s.recording && GetCurrentThreadId() == recThread) return Record(w, 0);
-    VCall(w, s.vtSync);
+    Call(w, 0);
 }
 void RebuiltThunk(void* w)
 {
     if (s.recording && GetCurrentThreadId() == recThread) {
         Record(w, 1);
-        if (!s.overflow) Stash(h.rec[h.nRec - 1]);
+        if (!s.overflow) Stash(hp->rec[hp->nRec - 1]);
         return;
     }
-    VCall(w, s.vtRebuilt);
+    Call(w, 1);
 }
 
 // discovery on the (mapped) exe; nullptr or why not
@@ -1066,7 +1158,7 @@ AllowMemo allowMemo[128];
 int nAllowMemo = 0;
 bool Allowed(void* w)
 {
-    if (testDenied || mode.load(std::memory_order_relaxed) >= 2) return true;
+    if (testDenied || ModeNow() >= 2) return true;
     const void* const cls = Ptr(w, kObjClass);
     for (int i = 0; i < nAllowMemo; ++i)
         if (allowMemo[i].cls == cls) return allowMemo[i].ok;
@@ -1121,41 +1213,35 @@ int Children(void* w, void** out, int max)
     return n;
 }
 // the selection walk: widgets in pre-order with their parent; a subtree is clean when no widget in it is denied; the
-// roots are the clean subtrees whose parent is not clean (the page itself never: it is taken at the open as stock)
-void* node[kMaxTree];
-int parent[kMaxTree];
-constexpr int kHash = 2 * kMaxTree;  // node -> index (open addressing; a power of two)
-int hashIx[kHash];
+// roots are the clean subtrees whose parent is not clean (the page itself never: it is taken at the open as stock).
+// The walk's arrays are the current set's (Held).
 uint32_t HashOf(const void* p)
 {
     const uint64_t v = reinterpret_cast<uint64_t>(p) >> 3;
     return static_cast<uint32_t>((v * 0x9E3779B97F4A7C15ull) >> 40) & (kHash - 1);
 }
-bool clean[kMaxTree];
-int rootOf[kMaxTree];  // after a build: the held root each walked widget belongs to (-1: none)
-int nNode = 0;
 bool walkCut = false;
 int Walk(void* page)
 {
     walkCut = false;
     int stack[512], sp = 0;
-    nNode = 0;
-    node[nNode] = page, parent[nNode] = -1, ++nNode;
+    hp->nNode = 0;
+    hp->node[hp->nNode] = page, hp->parent[hp->nNode] = -1, ++hp->nNode;
     stack[sp++] = 0;
     void* ch[256];
     while (sp > 0) {
         const int i = stack[--sp];
-        const int n = Children(node[i], ch, 256);
+        const int n = Children(hp->node[i], ch, 256);
         if (n >= 256) walkCut = true;
-        const int first = nNode;
+        const int first = hp->nNode;
         for (int k = 0; k < n; ++k) {
-            if (nNode >= kMaxTree) {
+            if (hp->nNode >= kMaxTree) {
                 walkCut = true;
                 break;
             }
-            node[nNode] = ch[k], parent[nNode] = i, ++nNode;
+            hp->node[hp->nNode] = ch[k], hp->parent[hp->nNode] = i, ++hp->nNode;
         }
-        for (int k = nNode - 1; k >= first; --k) {  // first child's subtree first: pre-order
+        for (int k = hp->nNode - 1; k >= first; --k) {  // first child's subtree first: pre-order
             if (sp >= 512) {
                 walkCut = true;
                 break;
@@ -1164,30 +1250,61 @@ int Walk(void* page)
         }
     }
     // children always have larger indices than their parent: the clean flags bottom-up over the parent links
-    for (int i = 0; i < nNode; ++i) clean[i] = !Denied(node[i]);
-    clean[0] = false;
-    for (int& x : hashIx) x = -1;
-    for (int i = 0; i < nNode; ++i) {
-        uint32_t k = HashOf(node[i]);
-        while (hashIx[k] >= 0) k = (k + 1) & (kHash - 1);
-        hashIx[k] = i;
+    for (int i = 0; i < hp->nNode; ++i) hp->clean[i] = !Denied(hp->node[i]);
+    hp->clean[0] = false;
+    for (int& x : hp->hashIx) x = -1;
+    for (int i = 0; i < hp->nNode; ++i) {
+        uint32_t k = HashOf(hp->node[i]);
+        while (hp->hashIx[k] >= 0) k = (k + 1) & (kHash - 1);
+        hp->hashIx[k] = i;
     }
-    for (int i = nNode - 1; i > 0; --i)
-        if (!clean[i]) clean[parent[i]] = false;
-    return nNode;
+    for (int i = hp->nNode - 1; i > 0; --i)
+        if (!hp->clean[i]) hp->clean[hp->parent[i]] = false;
+    return hp->nNode;
 }
 // the node index of w (-1: not in the last walk); is node i inside the subtree of node r
 int IndexOf(void* w)
 {
-    for (uint32_t k = HashOf(w), d = 0; d < kHash && hashIx[k] >= 0; k = (k + 1) & (kHash - 1), ++d)
-        if (node[hashIx[k]] == w) return hashIx[k];
+    if (!hp->nNode) return -1;  // a set that was never walked
+    for (uint32_t k = HashOf(w), d = 0; d < kHash && hp->hashIx[k] >= 0; k = (k + 1) & (kHash - 1), ++d)
+        if (hp->node[hp->hashIx[k]] == w) return hp->hashIx[k];
     return -1;
 }
 bool InSubtree(int i, int r)
 {
-    for (int d = 0; i >= 0 && d < 512; ++d, i = parent[i])
+    for (int d = 0; i >= 0 && d < 512; ++d, i = hp->parent[i])
         if (i == r) return true;
     return false;
+}
+// UWidget::Slot and UPanelSlot::Parent (both UPROPERTY, UE 5.3 Widget.h / PanelSlot.h), for the guarded set. Read once; every build checks
+// them on its own walk: a widget in a panel must lead to that panel.
+int oSlot = -1, oParent = -1;
+void* ParentOf(void* w)  // the panel a widget hangs in; nullptr: none, or not known
+{
+    if (g_testOn) return testParent ? testParent(w) : nullptr;
+    void* const slot = oSlot > 0 ? Ptr(w, static_cast<size_t>(oSlot)) : nullptr;
+    return slot && oParent > 0 ? Ptr(slot, static_cast<size_t>(oParent)) : nullptr;
+}
+bool ParentsKnown()  // after Walk
+{
+    if (g_testOn) return true;
+    for (int i = 1; i < hp->nNode; ++i) {
+        void* const up = hp->node[hp->parent[i]];
+        if (IsUserWidget(up)) continue;  // the root of a user widget's tree hangs in no slot
+        if (oSlot <= 0 || oParent <= 0) {
+            static NameId nSlot, nParent;
+            if (!nSlot.valid()) g.fname(&nSlot, L"Slot", 0);
+            if (!nParent.valid()) g.fname(&nParent, L"Parent", 0);
+            if (!nSlot.valid() || !nParent.valid()) return false;
+            oSlot = PropOffset(Ptr(hp->node[i], kObjClass), nSlot);
+            void* const slot = oSlot > 0 ? Ptr(hp->node[i], static_cast<size_t>(oSlot)) : nullptr;
+            oParent = slot ? PropOffset(Ptr(slot, kObjClass), nParent) : -1;
+        }
+        if (ParentOf(hp->node[i]) == up) return true;
+        oSlot = oParent = -1;
+        return false;
+    }
+    return true;  // no panel at all: nothing can be added to one
 }
 int32_t SharedOf(const uint8_t* ctrl)
 {
@@ -1210,8 +1327,8 @@ void Unpin(Root& r)
 }
 void Stop(const char* why)
 {
-    s.stopped = true;
-    Log("[pageahead] MapPageSlateAhead: %s: off for this session", why);
+    SetOff();  // the map's and the tab page's together: what one met, the other would meet; the container's alone
+    Log("[pageahead] %s: %s: off for this session", KeyName(), why);
 }
 // S3-1's liveness: as Live, but a serial of 0 at the build only means none was handed out yet (UE gives an object its weak
 // serial on the first weak pointer to it, later): then the slot's object pointer and flags decide (game check 2026-12-14:
@@ -1230,33 +1347,49 @@ bool MyAlive(const void* w)
     uint8_t* const ctrl = Ptr(w, static_cast<size_t>(s.myOff) + 8);
     return ctrl && SharedOf(ctrl) > 0;
 }
+// the kept page's parts lived before: one of them still has Slate of the last opening (a part that dies late). A build now would mix the two
+bool OldSlate(void* w) { return g_testOn ? w == testOldSlate : HasSlate(w) || MyAlive(w); }
+// was this user widget below the root added after the build? Then the change's own scripts added it, it was taken at once (its panel had Slate)
+// and its start script ran, so its end script must run too. Only while the set is handed out (before that no script of the page has run, and a
+// queued root's walk is gone), or once a widget was seen being added to the kept page (AddedTo).
+bool AddedSince(const Root& r, void* o) { return (hp->armed || hp->added) && r.rec1 > r.rec0 && IndexOf(o) < 0; }
 // a root's Slate given back (see above); game thread
 void ReleaseRoot(Root& r)
 {
-    ++s.released;
-    for (int k = r.rec0; k < r.rec1; ++k) Restore(h.rec[k]);  // the widgets' own pointers back first (ResetWidget's view)
+    ++hp->c.released;
+    if (r.ctrl && !LiveSl(r.wk)) {  // S3-1: the widget went (garbage): touch nothing, its widgets' memory may be gone; our reference stays (leaked, counted)
+        ++s.leaked;
+        Log("[pageahead] %s: a held subtree's root is gone: its Slate left alone", KeyName());
+        r.obj = r.ctrl = nullptr;
+        return;
+    }
+    for (int k = r.rec0; k < r.rec1; ++k) Restore(hp->rec[k]);  // the widgets' own pointers back first (ResetWidget's view)
     if (testRelease) {
         testRelease(r.w);
         r.obj = r.ctrl = nullptr;
         return;
     }
     if (!r.ctrl) return;
-    if (!LiveSl(r.wk)) {  // S3-1: the widget went (garbage): touch nothing, our reference stays (leaked, counted)
-        ++s.leaked;
-        Log("[pageahead] MapPageSlateAhead: a held subtree's root is gone: its Slate left alone");
-        r.obj = r.ctrl = nullptr;
-        return;
-    }
+    // A kept page's user widget that something took out of the panel meanwhile is not in the tree any more, but its Slate still hangs in ours: the same for it.
     // (1) every nested user widget's SObjectWidget loses its object, so its teardown routes no NativeDestruct; (2) UMG's
     // own release on the root and on each of those user widgets (SObjectWidget::ResetWidget would have released a user
     // widget's content with ReleaseSlateResources(true), and UPanelSlot leaves user-widget contents to it: with (1) that
-    // falls to us); (3) our reference
+    // falls to us); (3) our reference. A user widget the change's scripts added (AddedSince) keeps its object: its Slate goes with (3) and its
+    // end script runs then, as when the game rebuilds a panel
     const int n = CollectTree(r.w, g_tree, kMaxTree);
     static void* uw[kMaxTree];  // game thread only
     int nu = 0;
-    for (int i = 0; i < n; ++i) {
+    int all = n;
+    for (int k = r.rec0; hp->kept && k < r.rec1; ++k) {
+        const Rec& x = hp->rec[k];
+        if (x.what != 1 || !RecLive(x) || !IsUserWidget(x.w)) continue;
+        int i = 0;
+        while (i < all && g_tree[i] != x.w) ++i;
+        if (i == all && all < kMaxTree) g_tree[all++] = x.w;
+    }
+    for (int i = 0; i < all; ++i) {
         void* const o = g_tree[i];
-        if (!IsUserWidget(o)) continue;
+        if (!IsUserWidget(o) || AddedSince(r, o)) continue;
         uw[nu++] = o;
         uint8_t* const sw = Ptr(o, static_cast<size_t>(g.gcOff));
         uint8_t* const sc = Ptr(o, static_cast<size_t>(g.gcOff) + 8);
@@ -1268,14 +1401,14 @@ void ReleaseRoot(Root& r)
         for (int i = 0; i < nu; ++i)
             if (uw[i] != r.w) reinterpret_cast<RelFn>((*reinterpret_cast<void***>(uw[i]))[s.vtRelease / 8])(uw[i], true);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        Log("[pageahead] MapPageSlateAhead: ReleaseSlateResources faulted: off for this session");
+        Log("[pageahead] %s: ReleaseSlateResources faulted: off for this session, with the other pages' Slate ahead", KeyName());
         s.stopped = true;
     }
     Unpin(r);
     // S2-4: every widget of the subtree must now be without Slate, so a later take rebuilds and constructs it as stock
     int alive = 0;
     for (int k = r.rec0; k < r.rec1; ++k)
-        if (h.rec[k].what == 1 && MyAlive(h.rec[k].w)) ++alive;
+        if (hp->rec[k].what == 1 && RecLive(hp->rec[k]) && MyAlive(hp->rec[k].w)) ++alive;
     if (alive) {
         s.stillSlate += static_cast<uint64_t>(alive);
         Stop("a given-back widget kept its Slate");
@@ -1286,15 +1419,17 @@ void ReleaseRoot(Root& r)
 void QueueAll(const Weak& page, bool unroot)
 {
     int last = -1;
-    for (int i = 0; i < h.n; ++i) {
-        Root& r = h.r[i];
-        for (int k = r.rec0; k < r.rec1; ++k) Restore(h.rec[k]);
+    for (int i = 0; i < hp->n; ++i) {
+        Root& r = hp->r[i];
+        if (LiveSl(r.wk))  // a root that went: its widgets' memory may be gone
+            for (int k = r.rec0; k < r.rec1; ++k) Restore(hp->rec[k]);
         if (r.done || !r.ctrl) continue;
         if (nRel >= kMaxRel) {  // no room: release now (never leave a pinned tree without an owner)
             ReleaseRoot(r);
             continue;
         }
-        rel[nRel] = Rel{r, Weak{}, false};
+        rel[nRel] = Rel{};
+        rel[nRel].r = r, rel[nRel].set = SetNow();
         rel[nRel].r.rec0 = rel[nRel].r.rec1 = 0;  // the records are gone with the set
         last = nRel++;
     }
@@ -1305,17 +1440,81 @@ void QueueAll(const Weak& page, bool unroot)
     ResetHeld();
 }
 // frame end: a few queued releases (the rest next frame); the page's RootSet clear after its last root
-void ReleaseSome(int budget)
+void ReleaseSome(int budget, double maxMs = 1e9)
 {
     int done = 0;
-    while (nRel > 0 && done < budget) {
+    double ms = 0;
+    const uint64_t t0 = NowUs();
+    Cnt* c = nullptr;
+    while (nRel > 0 && done < budget && (!done || ms < maxMs)) {
+        c = &hs[rel[0].set].c;
         Rel x = rel[0];
         memmove(rel, rel + 1, sizeof(Rel) * static_cast<size_t>(nRel - 1));
         --nRel;
-        ReleaseRoot(x.r);
-        if (x.unroot && LiveSl(x.page)) SetRoot(x.page, false);
+        {
+            const Use u(x.set);
+            ReleaseRoot(x.r);
+        }
+        // without asking whether the page still lives, as the map's path does (S3-2): a page marked as garbage meanwhile would stay rooted for the
+        // session. A rooted object is never freed, so the slot is still its own (SetRoot looks)
+        if (x.unroot) SetRoot(x.page, false);
         ++done;
+        ms = g_testOn ? done * testRelMs : static_cast<double>(NowUs() - t0) / 1000.0;
     }
+    if (c) c->relMs = ms, c->relWorstMs = std::max(c->relWorstMs, ms);
+}
+// a kept page's Slate given back over several frame ends, straight from the set (never through the queue above): until its turn a subtree's
+// widgets look as without Slate, so a take in between is the game's own; after its turn they are without. true = all gone, the set is free
+bool GiveSome(int budget, double maxMs)
+{
+    int done = 0, left = 0;
+    double ms = 0;
+    const uint64_t t0 = NowUs();
+    for (int i = 0; i < hp->n; ++i) {
+        if (!hp->r[i].ctrl) continue;
+        if (done >= budget || (done && ms >= maxMs)) {
+            ++left;
+            continue;
+        }
+        ReleaseRoot(hp->r[i]);
+        ++done;
+        ms = g_testOn ? done * testRelMs : static_cast<double>(NowUs() - t0) / 1000.0;
+    }
+    if (done) hp->c.relMs = ms, hp->c.relWorstMs = std::max(hp->c.relWorstMs, ms);
+    if (left) return false;
+    ResetHeld();
+    return true;
+}
+// The guard of a set (the waiting tab page's, worker invslate 2026-12-25; the container's too). The game takes a page's parts one after the other, and a part's
+// start script runs before the next part's RebuildWidget. Such a script may write to a widget of a later part: add a child, set a text or a
+// look. The game's RebuildWidget of that later part then sees the write; Slate made ahead did not. So the memory of every object below a
+// held root (the page's fresh image, per subtree: ImageOf's walk and hash) is noted right after its Slate was made, and compared right
+// before the root's take: any change = that subtree's Slate is given back there and the game builds it as always. Writes to the page between
+// the build and the hand-out are the page's own check (ImageSame); this one covers the scripts of the change itself.
+ImgRec subImg;  // ImageOf's record for one subtree (scratch)
+void NoteRoot(Root& r)
+{
+    r.image = 0, r.seg0 = r.seg1 = hp->nSeg;
+    int n = 0;
+    const uint64_t im = ImageOf(r.w, &n, subImg);
+    if (g_testImage) {
+        r.image = im;
+        return;
+    }
+    if (!im || hp->nSeg + subImg.n > kMaxSeg) return;  // not known: its take gives it back
+    memcpy(hp->seg + hp->nSeg, subImg.seg, sizeof(ImgSeg) * static_cast<size_t>(subImg.n));
+    hp->nSeg += subImg.n;
+    r.seg1 = hp->nSeg, r.image = im;
+}
+bool RootSame(const Root& r)
+{
+    if (!r.image) return false;
+    if (g_testImage) {
+        int n = 0;
+        return g_testImage(r.w, &n) == r.image;
+    }
+    uint64_t h = 0;
+    return SegHashOf(hp->seg + r.seg0, r.seg1 - r.seg0, &h) && h == r.image;
 }
 double EstMs()
 {
@@ -1323,52 +1522,61 @@ double EstMs()
     for (double x : s.est) m = x > m ? x : m;
     return 1.25 * (m > 0 ? m : 8.0);  // before any build: the probe's page Slate take (7.4 ms at 112 markers) rounded up
 }
-bool Wanted() { return mode.load(std::memory_order_relaxed) != 0 && s.found && !s.stopped; }
-bool BuiltFor(const void* page) { return page && h.page == page; }
+bool Wanted() { return ModeNow() != 0 && s.found && !Stopped(); }
+bool BuiltFor(const void* page) { return page && hp->page == page; }
+constexpr const char* kLateSlate = "a part still has the last opening's drawing objects";
 // one build for the held map spare (frame end; behind a loading screen or an idle map frame); nullptr = built
 const char* Build(Spare& sp, bool idle)
 {
     void* const page = sp.w.obj;
-    if (s.stopped) return "stopped for this session";
+    if (Stopped()) return "stopped for this session";
     if (!page) return "no spare";
-    if (h.page || h.armed) return "a Slate set is still held";
+    if (hp->page || hp->armed) return "a Slate set is still held";
     if (testTake == nullptr && !Patch()) {
         s.stopped = true;
         return "the tail could not be pointed at the thunks";
     }
     if (!Live(sp.w) || HasSlate(page)) return "the spare is gone or has Slate";
     const uint64_t t0 = NowUs();
-    if (!ImageSame(page, sp.image, sp.treeN)) return "the spare changed since it was made";
+    ImgRec& img = hp->img ? *hp->img : g_mapImg;
+    if (!ImageSame(page, sp.image, sp.treeN, img)) return "the spare changed since it was made";
     nAllowMemo = 0;
     const int nn = Walk(page);
     if (walkCut) return "the widget tree is larger than the selection walk's caps";
     // the roots, in walk order
     ResetHeld();
-    for (int i = 1; i < nn && h.n < kMaxRoots; ++i) {
-        if (!clean[i] || clean[parent[i]]) continue;
-        if (!testHasSlate && !testTake && (HasSlate(node[i]) || MyAlive(node[i]))) {  // MyWidget: any widget (S3-3)
+    if (hp->kept)  // every widget, not only the roots: an old one that dies later would take the new one's pointers with it
+        for (int i = 1; i < nn; ++i)
+            if (OldSlate(hp->node[i])) return kLateSlate;  // not a fault: asked again later
+    for (int i = 1; i < nn && hp->n < kMaxRoots; ++i) {
+        if (!hp->clean[i] || hp->clean[hp->parent[i]]) continue;
+        if (!testHasSlate && !testTake && (HasSlate(hp->node[i]) || MyAlive(hp->node[i]))) {  // MyWidget: any widget (S3-3)
             ResetHeld();
             Stop("a widget of the spare already had Slate");
             return "a widget of the spare already had Slate";
         }
-        h.r[h.n] = Root{};  // a slot of an earlier set: no stale done flag or reference
-        h.r[h.n].w = node[i];
-        h.r[h.n].wk = g_testOn ? Weak{node[i], 0, 0} : WeakOf(node[i]);
-        h.r[h.n].node = i;
-        ++h.n;
+        hp->r[hp->n] = Root{};  // a slot of an earlier set: no stale done flag or reference
+        hp->r[hp->n].w = hp->node[i];
+        hp->r[hp->n].wk = g_testOn ? Weak{hp->node[i], 0, 0} : WeakOf(hp->node[i]);
+        hp->r[hp->n].node = i;
+        ++hp->n;
     }
-    if (!h.n) {
+    if (!hp->n) {
         ResetHeld();
         return "no subtree without an activatable or excluded widget";
     }
-    h.page = page;
+    if (hp->guard && !ParentsKnown()) {
+        ResetHeld();
+        return "the panel of a widget cannot be read";
+    }
+    hp->page = page;
     s.overflow = false;
     recThread = GetCurrentThreadId();
     const size_t mem0 = g_testOn ? 0 : PrivateBytes();
     const char* bad = nullptr;
-    for (int i = 0; i < h.n && !bad; ++i) {
-        Root& r = h.r[i];
-        r.rec0 = h.nRec;
+    for (int i = 0; i < hp->n && !bad; ++i) {
+        Root& r = hp->r[i];
+        r.rec0 = hp->nRec;
         s.recording = true;
         if (testTake) {
             testTake(r.w);
@@ -1384,151 +1592,252 @@ const char* Build(Spare& sp, bool idle)
             r.shared = SharedOf(r.ctrl);
         }
         s.recording = false;
-        r.rec1 = h.nRec;
+        r.rec1 = hp->nRec;
         if (bad) break;
         if (!r.ctrl && !testTake) bad = "TakeWidget returned no Slate";
         else if (s.overflow) bad = "more held calls than room";
-        else if (r.rec1 - r.rec0 < 2 || h.rec[r.rec1 - 1].w != r.w || h.rec[r.rec1 - 1].what != 1)
+        else if (r.rec1 - r.rec0 < 2 || hp->rec[r.rec1 - 1].w != r.w || hp->rec[r.rec1 - 1].what != 1)
             bad = "the root's own calls are not the last held ones";
         for (int k = r.rec0; k < r.rec1 && !bad; ++k)
-            if (!InSubtree(IndexOf(h.rec[k].w), r.node)) bad = "a held call for a widget outside the subtree";
-        h.widgets += (r.rec1 - r.rec0) / 2;
+            if (!InSubtree(IndexOf(hp->rec[k].w), r.node)) bad = "a held call for a widget outside the subtree";
+            else if (hp->kept && !hp->rec[k].wk.obj) bad = "a widget that cannot be watched";
+        hp->widgets += (r.rec1 - r.rec0) / 2;
     }
     s.recording = false;
     if (bad) {
         // give everything back now (we are at a frame end) and stop: the build met something it does not know
-        for (int i = 0; i < h.n; ++i)
-            if (h.r[i].ctrl) ReleaseRoot(h.r[i]);
-        for (int k = 0; k < h.nRec; ++k) Restore(h.rec[k]);
+        for (int i = 0; i < hp->n; ++i)
+            if (hp->r[i].ctrl) ReleaseRoot(hp->r[i]);
+        for (int k = 0; k < hp->nRec; ++k) Restore(hp->rec[k]);
         ResetHeld();
         Stop(bad);
         return bad;
     }
     // which root each walked widget belongs to (S3-4: a nested widget taken before its root)
-    for (int i = 0; i < nn; ++i) rootOf[i] = -1;
-    for (int i = 0; i < h.n; ++i) rootOf[h.r[i].node] = i;
+    for (int i = 0; i < nn; ++i) hp->rootOf[i] = -1;
+    for (int i = 0; i < hp->n; ++i) hp->rootOf[hp->r[i].node] = i;
     for (int i = 1; i < nn; ++i)
-        if (rootOf[i] < 0 && parent[i] >= 0) rootOf[i] = rootOf[parent[i]];
+        if (hp->rootOf[i] < 0 && hp->parent[i] >= 0) hp->rootOf[i] = hp->rootOf[hp->parent[i]];
+    if (hp->guard)
+        for (int i = 0; i < hp->n; ++i) NoteRoot(hp->r[i]);
     // the fresh image now includes the Slate pointers: from here any write to the spare refuses the hand-out as before
-    sp.image = ImageOf(page, &sp.treeN);
+    if (!hp->kept) sp.image = ImageOf(page, &sp.treeN, img);  // the kept page is the game's: it may write to it, each subtree has its own check
     const double ms = (NowUs() - t0) / 1000.0;
-    ++s.builds;
+    ++hp->c.builds;
     if (idle) ++s.idleBuilds, s.est[s.estAt++ & 3] = ms;
-    s.roots += static_cast<uint64_t>(h.n), s.recs += static_cast<uint64_t>(h.nRec);
-    s.lastMs = ms, s.lastRoots = h.n, s.lastWidgets = h.widgets, s.lastRecs = h.nRec;
-    s.lastMb = g_testOn ? 0 : (static_cast<double>(PrivateBytes()) - static_cast<double>(mem0)) / 1048576.0;
-    if (mode.load(std::memory_order_relaxed) >= 2 || s.builds <= 3)
+    hp->c.roots += static_cast<uint64_t>(hp->n), hp->c.recs += static_cast<uint64_t>(hp->nRec);
+    hp->c.lastMs = ms, hp->c.lastRoots = hp->n, hp->c.lastWidgets = hp->widgets, hp->c.lastRecs = hp->nRec;
+    hp->c.lastMb = g_testOn ? 0 : (static_cast<double>(PrivateBytes()) - static_cast<double>(mem0)) / 1048576.0;
+    if (SetNow() == kSetCont) {
+        if (hp->c.builds <= 3)
+            Log("[container] drawing objects of the closed container menu made ahead: %d subtrees, %d widgets (%d held calls) of %d, %.2f ms, %+.1f MB", hp->n, hp->widgets, hp->nRec, nn, ms, hp->c.lastMb);
+    } else if (SetNow() == kSetTab) {
+        if (ModeNow() >= 2 || hp->c.builds <= 3)
+            Log("[tabpage] waiting page's Slate built ahead: %d subtrees, %d widgets (%d held calls) of %d, %.2f ms, %+.1f MB", hp->n, hp->widgets, hp->nRec, nn, ms, hp->c.lastMb);
+    } else if (ModeNow() >= 2 || hp->c.builds <= 3)
         Log("[pageahead] map spare's Slate built ahead%s: %d subtrees, %d widgets (%d held calls) of %d, %.2f ms, %+.1f MB",
-            idle ? " (idle menu frame)" : "", h.n, h.widgets, h.nRec, nn, ms, s.lastMb);
+            idle ? " (idle menu frame)" : "", hp->n, hp->widgets, hp->nRec, nn, ms, hp->c.lastMb);
     return nullptr;
 }
 // the hand-out: replay at each root's take in this open
 void Arm(void* page)
 {
     if (!BuiltFor(page)) return;
-    h.armed = true;
-    h.armedFrames = 0;
-    s.replayMsOpen = 0;
+    hp->armed = true;
+    hp->armedFrames = 0;
+    hp->c.replayMsOpen = 0;
+}
+// A take of a widget the build did not see, in the change (guarded set). UPanelWidget::AddChild builds the child at once when the panel has Slate
+// (UE 5.3, OnSlotAdded > BuildSlot > TakeWidget). In the game a panel has none before its part of the page is built, and the child is built with
+// it. Two cases by the panel the widget hangs in:
+//   - its part is not taken yet: the child's start script ran too early, and it runs again when the part is given back (it was written to) and the
+//     game builds it. Its end script runs in between (AddedSince). Not the game's sequence, so both Slate keys stop for the session;
+//   - its part's held calls are being made and the panel's turn has not come: the start script runs once, but earlier than in the game. Counted.
+// A widget below the panel's own children whose script runs right now finds the panel with Slate in the game too: nothing to count.
+void NoteAdded(void* self)
+{
+    void* p = self;
+    int ix = -1;
+    for (int d = 0; ix < 0 && d < 64; ++d) {
+        p = ParentOf(p);
+        if (!p) return;
+        ix = IndexOf(p);
+    }
+    const int ri = ix >= 0 ? hp->rootOf[ix] : -1;
+    if (ri < 0) return;
+    const Root& r = hp->r[ri];
+    if (!r.done) {
+        ++hp->c.earlyAdds;
+        SetOff();
+        Log("[pageahead] %s: a widget was added to a part of the page before the game took that part (counted; %s: off for this session)", MomentName(), KeyName());
+        return;
+    }
+    if (hp->replay < r.rec0 || hp->replay >= r.rec1 || InSubtree(IndexOf(hp->rec[hp->replay].w), ix)) return;
+    for (int k = r.rec0; k < hp->replay; ++k)
+        if (hp->rec[k].w == p && hp->rec[k].what == 1) return;  // the panel's turn is over
+    if (hp->c.partAdds++ < 3) Log("[pageahead] %s: a widget was added to a panel of the same part before that panel's turn: its start script ran earlier than in the game", MomentName());
+}
+// The kept page while it is closed (nothing handed out): is self, about to be taken, one of the held widgets (1), or a new child of a held
+// panel (2: that panel has Slate, so the child is built and its start script runs now; in the game it would come with the next opening)?
+// Asked at every take of the game, so only the panel self hangs in is looked at: a new child is always taken before what is below it.
+int AddedTo(void* self)
+{
+    if (!hp->page || hp->armed) return 0;
+    const int ix = IndexOf(self);
+    if (ix >= 0) return hp->rootOf[ix] >= 0 && hp->r[hp->rootOf[ix]].ctrl ? 1 : 0;
+    void* const p = ParentOf(self);
+    const int up = p ? IndexOf(p) : -1;
+    if (up < 0 || hp->rootOf[up] < 0 || !hp->r[hp->rootOf[up]].ctrl) return 0;
+    ++hp->c.earlyAdds;
+    hp->added = true;
+    return 2;
 }
 // MenuPrebuildLoad's TakeWidget_Private detour, before the original (game thread): a root's own pair back, so the take
 // finds its Slate (its children stay aside until their held calls); a nested widget taken before its root is counted
-void BeforeTake(void* self)
+void BeforeTake1(void* self)
 {
-    if (!h.armed || s.recording || GetCurrentThreadId() != recThread) return;
-    for (int i = 0; i < h.n; ++i) {
-        Root& r = h.r[i];
+    if (!hp->armed || s.recording || GetCurrentThreadId() != recThread) return;
+    for (int i = 0; i < hp->n; ++i) {
+        Root& r = hp->r[i];
         if (r.w != self) continue;
-        if (!r.done) Restore(h.rec[r.rec1 - 1]);
+        if (!r.done && hp->guard && !RootSame(r)) {  // written to since its Slate was made: given back here, the take builds it as the game does
+            ++hp->c.changed;
+            if (r.ctrl) ReleaseRoot(r);
+            r.done = true;
+            return;
+        }
+        if (!r.done) Restore(hp->rec[r.rec1 - 1]);
         return;
     }
     const int ix = IndexOf(self);
-    const int ri = ix >= 0 ? rootOf[ix] : -1;
-    if (ri >= 0 && !h.r[ri].done) {  // S3-4: its Slate back so it is taken once (built ahead), its calls stay with the root
-        ++s.earlyTakes;
-        for (int k = h.r[ri].rec0; k < h.r[ri].rec1; ++k)
-            if (h.rec[k].w == self && h.rec[k].what == 1) Restore(h.rec[k]);
-        Log("[pageahead] map open: a widget of a held subtree was taken before its root (counted; the lever stops after this open)");
-        s.stopped = true;
+    if (ix < 0 && hp->guard) return NoteAdded(self);
+    const int ri = ix >= 0 ? hp->rootOf[ix] : -1;
+    if (ri >= 0 && !hp->r[ri].done) {  // S3-4: its Slate back so it is taken once (built ahead), its calls stay with the root
+        ++hp->c.earlyTakes;
+        for (int k = hp->r[ri].rec0; k < hp->r[ri].rec1; ++k)
+            if (hp->rec[k].w == self && hp->rec[k].what == 1) Restore(hp->rec[k]);
+        Log("[pageahead] %s: a widget of a held subtree was taken before its root (counted; the lever stops after this open)", MomentName());
+        SetOff();
     }
 }
-// after the original returned (game thread)
-void AfterTake(void* self)
+void BeforeTake(void* self)
 {
-    if (!h.armed || s.recording || GetCurrentThreadId() != recThread) return;  // recThread: the game thread of the build
-    if (self == h.page) {
+    for (int i = 0; i < kSets; ++i)
+        if (hs[i].armed) {
+            const Use u(i);
+            BeforeTake1(self);
+        }
+}
+// after the original returned (game thread)
+void AfterTake1(void* self)
+{
+    if (!hp->armed || s.recording || GetCurrentThreadId() != recThread) return;  // recThread: the game thread of the build
+    if (self == hp->page) {
         // the page's own take returned: every root it reached was replayed; the others are given back now
         int left = 0;
-        for (int i = 0; i < h.n; ++i) left += h.r[i].done ? 0 : 1;
-        s.notAdopted += static_cast<uint64_t>(left);
-        s.lastReplayMs = s.replayMsOpen;
-        if (mode.load(std::memory_order_relaxed) >= 2 || left)
-            Log("[pageahead] map open: %d of %d Slate subtrees adopted, held calls made %.2f ms%s", h.n - left, h.n, s.replayMsOpen,
+        for (int i = 0; i < hp->n; ++i) left += hp->r[i].done ? 0 : 1;
+        hp->c.notAdopted += static_cast<uint64_t>(left);
+        hp->c.lastReplayMs = hp->c.replayMsOpen;
+        hp->c.lastRoots = hp->n;
+        if (ModeNow() >= 2 || left)
+            Log("[pageahead] %s: %d of %d Slate subtrees adopted, held calls made %.2f ms%s", MomentName(), hp->n - left, hp->n, hp->c.replayMsOpen,
                 left ? "; the rest given back now (a later take builds them as stock)" : "");
-        for (int i = 0; i < h.n; ++i)  // now, not at the frame end: a take of one before then would skip its held calls
-            if (!h.r[i].done && h.r[i].ctrl) ReleaseRoot(h.r[i]);
+        for (int i = 0; i < hp->n; ++i)  // now, not at the frame end: a take of one before then would skip its held calls
+            if (!hp->r[i].done && hp->r[i].ctrl) ReleaseRoot(hp->r[i]);
         ResetHeld();
         return;
     }
-    for (int i = 0; i < h.n; ++i) {
-        Root& r = h.r[i];
+    for (int i = 0; i < hp->n; ++i) {
+        Root& r = hp->r[i];
         if (r.w != self || r.done) continue;
         const uint64_t t0 = NowUs();
         r.done = true;
-        Stash(h.rec[r.rec1 - 1]);  // the root's pair aside again until its own SynchronizeProperties
+        Stash(hp->rec[r.rec1 - 1]);  // the root's pair aside again until its own SynchronizeProperties
         for (int k = r.rec0; k < r.rec1; ++k) {
-            Rec& x = h.rec[k];
+            Rec& x = hp->rec[k];
+            hp->replay = k;
             if (x.what == 0)  // stock: MyWidget is set right before the widget's SynchronizeProperties
                 for (int m = k + 1; m < r.rec1; ++m)
-                    if (h.rec[m].w == x.w && h.rec[m].what == 1) {
-                        Restore(h.rec[m]);
+                    if (hp->rec[m].w == x.w && hp->rec[m].what == 1) {
+                        Restore(hp->rec[m]);
                         break;
                     }
             if (testTake) {
                 (x.what ? RebuiltThunk : SyncThunk)(x.w);  // recording is off: the fake's vtable
                 continue;
             }
-            VCall(x.w, x.what ? s.vtRebuilt : s.vtSync);
+            Call(x.w, x.what);
         }
-        for (int k = r.rec0; k < r.rec1; ++k) Restore(h.rec[k]);  // none left aside (a widget without a Sync record)
+        hp->replay = -1;
+        for (int k = r.rec0; k < r.rec1; ++k) Restore(hp->rec[k]);  // none left aside (a widget without a Sync record)
         if (testTake) r.obj = r.ctrl = nullptr;
         else Unpin(r);  // the take's return value holds the Slate now, then the parent's slot
-        ++s.adopted, ++s.replays;
-        s.replayMsOpen += (NowUs() - t0) / 1000.0;
+        ++hp->c.adopted, ++hp->c.replays;
+        hp->c.replayMsOpen += (NowUs() - t0) / 1000.0;
         return;
     }
+}
+void AfterTake(void* self)
+{
+    for (int i = 0; i < kSets; ++i)
+        if (hs[i].armed) {
+            const Use u(i);
+            AfterTake1(self);
+        }
 }
 // a spare found gone: its roots given back now (their widgets are in no live tree)
 void ReleaseNow(const void* page)
 {
-    if (!BuiltFor(page) || h.armed) return;
-    for (int i = 0; i < h.n; ++i)
-        if (h.r[i].ctrl) ReleaseRoot(h.r[i]);
+    if (!BuiltFor(page) || hp->armed) return;
+    for (int i = 0; i < hp->n; ++i)
+        if (hp->r[i].ctrl) ReleaseRoot(hp->r[i]);
+    ResetHeld();
+}
+// the kept page was taken past us (it has Slate, but its held subtrees were not adopted): its state is not known, so nothing of it is touched
+void Forget()
+{
+    s.leaked += static_cast<uint64_t>(hp->n);
+    Stop("the page was taken without its held subtrees being adopted");
     ResetHeld();
 }
 bool OnDrop(const Weak& w)
 {
-    if (!BuiltFor(w.obj) || h.armed) return false;
+    if (!BuiltFor(w.obj) || hp->armed) return false;
     QueueAll(w, true);
     return true;
 }
 // frame end (game thread): queued releases; an armed set whose page was never taken
-void FrameEnd()
+void FrameEnd1()
 {
-    ReleaseSome(kRelPerFrame);
-    if (h.armed && ++h.armedFrames > 120) {
-        ++s.armedLost;
+    if (hp->armed && ++hp->armedFrames > 120) {
+        ++hp->c.armedLost;
         // S2-2: give back now, not at a later frame end (the page could be taken in between and adopt unconstructed
         // Slate); a page that has Slate already was taken past us: its state is unknown, so touch nothing and stop
-        const bool pageTaken = !g_testOn && (HasSlate(h.page) || MyAlive(h.page));
+        const bool pageTaken = !g_testOn && (HasSlate(hp->page) || MyAlive(hp->page));
         if (pageTaken) {
-            s.leaked += static_cast<uint64_t>(h.n);
+            s.leaked += static_cast<uint64_t>(hp->n);
             Stop("the handed-out page was taken without its held subtrees being adopted");
         } else {
-            Log("[pageahead] map open: the page's take did not come within 120 frames: its Slate subtrees given back");
-            for (int i = 0; i < h.n; ++i)
-                if (!h.r[i].done && h.r[i].ctrl) ReleaseRoot(h.r[i]);
+            Log("[pageahead] %s: the page's take did not come within 120 frames: its Slate subtrees given back", MomentName());
+            for (int i = 0; i < hp->n; ++i)
+                if (!hp->r[i].done && hp->r[i].ctrl) ReleaseRoot(hp->r[i]);
         }
         ResetHeld();
+    }
+}
+void FrameEnd()
+{
+    static int held = 0;
+    if (nRel > 0 && rel[0].set == kSetTab) {  // in an open menu, the next page may be on its way (this frame's work counts it: pt::FrameMs)
+        if ((g_testOn ? testEdgeUs : g.edgeUs) >= kRelEdgeUs && held < kRelHoldFrames) ++held;
+        else held = 0, ReleaseSome(kRelPerFrame, kRelMs);
+    } else {
+        held = 0;
+        ReleaseSome(kRelPerFrame);
+    }
+    for (int i = 0; i < kSets; ++i) {
+        const Use u(i);
+        FrameEnd1();
     }
 }
 }  // namespace sl
@@ -2018,7 +2327,7 @@ CmpOut ComparePages(void* spare, void* stock, bool record = false, uint64_t* als
                     }
             if (record && logged++ < 24) {
                 char cn[96] = "?";
-                Log("[pageahead] map verify: value difference at tree object %d (%s) +0x%X: spare %016llX, stock %016llX", i, cn,
+                Log("[pageahead] verify: value difference at tree object %d (%s) +0x%X: spare %016llX, stock %016llX", i, cn,
                     off, static_cast<unsigned long long>(va), static_cast<unsigned long long>(vb));
             }
         }
@@ -2027,15 +2336,17 @@ CmpOut ComparePages(void* spare, void* stock, bool record = false, uint64_t* als
 }
 // S2-1: a throw-away stock page at this open (lab mode 2), compared with the spare about to be handed out; its binds are
 // held and deleted (as a dropped spare's), the page left unrooted (garbage)
-void VerifyAtHandOut(void* spare, void* outer, void* cls, void* world, void* lp)
+void (*g_verifyMade)() = nullptr;  // TabPageAhead: called after each page made here (its old-style key events are taken out)
+void VerifyAtHandOut(void* spare, void* outer, void* cls, void* world, void* lp, int k = kMap)
 {
     int size = 0;
     uint8_t* const comp = MapComp(lp, &size);
     const bool snap = SnapComp(comp, size, g_snap);
     const uint64_t t0 = NowUs();
     g.building = true;
-    void* const stock = g_testMake ? g_testMake(kMap) : g.orig(outer, cls, 0, world, lp);
+    void* const stock = g_testMake ? g_testMake(k) : g.orig(outer, cls, 0, world, lp);
     g.building = false;
+    if (g_verifyMade) g_verifyMade();
     if (!stock) return;
     BindStash t;
     const char* why = snap ? HoldBinds(g_snap, &t) : "not compared";
@@ -2048,13 +2359,14 @@ void VerifyAtHandOut(void* spare, void* outer, void* cls, void* world, void* lp)
     g.building = true;
     void* const stock2 = g.orig(outer, cls, 0, world, lp);
     g.building = false;
+    if (g_verifyMade) g_verifyMade();
     if (stock2) {
         BindStash t2;
         if (snap2 && !HoldBinds(g_snap, &t2)) FreeBinds(t2);
         uint64_t both = 0;
         const CmpOut c2 = ComparePages(stock2, stock, false, &both);
-        Log("[pageahead] map verify: two stock pages made now differ in %llu words (classes %d, objects %d / %d); of the spare's %llu "
-            "differences %llu are among them (per-instance), %llu are not",
+        Log("[pageahead] %s verify: two stock pages made now differ in %llu words (classes %d, objects %d / %d); of the spare's %llu "
+            "differences %llu are among them (per-instance), %llu are not", kKindName[k],
             static_cast<unsigned long long>(c2.diffs), c2.classDiffs, c2.nA, c2.nB, static_cast<unsigned long long>(c.diffs),
             static_cast<unsigned long long>(both), static_cast<unsigned long long>(c.diffs - both));
     }
@@ -2062,9 +2374,9 @@ void VerifyAtHandOut(void* spare, void* outer, void* cls, void* world, void* lp)
     const uint64_t ss = ValueSig(spare, &ns), st = ValueSig(stock, &nt);
     ++g.verifies;
     g.verifyDiffs += c.diffs + static_cast<uint64_t>(c.classDiffs) + (c.nA != c.nB ? 1 : 0);
-    Log("[pageahead] map verify at the hand-out (spare vs a stock page made now, %.1f ms): objects %d / %d, classes differ %d, "
+    Log("[pageahead] %s verify at the hand-out (spare vs a stock page made now, %.1f ms): objects %d / %d, classes differ %d, "
         "words equal %llu, same-position pointers %llu, other pointers %llu, VALUE DIFFERENCES %llu%s; sigs %016llX / %016llX; "
-        "throw-away binds %s",
+        "throw-away binds %s", kKindName[k],
         (NowUs() - t0) / 1000.0, c.nA, c.nB, c.classDiffs, static_cast<unsigned long long>(c.same),
         static_cast<unsigned long long>(c.treePtrs), static_cast<unsigned long long>(c.otherPtrs),
         static_cast<unsigned long long>(c.diffs), c.cut ? " (TREE TRUNCATED)" : "", static_cast<unsigned long long>(ss),
@@ -2507,19 +2819,64 @@ void Stats()
 }  // namespace hn
 
 void FirstOpened(const char* why);  // below (before the session's first map opening)
-void* CreateHook(void* outer, void* cls, uint64_t name, void* world, void* lp)
+namespace ch {  // CharPageAhead (char_page_ahead.h, included further down)
+void* Create(void* outer, void* cls, uint64_t name, void* world, void* lp, bool* handled);
+}
+namespace tp {  // TabPageAhead (tab_page_ahead.h, included further down)
+void* Create(void* outer, void* cls, uint64_t name, void* world, void* lp, bool* handled);
+}
+namespace ts {  // TabPageSlateAhead: the waiting page's Slate ahead (tab_page_slate.h, included further down)
+void Given(void* page);
+bool Drop(const Weak& page);
+void Gone(const void* page);
+}
+namespace pt {  // its smaller parts: key hints and item rows (tab_page_parts.h, included further down)
+void* Create(void* outer, void* cls, uint64_t name, void* world, void* lp);
+int HintsHeld();
+void PageMade(int kind, int objects);
+void PageGone();
+void PageGiven();
+void Loading();
+}
+namespace ca {  // ContainerSlateAhead (container_ahead.h, included further down)
+bool On();
+bool Holds();
+void* Create(void* outer, void* cls, uint64_t name, void* world, void* lp, bool* mine);
+void BeforeTake(void* self);
+void AfterTake(void* self);
+int HintsHeld();
+int RowsHeld();
+double SlateMb();
+}
+void* CreateBody(void* outer, void* cls, uint64_t name, void* world, void* lp, [[maybe_unused]] void* caller)
 {
+    bool cont = false;  // a row or hint of the container's menu
+    if (!g.building && cls && ca::On() && IsGt())
+        if (void* const r = ca::Create(outer, cls, name, world, lp, &cont)) return r;
+    if (!g.building && cls && !cont && g_tabMode.load(std::memory_order_acquire) != 0 && IsGt())  // first: a page change's hints are none of MenuHintAhead's
+        if (void* const r = pt::Create(outer, cls, name, world, lp)) return r;
     if (!g.building && cls && hn::mode.load(std::memory_order_relaxed) != 0 && IsGt()) {
         bool handled = false;
         void* const r = hn::Create(outer, cls, name, world, lp, &handled);
         if (handled) return r;
     }
+    if (!g.building && cls && g_charMode.load(std::memory_order_relaxed) != 0 && IsGt()) {
+        bool handled = false;
+        void* const r = ch::Create(outer, cls, name, world, lp, &handled);
+        if (handled) return r;
+    }
+    if (!g.building && cls && g_tabMode.load(std::memory_order_acquire) != 0 && IsGt()) {
+        bool handled = false;
+        void* const r = tp::Create(outer, cls, name, world, lp, &handled);
+        if (handled) return r;
+    }
+    const CreateFn plain = g.orig;
     if (g.building || !cls || !IsGt() || (g_mode.load(std::memory_order_relaxed) == 0 && g_mapMode.load(std::memory_order_relaxed) == 0))
-        return g.orig(outer, cls, name, world, lp);
+        return plain(outer, cls, name, world, lp);
     const int depth = g_testDepth >= 0 ? g_testDepth : MenuPrebuildShellTakeDepth();
     if ((!g.namesReady || !g.allClasses) && depth > 0) MakeNames();  // only inside an open: a few look-ups
     const int k = KindOf(cls);
-    if (k < 0 || ModeOf(k) == 0) return g.orig(outer, cls, name, world, lp);
+    if (k < 0 || ModeOf(k) == 0) return plain(outer, cls, name, world, lp);
     const int m = ModeOf(k);
     if (g.spare[k].w.obj) {
         const uint64_t t0 = NowUs();
@@ -2605,6 +2962,8 @@ void* CreateHook(void* outer, void* cls, uint64_t name, void* world, void* lp)
     return r;
 }
 
+void* CreateHook(void* outer, void* cls, uint64_t name, void* world, void* lp) { return CreateBody(outer, cls, name, world, lp, nullptr); }
+
 // ---- before the session's first map opening (S-051, worker mapfirst 2026-12-15)
 // The first map opening of a session was always made as in the game: what a spare needs was learnt at a map opening. All of it can
 // be read at a loading screen's start from the player menu itself, which the game makes and pushes once at the title screen:
@@ -2630,37 +2989,31 @@ uint64_t FirstPagePrint(uint64_t shell, uint64_t pageCls)  // the stock page tre
             if (c.page && c.shell == shell && c.page == pageCls && p.shell == shell) return p.page;
     return 0;
 }
-// args[kMap] from the player menu (a loading screen's first frame); nullptr = read, else why not
-const char* FirstArgs()
+// The look-ups MapPageAhead's FirstArgs and CharPageAhead share: the names, the class of the menu's own page property (its type), the game
+// instance (the outer of any page the menu holds) with its only local player.
+bool PagePropNames()
 {
     constexpr const wchar_t* kProps[kKinds] = {L"INVENTORYMENU", L"MAGICMENU", L"STATSMENU", L"MapQuestMenu"};
     if (!g_testOn) {
-        if (!MakeNames()) return "a name is not known yet";
+        if (!MakeNames()) return false;
         for (int k = 0; k < kKinds; ++k)
             if (!g_nPageProp[k].valid()) g.fname(&g_nPageProp[k], kProps[k], 0);
         if (!g_nGameInst.valid()) g.fname(&g_nGameInst, L"GameInstance", 0);
         if (!g_nLocalPlayers.valid()) g.fname(&g_nLocalPlayers, L"LocalPlayers", 0);
     }
-    if (!g_nPageProp[kMap].valid() || !g_nGameInst.valid() || !g_nLocalPlayers.valid()) return "a name is not known yet";
-    void* const shell = MenuPrebuildShellSeen();
-    if (!shell) return "the game has not made its player menu yet";
-    const uint8_t* const sc = Ptr(shell, kObjClass);
+    return true;
+}
+uint8_t* ShellPageClass(const uint8_t* sc, int k)  // the menu's own properties (not a parent's); nullptr = none, or not of the kind's name
+{
     uint8_t* cls = nullptr;
-    for (const uint8_t* f = Ptr(sc, kStructProps); f && !cls; f = Ptr(f, kFieldNext)) {  // the menu's own properties (not a parent's)
+    for (const uint8_t* f = Ptr(sc, kStructProps); f && !cls; f = Ptr(f, kFieldNext)) {
         NameId n;
-        if (Rd(f + kFieldName, &n) && n == g_nPageProp[kMap]) cls = Ptr(f, kPropClass);
+        if (Rd(f + kFieldName, &n) && n == g_nPageProp[k]) cls = Ptr(f, kPropClass);
     }
-    if (!cls || !RefOrTest(cls).obj || !(NameOf(cls) == g.cls[kMap])) {
-        g.firstNo = true;
-        return "the player menu has another map page class (a UI mod?)";
-    }
-    const uint64_t sp = ClassPrint(sc), pp = FirstPagePrint(sp, ClassPrint(cls));
-    if (!pp) {
-        g.firstNo = true;
-        Log("[pageahead] no map page before the first map opening: menu %016llX, page class %016llX are not the game's own (a UI mod?)",
-            static_cast<unsigned long long>(sp), static_cast<unsigned long long>(ClassPrint(cls)));
-        return "the menu's or the map page's class is not the game's own (a UI mod?)";
-    }
+    return cls && RefOrTest(cls).obj && NameOf(cls) == g.cls[k] ? cls : nullptr;
+}
+const char* ShellOwner(void* shell, const uint8_t* sc, Args* a)  // a->outer, a->lp; nullptr = read, else why not
+{
     void* inst = nullptr;
     for (int k = 0; k < kKinds && !inst; ++k) {
         const int off = g_nPageProp[k].valid() ? PropOffset(sc, g_nPageProp[k]) : -1;
@@ -2673,10 +3026,32 @@ const char* FirstArgs()
     const int lo = PropOffset(Ptr(inst, kObjClass), g_nLocalPlayers);
     int32_t num = 0;
     if (lo < 0 || !Rd(static_cast<uint8_t*>(inst) + lo + 8, &num) || num != 1) return "not exactly one local player";
-    void* const lp = Ptr(Ptr(inst, static_cast<size_t>(lo)), 0);
+    a->outer = RefOrTest(inst), a->lp = RefOrTest(Ptr(Ptr(inst, static_cast<size_t>(lo)), 0));
+    return a->outer.obj && a->lp.obj ? nullptr : "the game instance or its local player is gone";
+}
+// args[kMap] from the player menu (a loading screen's first frame); nullptr = read, else why not
+const char* FirstArgs()
+{
+    if (!PagePropNames()) return "a name is not known yet";
+    if (!g_nPageProp[kMap].valid() || !g_nGameInst.valid() || !g_nLocalPlayers.valid()) return "a name is not known yet";
+    void* const shell = MenuPrebuildShellSeen();
+    if (!shell) return "the game has not made its player menu yet";
+    const uint8_t* const sc = Ptr(shell, kObjClass);
+    uint8_t* const cls = ShellPageClass(sc, kMap);
+    if (!cls) {
+        g.firstNo = true;
+        return "the player menu has another map page class (a UI mod?)";
+    }
+    const uint64_t sp = ClassPrint(sc), pp = FirstPagePrint(sp, ClassPrint(cls));
+    if (!pp) {
+        g.firstNo = true;
+        Log("[pageahead] no map page before the first map opening: menu %016llX, page class %016llX are not the game's own (a UI mod?)",
+            static_cast<unsigned long long>(sp), static_cast<unsigned long long>(ClassPrint(cls)));
+        return "the menu's or the map page's class is not the game's own (a UI mod?)";
+    }
     Args a;
-    a.outer = RefOrTest(inst), a.cls = RefOrTest(cls), a.lp = RefOrTest(lp);
-    if (!a.outer.obj || !a.lp.obj) return "the game instance or its local player is gone";
+    a.cls = RefOrTest(cls);
+    if (const char* const no = ShellOwner(shell, sc, &a)) return no;
     a.known = true;
     g.args[kMap] = a;
     g.firstShell = RefOrTest(shell);
@@ -2837,10 +3212,13 @@ const char* MenuPageAheadDiscover(const GameModule& game, uint8_t** create)
     return nullptr;
 }
 
+static uint8_t* g_createAt = nullptr;  // CreateInstanceInternal, once detoured
+uint8_t* MenuPageAheadCreateAt() { return g_createAt; }
 bool InstallMenuPageAhead(bool beforeGameCode, bool takeHooked, int mode)
 {
     if (!beforeGameCode) {
-        Log("[pageahead] MenuPageAhead needs the start-up install and NpcCreationPacing (its frame end): not installed");
+        Log("[pageahead] MenuPageAhead, MapPageAhead, MenuHintAhead, CharPageAhead and TabPageAhead need the start-up install and NpcCreationPacing "
+            "(its frame end; not 0 when the game starts): not installed");
         return false;
     }
     if (!takeHooked) {
@@ -2885,6 +3263,7 @@ bool InstallMenuPageAhead(bool beforeGameCode, bool takeHooked, int mode)
     }
     g.orig = reinterpret_cast<CreateFn>(region);
     g.gcOff = gc;
+    g_createAt = create;
     g.getSub = reinterpret_cast<State::GetSubFn>(gs);
     g.getType = reinterpret_cast<State::GetTypeFn>(gt);
     uint8_t code[kStolen];
@@ -2915,9 +3294,11 @@ bool InstallMenuPageAhead(bool beforeGameCode, bool takeHooked, int mode)
 void MenuPageAheadAfterTake(void* self)
 {
     sl::AfterTake(self);
+    ca::AfterTake(self);
 }
 void MenuPageAheadBeforeTake(void* self)
 {
+    ca::BeforeTake(self);  // ContainerSlateAhead: the container menu's opening hands out its held Slate
     sl::BeforeTake(self);
 }
 int MapPageSlateMyOff(const GameModule& game, int gc) { return sl::MyWidgetOff(game, gc); }  // self-test
@@ -2995,7 +3376,7 @@ static void NoteFrame()
         // constant time-stamp rate, so its share of the interval's time stamps is the share of the time the thread ran.
         g.workMs = -1;
         ULONG64 cy = 0;
-        if (hn::mode.load(std::memory_order_relaxed) == 0 || !QueryThreadCycleTime(GetCurrentThread(), &cy)) {
+        if ((hn::mode.load(std::memory_order_relaxed) == 0 && g_charMode.load(std::memory_order_relaxed) == 0) || !QueryThreadCycleTime(GetCurrentThread(), &cy)) {
             g.workCycles = 0;
         } else {
             const uint64_t tsc = __rdtsc();
@@ -3014,13 +3395,31 @@ static void NoteFrame()
     }
     g.lastFrameUs = now;
 }
+static void FillCalm(IdleView& v)  // the last ten frames and this one so far
+{
+    for (int i = 0; i < g.busyN; ++i) {  // newest first
+        const int at = (g.busyAt + 9 - i) % 10;
+        if (g.intMs[at] > kIdleCalmMs) break;
+        ++v.calmFrames;
+    }
+    for (int i = 0; i < g.busyN; ++i) v.busyMaxMs = g.busyMs[i] > v.busyMaxMs ? g.busyMs[i] : v.busyMaxMs;
+    const int64_t since = g_testOn ? g_testNowUs : NpcPacingSinceCapEndUs();  // at the edge: this whole frame's work
+    v.nowMs = since >= 0 ? static_cast<double>(since) / 1000.0 : -1;
+}
+#include "char_page_ahead.h"  // namespace ch: CharPageAhead (S-051), the Character page and its skill rows
+#include "tab_page_ahead.h"   // namespace tp: TabPageAhead (S-051), the Magic or Inventory page made between the press and the page change
+#include "tab_page_parts.h"   // namespace pt: its smaller parts, key hints and item rows made ahead, lab counters
+#include "tab_page_slate.h"   // namespace ts: TabPageSlateAhead, the waiting page's Slate made ahead (sl's second set)
+#include "container_ahead.h"  // namespace ca: ContainerSlateAhead, the container menu's rows, hints and Slate made after a close for the next opening (sl's third set)
+namespace {
+}  // namespace
 // D2: one map spare made in an idle frame of the open player menu (one try per page shown; the rule above).
 // Where in the frame (mapmargin round 5, 2026-12-15). Until now this ran at the frame end's hook, which is the START of the next frame, before
 // the world ticks: that frame's picture then came later by the whole build. Read back from 141 idle builds: with frame generation off the
 // gap before that picture was the frame cap's 16.7 ms + the build (median 28.0, 13 of 28 at 28 ms or more), while the game thread's own frame
 // was only 18.5 ms long. Now it runs after the frame's picture is handed over, before the frame-rate cap's wait, which is shortened by as much:
 // the next picture is late only by what does not fit the wait (MapOpenSplit's replay uses the same place). No such edge seen: as before.
-static void MapIdleStep(bool menu)
+static bool MapIdleStep(bool menu)  // true = it made something or tried to: nothing else is made in this frame
 {
     IdleView v;
     v.keyOn = g_mapMode.load(std::memory_order_relaxed) != 0;
@@ -3029,7 +3428,7 @@ static void MapIdleStep(bool menu)
     if (v.keyOn && idle == 1 && !v.idleOn && g.ue4ssSkips++ == 0)
         Log("[pageahead] MapPageAheadIdle 1: UE4SS is loaded, so the spare map page is made behind loading screens only "
             "(a Lua mod could see a second map page while the menu is open; MapPageAheadIdle=2 makes it in the open menu anyway)");
-    if (!v.keyOn || !v.idleOn) return;
+    if (!v.keyOn || !v.idleOn) return false;
     v.stopped = g.mapStopped || g.stopped;
     v.spare = g.spare[kMap].w.obj != nullptr;
     v.known = g.args[kMap].known;
@@ -3040,21 +3439,14 @@ static void MapIdleStep(bool menu)
     void* const worldNow = g.args[kMap].known ? WorldNow(g.args[kMap].lp.obj) : nullptr;
     v.sameWorld = worldNow && (worldNow == g.mapOpenWorld || (g.menuPage >= 0 && worldNow == g.menuWorld));
     v.sinceOpenUs = g_testOn ? g_testSinceOpenUs : NowUs() - (g.menuPage >= 0 ? std::max(g.mapOpenUs, g.menuPageUs) : g.mapOpenUs);
-    for (int i = 0; i < g.busyN; ++i) {  // newest first
-        const int at = (g.busyAt + 9 - i) % 10;
-        if (g.intMs[at] > kIdleCalmMs) break;
-        ++v.calmFrames;
-    }
-    for (int i = 0; i < g.busyN; ++i) v.busyMaxMs = g.busyMs[i] > v.busyMaxMs ? g.busyMs[i] : v.busyMaxMs;
-    const int64_t since = g_testOn ? g_testNowUs : NpcPacingSinceCapEndUs();  // at the edge: this whole frame's work
-    v.nowMs = since >= 0 ? static_cast<double>(since) / 1000.0 : -1;
+    FillCalm(v);
     v.redRisk = g.mapEst.RedRisk(v.nowMs > v.busyMaxMs ? v.nowMs : v.busyMaxMs, kIdleRedMs);
     v.estMs = IdleEstMs(v.nowMs > v.busyMaxMs ? v.nowMs : v.busyMaxMs);
     // MapPageSlateAhead: a held spare without its Slate gets it as a piece of its own (same rule, its own estimate and try)
     if (v.spare && sl::Wanted() && !sl::BuiltFor(g.spare[kMap].w.obj)) {
         IdleView p = v;
         p.spare = false, p.tried = sl::s.idleTried, p.estMs = sl::EstMs();
-        if (IdleRule(p)) return;
+        if (IdleRule(p)) return false;
         sl::s.idleTried = true;
         if (const char* why = sl::Build(g.spare[kMap], true)) {
             ++sl::s.skips;
@@ -3062,7 +3454,7 @@ static void MapIdleStep(bool menu)
             if (sl::mode.load(std::memory_order_relaxed) >= 2 || sl::s.skips <= 3)
                 Log("[pageahead] map spare's Slate not built in the open menu: %s", why);
         }
-        return;
+        return true;
     }
     if (const char* why = IdleRule(v)) {
         if (v.mapShown && v.menu) g.lastIdleSkip = why;
@@ -3074,7 +3466,7 @@ static void MapIdleStep(bool menu)
                     "estimate now %.1f ms (set-asides %llu)", was, g.mapEst.gap, v.busyMaxMs, IdleEstMs(),
                     static_cast<unsigned long long>(g.mapEst.asides));
         }
-        return;
+        return false;
     }
     g.idleTried = true;
     const IdleCause c0 = IdleCauseNow();
@@ -3083,7 +3475,7 @@ static void MapIdleStep(bool menu)
         ++g.idleSkips;
         g.lastIdleSkip = why;
         if (ModeOf(kMap) >= 2 || g.idleSkips <= 3) Log("[pageahead] map page not made in the open menu: %s", why);
-        return;
+        return true;
     }
     const double ms = g_testOn && g_testBuildMs >= 0 ? g_testBuildMs : g.lastBuildMs;
     g.idlePage = g.menuPage, g.idleAtEdge = g.atEdge;
@@ -3101,6 +3493,7 @@ static void MapIdleStep(bool menu)
             over ? "over the 28 ms red line" : "under the red line", IdleEstMs(),
             g.mapEst.gap, grew ? " (gap doubled)" : "");
     }
+    return true;
 }
 
 // game thread, MaxTickRateHook: the frame's picture is handed over, the frame-rate cap's wait comes next
@@ -3109,23 +3502,84 @@ __declspec(noinline) uint64_t MenuPageAheadFrameEdge()  // not inlined: the self
     if (!g.installed && !g_testOn) return 0;
     if (!IsGt()) return 0;
     ++g.edges;
-    if (!g.edgeDue) return 0;
+    if (!g.edgeDue) return ca::Edge();  // in the world, no menu up: ContainerSlateAhead's pieces (it asks itself whether the last frame ended there)
     g.edgeDue = false;
     const uint64_t t0 = NowUs();
     NoteMenuPage();  // the page as this frame left it: just opened, turned or closed = not now
+    ch::NotePage();
     int32_t named = 0, mode = 0;
     const bool read = g_testFreeze == -2 ? ReadMenuFreeze(&named, &mode) : (mode = g_testFreeze, named = g_testNamed, g_testFreeze >= 0);
     if (!read || named <= 0 || mode != 0) return 0;
     const uint64_t builds = g.edgeBuilds;
     g.atEdge = true;
-    MapIdleStep(true);
+    const bool tab = tp::On() && tp::Step(true);  // a page announced for the next moment goes first and keeps the others out
+    const bool part = tp::On() && pt::Edge(tab);  // its smaller parts: item rows while a page waits, else a key hint
+    const bool slate = tab && ts::Step();         // then the waiting page's Slate, if this frame still has room (TabPageSlateAhead)
+    const bool chMade = !tab && !part && !MapIdleStep(true) && ch::MenuStep(true);  // one piece per frame over all
     g.atEdge = false;
     g.edgeUs = NowUs() - t0;
-    return g.edgeBuilds != builds ? std::max<uint64_t>(g.edgeUs, 1) : 0;
+    return g.edgeBuilds != builds || chMade || part || slate || (tab && tp::st.madeNow) ? std::max<uint64_t>(g.edgeUs, 1) : 0;
 }
 
 uint64_t g_endUs = 0;
 uint64_t MenuPageAheadEndUs() { return g_endUs; }
+// one frame of a loading screen: a page (or the map page's Slate) of the older keys
+static void LoadStep(uint32_t fade, bool hooked)
+{
+    // S2-3: one frame after MenuPrebuildLoad's build (its frame 30), and nothing while it holds a whole tree (that tree is
+    // handed out at the open, so a page spare would never be used)
+    if (g.loadDone || g.loadFrames < kAfterFrames + 1 || g.stopped) return;
+    if (g_testOn ? g_testPrebuildHeld : MenuPrebuildHoldsTree()) return;
+    if (fade != g.fadeAtStart) {  // the loading screen started to end: nothing more (the world must not wait)
+        g.loadDone = true;
+        return;
+    }
+    if (!hooked && !g_testOn) {
+        g.loadDone = true;
+        ++g.skips;
+        g.lastSkip = "no fade-to-game hook";
+        if (g.skips <= 3) Log("[pageahead] nothing made ahead at this loading screen: %s", g.lastSkip);
+        return;
+    }
+    if (!g_testOn && !MakeNames()) {
+        g.loadDone = true;
+        return;
+    }
+    // one page per frame (P1 is one ~16 ms call), inventory first
+    for (int k = 0; k < kKinds; ++k) {
+        if (g.spare[k].w.obj || !g.args[k].known || g.tried[k] || ModeOf(k) == 0 || (k == kMap && g.mapStopped)) continue;
+        if (k == kMap && g.first && !GameUp()) return;  // the title screen's own loading: asked again next frame
+        const char* const why = Build(k);
+        if (why == kWaitWorld) {  // not a try: asked again next frame until the fade starts
+            if (ModeOf(k) >= 2 && !g.waitLogged) Log("[pageahead] waiting: %s", why);
+            g.waitLogged = true;
+            return;
+        }
+        g.tried[k] = true;
+        if (why) {
+            if (k == kMap) g.firstWhy = why;
+            ++g.skips;
+            g.lastSkip = why;
+            if (ModeOf(k) >= 2 || g.skips <= 3) Log("[pageahead] %s page not made ahead: %s", kKindName[k], why);
+        }
+        return;
+    }
+    // MapPageSlateAhead: the map spare's Slate in the next frame, once per loading screen (a piece of its own)
+    if (sl::Wanted() && g.spare[kMap].w.obj && !sl::BuiltFor(g.spare[kMap].w.obj) && !sl::s.triedLoad) {
+        sl::s.triedLoad = true;
+        if (const char* why = sl::Build(g.spare[kMap], false)) {
+            ++sl::s.skips;
+            sl::s.lastSkip = why;
+            if (sl::mode.load(std::memory_order_relaxed) >= 2 || sl::s.skips <= 3)
+                Log("[pageahead] map spare's Slate not built ahead: %s", why);
+        } else if (g.first) {
+            g.firstMs += sl::hs[0].c.lastMs;
+        }
+        return;
+    }
+    g.loadDone = true;
+}
+
 // game thread, NpcCreationPacing's frame end
 void MenuPageAheadFrameEnd()
 {
@@ -3188,7 +3642,18 @@ void MenuPageAheadFrameEnd()
         // without the freeze subsystem nothing is made (a menu or the main menu could not be told apart from the world)
         hn::FrameEnd(hr && hnMode == 1, !hr || hnNamed > 0, g.workMs, g.busyN ? g.busyMs[(g.busyAt + 9) % 10] : -1);
     }
-    if (m == 0 && mm == 0) return;
+    if (ca::On() || ca::Holds()) {  // ContainerSlateAhead: its own schedule too, whatever the page keys are
+        int32_t caNamed = 0, caMode = 0;
+        const bool cr = g_testFreeze == -2 ? ReadMenuFreeze(&caNamed, &caMode) : (caMode = g_testFreeze, caNamed = g_testNamed, g_testFreeze >= 0);
+        ca::FrameEnd(cr && caMode == 1, cr && caNamed <= 0 && caMode == 0);
+    }
+    const bool chOn = ch::On();
+    if (chOn || ch::Holds()) ch::FrameEnd();
+    const bool tabOn = tp::On();
+    if (tabOn || tp::st.sp.w.obj) tp::FrameEnd();
+    if (tabOn || pt::Holds()) pt::FrameEnd();
+    if (tabOn || tp::st.sp.w.obj) ts::FrameEnd();
+    if (m == 0 && mm == 0 && !chOn && !tabOn) return;
     if (g_idle.load(std::memory_order_relaxed) && !g.idleLogged) {
         g.idleLogged = true;  // Open: build in an idle open-menu frame (>= 0.3 s after the open, last frame
                               // <= 9 ms, world paused; one ~25 ms frame); not in this version
@@ -3213,7 +3678,8 @@ void MenuPageAheadFrameEnd()
         const bool menu = read && named > 0 && mode == 0;  // D2: the open menu's idle frames (a named freeze: a menu)
         g.edgeDue = menu && g.edges != g.edgesSeen;         // an edge came since the last frame end: the step runs at this frame's
         g.edgesSeen = g.edges;
-        if (!g.edgeDue) MapIdleStep(menu);
+        if (!g.edgeDue && !(tabOn && tp::Step(menu)) && !MapIdleStep(menu) && menu) ch::MenuStep(true);
+        if (chOn && read && named <= 0 && mode == 0) ch::WorldStep();
         return;
     }
     bool hooked = false;
@@ -3236,65 +3702,20 @@ void MenuPageAheadFrameEnd()
             if (no) g.firstWhy = no;
             else g.firstWhy = "no game was loaded behind this loading screen";
         }
+        if (tabOn) tp::Loading();
+        if (chOn) ch::LoadStart();  // the set let go; its arguments from the player menu if no opening taught them yet
         for (const Args& a : g.args)
             if (a.known && !g.worldAtStart) g.worldAtStart = WorldNow(a.lp.obj);
+        if (chOn && !g.worldAtStart) g.worldAtStart = ch::StartWorld();
         for (bool& t : g.tried) t = false;
         sl::s.triedLoad = false;
         DropAll(&g.dropsLoad, "next loading screen");  // made again behind it
     }
     ++g.loadFrames;
-    // S2-3: one frame after MenuPrebuildLoad's build (its frame 30), and nothing while it holds a whole tree (that tree is
-    // handed out at the open, so a page spare would never be used)
-    if (g.loadDone || g.loadFrames < kAfterFrames + 1 || g.stopped) return;
-    if (g_testOn ? g_testPrebuildHeld : MenuPrebuildHoldsTree()) return;
-    if (fade != g.fadeAtStart) {  // the loading screen started to end: nothing more (the world must not wait)
-        g.loadDone = true;
-        return;
-    }
-    if (!hooked && !g_testOn) {
-        g.loadDone = true;
-        ++g.skips;
-        g.lastSkip = "no fade-to-game hook";
-        if (g.skips <= 3) Log("[pageahead] nothing made ahead at this loading screen: %s", g.lastSkip);
-        return;
-    }
-    if (!g_testOn && !MakeNames()) {
-        g.loadDone = true;
-        return;
-    }
-    // one page per frame (P1 is one ~16 ms call), inventory first
-    for (int k = 0; k < kKinds; ++k) {
-        if (g.spare[k].w.obj || !g.args[k].known || g.tried[k] || ModeOf(k) == 0 || (k == kMap && g.mapStopped)) continue;
-        if (k == kMap && g.first && !GameUp()) return;  // the title screen's own loading: asked again next frame
-        const char* const why = Build(k);
-        if (why == kWaitWorld) {  // not a try: asked again next frame until the fade starts
-            if (ModeOf(k) >= 2 && !g.waitLogged) Log("[pageahead] waiting: %s", why);
-            g.waitLogged = true;
-            return;
-        }
-        g.tried[k] = true;
-        if (why) {
-            if (k == kMap) g.firstWhy = why;
-            ++g.skips;
-            g.lastSkip = why;
-            if (ModeOf(k) >= 2 || g.skips <= 3) Log("[pageahead] %s page not made ahead: %s", kKindName[k], why);
-        }
-        return;
-    }
-    // MapPageSlateAhead: the map spare's Slate in the next frame, once per loading screen (a piece of its own)
-    if (sl::Wanted() && g.spare[kMap].w.obj && !sl::BuiltFor(g.spare[kMap].w.obj) && !sl::s.triedLoad) {
-        sl::s.triedLoad = true;
-        if (const char* why = sl::Build(g.spare[kMap], false)) {
-            ++sl::s.skips;
-            sl::s.lastSkip = why;
-            if (sl::mode.load(std::memory_order_relaxed) >= 2 || sl::s.skips <= 3)
-                Log("[pageahead] map spare's Slate not built ahead: %s", why);
-        } else if (g.first) {
-            g.firstMs += sl::s.lastMs;
-        }
-        return;
-    }
-    g.loadDone = true;
+    LoadStep(fade, hooked);
+    // CharPageAhead, once the pages of the other keys are done (or stopped): behind the same screen, after them
+    if (chOn && (g.loadDone || g.stopped) && g.loadFrames > kAfterFrames && !(g_testOn ? g_testPrebuildHeld : MenuPrebuildHoldsTree()))
+        ch::LoadStep(fade != g.fadeAtStart, hooked || g_testOn);
 }
 
 // MapIconAhead, before the session's first map opening: the held spare page (its world map holds the marker class), the local
@@ -3313,6 +3734,64 @@ void SetMenuHintAhead(int mode)
     if (g.installed || g_testOn) hn::mode.store(mode, std::memory_order_relaxed);
 }
 
+// the place of the input component's old-style key events, looked for once: TabPageAhead and ContainerSlateAhead read it on the game thread
+static bool KeySitesFound()
+{
+    static int found = -1;
+    if (found < 0) found = TabPageFindSites(Game(), &tp::g_sites);
+    return found > 0;
+}
+// monitor thread (and the start-up). Nothing is patched: the key lives in MenuPageAhead's hook, which MapPageAhead installs by default
+void SetTabPageAhead(int mode)
+{
+    if (mode > 1) mode = 1;  // values 2 to 4 (compare, any class with times, times only) are lab only
+    static bool looked = false, said = false;
+    if (mode && !g.installed && !g_testOn) {
+        if (!said) Log("[tabpage] TabPageAhead is on, but the hook it needs (MapPageAhead's) was not installed when the game started: pages are made the game's way (it takes a restart, with NpcCreationPacing not 0)");
+        said = true;
+        mode = 0;
+    }
+    if (mode && !looked && !g_testOn) {
+        looked = true;
+        const bool ok = KeySitesFound();
+        Log("[tabpage] TabPageAhead %d%s: magic page can be made ahead, inventory page %s", mode, tp::kPrints[0].page && tp::kPrints[1].page ? "" : " (the values of the game's own pages are not known yet: at 1 nothing is made)",
+            ok ? "too (its old-style key events can be held)" : "NOT (the place of its old-style key events was not found by its bytes): made the game's way");
+    }
+    g_tabMode.store(mode, std::memory_order_release);
+    SetMenuFigurePageLater(mode >= 1 && mode <= 3 && (pt::g_parts.load() & pt::kFigure));
+}
+
+// TabPageSlateAhead (lab key for now; monitor thread, live): 0 off, 1 the audited classes, 2 (lab) the deny list alone. In a public build the
+// part stays off until it has been run and reviewed.
+void SetTabPageSlateAhead(int value)
+{
+    value = 0;
+    value = value < 0 ? 0 : value > 2 ? 2 : value;
+    if (sl::tabMode.exchange(value, std::memory_order_relaxed) != value) Log("[tabpage] TabPageSlateAhead=%d", value);
+}
+// ContainerSlateAhead (lab key for now; monitor thread, live): 0 off, 1 the game's own classes, 2 (lab) every second opening the game's, with
+// comparisons, 3 (lab) any class, with UE4SS and times. In a public build it stays off until it has been run and reviewed.
+void SetContainerSlateAhead(int value, int parts)
+{
+    value = 0;
+    value = value < 0 ? 0 : value > 3 ? 3 : value;
+    parts &= ca::kAllParts;
+    static bool said = false;
+    if (value && !g.installed && !g_testOn) {
+        if (!said) Log("[container] ContainerSlateAhead is on, but the hook it needs (MapPageAhead's) was not installed when the game started: containers open the game's way (it takes a restart, with NpcCreationPacing not 0)");
+        said = true;
+        value = 0;
+    }
+    if (value && !g_testOn) {  // for the check of the session's first row; without it no rows, as TabPageAhead makes no Inventory page then
+        static bool told = false;
+        const bool ok = KeySitesFound();
+        ca::g_keySites.store(ok, std::memory_order_relaxed);
+        if (!ok && !told) told = true, Log("[container] the place of the old-style key events was not found by its bytes: item rows are made the game's way (key hints and drawing objects as set)");
+    }
+    const int wasParts = ca::g_parts.exchange(parts, std::memory_order_relaxed);
+    sl::contMode.store(value && (parts & ca::kSlate) ? 1 : 0, std::memory_order_relaxed);
+    if (ca::g_mode.exchange(value, std::memory_order_acq_rel) != value || (value && wasParts != parts)) Log("[container] ContainerSlateAhead=%d, parts %d", value, parts);
+}
 void SetMapPageAhead(int mode, int idle, int slate)
 {
     g_mapIdle.store(idle, std::memory_order_relaxed);
@@ -3324,6 +3803,11 @@ void LogMenuPageAheadStats()
 {
     if (!g.installed) return;
     hn::Stats();
+    ch::Stats();
+    tp::Stats();
+    pt::Stats();
+    ts::Stats();
+    ca::Stats();
     static uint64_t mapLogged = 0;
     const uint64_t ms = g.mapBuilds + g.mapUsed + g.mapImageRefusals + g.mapBindRefusals + g.idleSkips + g.bindsLeaked + g.bindsFreed +
                         g.verifies + g.treeCuts + (g.mapStopped ? 1 : 0) + g.mapEst.asides;
@@ -3344,16 +3828,16 @@ void LogMenuPageAheadStats()
             static_cast<unsigned long long>(g.mapEst.asides), g.mapEst.gap, g.mapStopped ? "; map spares off for this session" : "");
     }
     static uint64_t slLogged = 0;
-    const uint64_t ss = sl::s.builds + sl::s.adopted + sl::s.notAdopted + sl::s.released + sl::s.skips + sl::s.armedLost;
+    const uint64_t ss = sl::hs[0].c.builds + sl::hs[0].c.adopted + sl::hs[0].c.notAdopted + sl::hs[0].c.released + sl::s.skips + sl::hs[0].c.armedLost;
     if (sl::mode.load(std::memory_order_relaxed) && ss != slLogged) {
         slLogged = ss;
         Log("[pageahead] map Slate ahead: built %llu (%llu in the open menu; last %d subtrees, %d widgets, %d held calls, %.2f ms), "
             "subtrees adopted at an open %llu (last open's held calls %.2f ms), not adopted %llu, given back %llu, not built %llu "
             "(last: %s), page take missed %llu%s",
-            static_cast<unsigned long long>(sl::s.builds), static_cast<unsigned long long>(sl::s.idleBuilds), sl::s.lastRoots,
-            sl::s.lastWidgets, sl::s.lastRecs, sl::s.lastMs, static_cast<unsigned long long>(sl::s.adopted), sl::s.lastReplayMs,
-            static_cast<unsigned long long>(sl::s.notAdopted), static_cast<unsigned long long>(sl::s.released),
-            static_cast<unsigned long long>(sl::s.skips), sl::s.lastSkip, static_cast<unsigned long long>(sl::s.armedLost),
+            static_cast<unsigned long long>(sl::hs[0].c.builds), static_cast<unsigned long long>(sl::s.idleBuilds), sl::hs[0].c.lastRoots,
+            sl::hs[0].c.lastWidgets, sl::hs[0].c.lastRecs, sl::hs[0].c.lastMs, static_cast<unsigned long long>(sl::hs[0].c.adopted), sl::hs[0].c.lastReplayMs,
+            static_cast<unsigned long long>(sl::hs[0].c.notAdopted), static_cast<unsigned long long>(sl::hs[0].c.released),
+            static_cast<unsigned long long>(sl::s.skips), sl::s.lastSkip, static_cast<unsigned long long>(sl::hs[0].c.armedLost),
             sl::s.stopped ? "; off for this session" : "");
     }
     const uint64_t sum = g.builds + g.used + g.dropsLoad + g.dropsSettings + g.dropsGone + g.dropsWorld + g.dropsStock + g.refusals + g.skips;
@@ -3732,11 +4216,11 @@ int MapPageAheadTestSteps()
         static uint64_t mem[3][12];
         for (int s = 0; s < 3; ++s)
             for (int q = 0; q < 12; ++q) mem[s][q] = static_cast<uint64_t>(s * 100 + q);
-        g_nSeg = 0, g_segFull = false;
-        AddSeg(mem[0], 96), AddSeg(nullptr, 64), AddSeg(mem[1], 56), AddSeg(mem[2], 8);
-        g_segPage = mem, g_segTree = 3;
+        g_mapImg.n = 0, g_mapImg.full = false;
+        AddSeg(g_mapImg, mem[0], 96), AddSeg(g_mapImg, nullptr, 64), AddSeg(g_mapImg, mem[1], 56), AddSeg(g_mapImg, mem[2], 8);
+        g_mapImg.page = mem, g_mapImg.tree = 3;
         uint64_t h0 = 0;
-        check(g_nSeg == 3 && SegHash(&h0) && ImageSame(mem, h0, 3), "fresh image: the same memory passes");
+        check(g_mapImg.n == 3 && SegHash(g_mapImg, &h0) && ImageSame(mem, h0, 3), "fresh image: the same memory passes");
         int missed = 0;
         for (int s = 0; s < 3; ++s)
             for (int q = 0; q < (s == 0 ? 12 : s == 1 ? 7 : 1); ++q)
@@ -3747,9 +4231,9 @@ int MapPageAheadTestSteps()
         std::swap(mem[0][1], mem[0][5]);
         mem[1][7] = 1, mem[2][1] = 1;
         check(ImageSame(mem, h0, 3) && !ImageSame(mem, h0, 4) && !ImageSame(mem[0] + 1, h0, 3), "fresh image: memory outside it does not count, another page or size refuses");
-        g_seg[1].p = nullptr;
+        g_mapImg.seg[1].p = nullptr;
         check(!ImageSame(mem, h0, 3), "fresh image: memory that is gone refuses");
-        g_nSeg = 0, g_segPage = nullptr;
+        g_mapImg.n = 0, g_mapImg.page = nullptr;
     }
     g_testImage = &TestImage;
     g_testComp = g_tComp, g_testCompSize = 0x100;
@@ -4100,7 +4584,13 @@ struct FakeW {
     int id;
     uint8_t pair[32];  // MyWidget / MyGCWidget (s.myOff = 16)
 };
-FakeW g_slW[8];
+FakeW g_slW[8], g_slW2[8], g_slW3[8];  // three pages of the same shape (one per set)
+FakeW* SlBase(void* w)
+{
+    for (FakeW* const p : {g_slW2, g_slW3})
+        if (w >= static_cast<void*>(p) && w < static_cast<void*>(p + 8)) return p;
+    return g_slW;
+}
 bool g_slPairCheck = false;
 void FakeSync(void* w)
 {
@@ -4112,7 +4602,12 @@ void FakeSync(void* w)
     if (g_slPairCheck && !f->pair[0]) g_slTrace[g_slTraceN++] = '!';
     if (g_slPairCheck && f->id == 3 && (g_slW[4].pair[0] || g_slW[1].pair[0])) g_slTrace[g_slTraceN++] = '#';
 }
-void FakeRebuilt(void* w) { if (g_slTraceN < 250) g_slTrace[g_slTraceN++] = 'R', g_slTrace[g_slTraceN++] = static_cast<char>('0' + static_cast<FakeW*>(w)->id); }
+int g_slAddIn = -1;  // the start script of this widget adds widget 7 to a panel (sl::testParent says which)
+void FakeRebuilt(void* w)
+{
+    if (g_slTraceN < 250) g_slTrace[g_slTraceN++] = 'R', g_slTrace[g_slTraceN++] = static_cast<char>('0' + static_cast<FakeW*>(w)->id);
+    if (g_slAddIn >= 0 && static_cast<FakeW*>(w)->id == g_slAddIn) sl::BeforeTake(&SlBase(w)[7]), sl::AfterTake(&SlBase(w)[7]);
+}
 void* g_slVt[0x200 / 8];
 // page 0 -> 1, 2; 1 -> 3, 4; 2 (excluded) -> 5, 6 (excluded); 7 = a widget outside the page
 int SlTestChildren(void* w, void** out, int)
@@ -4121,7 +4616,7 @@ int SlTestChildren(void* w, void** out, int)
     const int kids[8][2] = {{1, 2}, {3, 4}, {5, 6}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}, {-1, -1}};
     int n = 0;
     for (int k : kids[id])
-        if (k >= 0) out[n++] = &g_slW[k];
+        if (k >= 0) out[n++] = &SlBase(w)[k];
     return n;
 }
 bool SlTestDenied(void* w) { const int id = static_cast<FakeW*>(w)->id; return id == 2 || id == 6; }
@@ -4129,9 +4624,10 @@ bool g_slStray = false;
 void SlTestTake(void* root)  // stock TakeWidget_Private order: children's (Sync, Rebuilt) first, the root's last
 {
     const int id = static_cast<FakeW*>(root)->id;
+    FakeW* const page = SlBase(root);
     if (id == 1) {
-        for (int c : {3, 4}) g_slW[c].pair[0] = static_cast<uint8_t>(c + 1), sl::SyncThunk(&g_slW[c]), sl::RebuiltThunk(&g_slW[c]);
-        if (g_slStray) sl::SyncThunk(&g_slW[7]), sl::RebuiltThunk(&g_slW[7]);
+        for (int c : {3, 4}) page[c].pair[0] = static_cast<uint8_t>(c + 1), sl::SyncThunk(&page[c]), sl::RebuiltThunk(&page[c]);
+        if (g_slStray) sl::SyncThunk(&page[7]), sl::RebuiltThunk(&page[7]);
     }
     static_cast<FakeW*>(root)->pair[0] = static_cast<uint8_t>(id + 1);  // RebuildWidget returned: MyWidget set
     sl::SyncThunk(root), sl::RebuiltThunk(root);
@@ -4144,7 +4640,7 @@ int MapPageSlateTestSteps()
     auto check = [&](bool ok, const char* what) {
         if (!ok) {
             ++fails;
-            Log("[pageahead] map Slate self-test FAILED: %s", what);
+            Log("[pageahead] map Slate self-test FAILED (set %d): %s", sl::SetNow(), what);
         }
     };
     const sl::St savedS = sl::s;
@@ -4154,7 +4650,6 @@ int MapPageSlateTestSteps()
     g_tImg = 5;
     g_slVt[0x100 / 8] = reinterpret_cast<void*>(&FakeSync);
     g_slVt[0x108 / 8] = reinterpret_cast<void*>(&FakeRebuilt);
-    for (int i = 0; i < 8; ++i) g_slW[i] = FakeW{g_slVt, i, {}};
     sl::s = sl::St{};
     sl::s.vtSync = 0x100, sl::s.vtRebuilt = 0x108, sl::s.found = true;
     sl::s.myOff = static_cast<int>(offsetof(FakeW, pair));
@@ -4164,18 +4659,37 @@ int MapPageSlateTestSteps()
         return true;
     };
     sl::testChildren = &SlTestChildren, sl::testDenied = &SlTestDenied, sl::testTake = &SlTestTake, sl::testRelease = &SlTestRelease;
-    sl::mode.store(1);
+    auto trace = [&]() { g_slTrace[g_slTraceN] = 0; return std::string_view(g_slTrace, static_cast<size_t>(g_slTraceN)); };
+    const sl::Cnt savedC[sl::kSets] = {sl::hs[0].c, sl::hs[1].c, sl::hs[2].c};
+    const auto fresh = [&] {
+        for (int i = 0; i < 8; ++i) g_slW[i] = FakeW{g_slVt, i, {}}, g_slW2[i] = FakeW{g_slVt, i, {}};
+        g_slReleased = 0, g_slTraceN = 0, g_tImg = 5, g_slStray = false, g_slPairCheck = false;
+        sl::s.stopped = sl::s.contStopped = false, sl::s.restoreClash = 0, sl::nRel = 0;
+        for (int k = 0; k < sl::kSets; ++k) {
+            const sl::Use u(k);
+            sl::ResetHeld();
+            sl::hp->c = sl::Cnt{};
+        }
+    };
+    // every step with each of the three sets: the map page's, a waiting tab page's (TabPageSlateAhead), the container menu's (ContainerSlateAhead;
+    // what is its own, a page that stays, is in ContainerAheadTestSteps)
+    for (int set = 0; set < sl::kSets; ++set) {
+    const sl::Use use(set);
+    std::atomic<int>& key = set == sl::kSetCont ? sl::contMode : set == sl::kSetTab ? sl::tabMode : sl::mode;
+    const auto off = [&] { return set == sl::kSetCont ? sl::s.contStopped && !sl::s.stopped : sl::s.stopped && !sl::s.contStopped; };  // the container's switch-off is its own
+    fresh();
+    key.store(1);
+    check(sl::Wanted(), "the set's own key switches it on");
     Spare sp;
     sp.w = Weak{&g_slW[0], 0, 0};
     sp.image = 5, sp.treeN = 7;
-    auto trace = [&]() { g_slTrace[g_slTraceN] = 0; return std::string_view(g_slTrace, static_cast<size_t>(g_slTraceN)); };
     // the thunks pass through while no build runs
     g_slTraceN = 0;
     sl::SyncThunk(&g_slW[3]), sl::RebuiltThunk(&g_slW[3]);
     check(trace() == "S3R3", "the tail's thunks make the virtual calls when no build runs");
     // build: subtrees 1 (whole) and 5 (under the excluded 2); nothing called, everything held
     g_slTraceN = 0;
-    check(!sl::Build(sp, false) && sl::h.n == 2 && sl::h.r[0].w == &g_slW[1] && sl::h.r[1].w == &g_slW[5] && sl::h.nRec == 8 &&
+    check(!sl::Build(sp, false) && sl::hp->n == 2 && sl::hp->r[0].w == &g_slW[1] && sl::hp->r[1].w == &g_slW[5] && sl::hp->nRec == 8 &&
               g_slTraceN == 0 && sl::BuiltFor(&g_slW[0]),
           "two subtrees built ahead (the clean one and the clean one under an excluded widget), their calls held");
     check(pairs({1, 3, 4, 5}, false), "S2-1: the built widgets' MyWidget / MyGCWidget set aside (zero) after the build");
@@ -4196,55 +4710,136 @@ int MapPageSlateTestSteps()
                                          "widget's pointers back right before its Sync, later ones still aside");
     check(pairs({1, 3, 4, 5}, true) && sl::s.restoreClash == 0, "all pointers back after the replay");
     sl::AfterTake(&g_slW[0]);
-    check(sl::s.adopted == 2 && sl::s.notAdopted == 0 && !sl::h.page && g_slReleased == 0, "both adopted, the set closed");
+    check(sl::hp->c.adopted == 2 && sl::hp->c.notAdopted == 0 && !sl::hp->page && g_slReleased == 0, "both adopted, the set closed");
     // a root the open never takes: given back at the page's take, its calls never made
     g_slTraceN = 0;
     check(!sl::Build(sp, false), "built again");
     sl::Arm(&g_slW[0]);
     sl::AfterTake(&g_slW[1]);
     sl::AfterTake(&g_slW[0]);
-    check(trace() == "S3R3S4R4S1R1" && sl::s.notAdopted == 1 && g_slReleased == 1 && !sl::h.page,
+    check(trace() == "S3R3S4R4S1R1" && sl::hp->c.notAdopted == 1 && g_slReleased == 1 && !sl::hp->page,
           "an unadopted subtree is given back at the page's take");
     // a dropped spare: its roots given back over the frame ends, then the page let go
     g_slReleased = 0;
     check(!sl::Build(sp, false), "built a third time");
-    check(sl::OnDrop(sp.w) && !sl::h.page && sl::nRel == 2, "a drop queues both roots");
+    check(sl::OnDrop(sp.w) && !sl::hp->page && sl::nRel == 2, "a drop queues both roots");
     sl::ReleaseSome(1);
     check(g_slReleased == 1 && sl::nRel == 1, "one release per budget unit");
     sl::ReleaseSome(24);
     check(g_slReleased == 2 && sl::nRel == 0, "the rest at the next frame end");
     check(!sl::OnDrop(sp.w), "nothing held: the drop un-roots at once");
     check(pairs({1, 3, 4, 5}, true), "a dropped set's pointers back");
+    // the same with a time limit: at least one a frame, no more once the time is used up
+    check(!sl::Build(sp, false) && sl::OnDrop(sp.w) && sl::nRel == 2, "built and dropped again");
+    sl::testRelMs = 3, g_slReleased = 0;
+    sl::ReleaseSome(24, 2.0);
+    check(g_slReleased == 1 && sl::nRel == 1 && sl::hp->c.relMs == 3, "one release of 3 ms uses a frame's 2 ms up");
+    sl::ReleaseSome(24, 2.0);
+    check(g_slReleased == 2 && sl::nRel == 0 && sl::hp->c.relWorstMs == 3, "the other one in the next frame");
+    sl::testRelMs = 0;
+    // a root that went away: nothing is written into its widgets
+    for (int i = 0; i < 8; ++i) g_slW[i] = FakeW{g_slVt, i, {}};
+    check(!sl::Build(sp, false), "built for a root that goes");
+    g_testDead = &g_slW[1], g_slReleased = 0;
+    {
+        const uint64_t leaked = sl::s.leaked;
+        check(sl::OnDrop(sp.w) && pairs({1, 3, 4}, false) && pairs({5}, true), "a dropped set with a root that went: its widgets are not written to, the other root's are");
+        sl::ReleaseSome(24);
+        check(sl::nRel == 0 && g_slReleased == 1 && sl::s.leaked == leaked + 1, "that root's Slate is left alone, the other one given back");
+    }
+    g_testDead = nullptr;
+    for (int i = 0; i < 8; ++i) g_slW[i] = FakeW{g_slVt, i, {}};
     // S2-2: an armed set whose page take never comes: given back in that frame end, not later
     g_slReleased = 0;
     check(!sl::Build(sp, false), "built a fourth time");
     sl::Arm(&g_slW[0]);
     for (int f = 0; f < 120; ++f) sl::FrameEnd();
-    check(sl::h.armed && g_slReleased == 0, "armed: nothing given back for 120 frames");
+    check(sl::hp->armed && g_slReleased == 0, "armed: nothing given back for 120 frames");
     sl::FrameEnd();
-    check(!sl::h.page && g_slReleased == 2 && sl::nRel == 0 && sl::s.armedLost == 1 && pairs({1, 3, 4, 5}, true),
+    check(!sl::hp->page && g_slReleased == 2 && sl::nRel == 0 && sl::hp->c.armedLost == 1 && pairs({1, 3, 4, 5}, true),
           "after 120 frames without the page's take: both roots given back in that frame end, pointers back");
     // S3-4: a nested widget taken before its root: its pointers back, counted, the lever stops after the open
     check(!sl::Build(sp, false), "built a fifth time");
     sl::Arm(&g_slW[0]);
     sl::BeforeTake(&g_slW[3]);
-    check(sl::s.earlyTakes == 1 && pairs({3}, true) && pairs({4}, false) && sl::s.stopped, "an early nested take counted");
+    check(sl::hp->c.earlyTakes == 1 && pairs({3}, true) && pairs({4}, false) && off(), "an early nested take counted");
     sl::AfterTake(&g_slW[0]);
-    sl::s.stopped = false;
+    sl::s.stopped = sl::s.contStopped = false;
     // a held call outside the subtree: everything given back, the lever stops
     g_slReleased = 0, g_slStray = true;
-    check(sl::Build(sp, false) != nullptr && sl::s.stopped && g_slReleased == 1 && !sl::h.page,
+    check(sl::Build(sp, false) != nullptr && off() && g_slReleased == 1 && !sl::hp->page,
           "a call for a widget outside the subtree: given back and stopped for the session");
     check(sl::Build(sp, false) != nullptr && !sl::Wanted(), "stopped: no more builds");
     g_slStray = false;
     // a changed spare is not built
-    sl::s.stopped = false;
+    sl::s.stopped = sl::s.contStopped = false;
     g_tImg = 6;
-    check(sl::Build(sp, false) != nullptr && !sl::h.page, "a spare whose image changed is not built");
+    check(sl::Build(sp, false) != nullptr && !sl::hp->page, "a spare whose image changed is not built");
+    key.store(0);
+    check(!sl::Wanted(), "its key off: not wanted");
+    }
+    // both sets at once (a map spare keeps its Slate while a tab page is built, handed out and taken)
+    {
+        fresh();
+        sl::mode.store(1), sl::tabMode.store(1);
+        Spare a, b;
+        a.w = Weak{&g_slW[0], 0, 0}, b.w = Weak{&g_slW2[0], 0, 0};
+        a.image = b.image = 5, a.treeN = b.treeN = 7;
+        check(!sl::Build(a, false) && sl::SetNow() == sl::kSetMap && sl::hs[0].n == 2, "two sets: the map's built (the set in use is the map's unless one is chosen)");
+        {
+            const sl::Use u(sl::kSetTab);
+            check(!sl::BuiltFor(&g_slW[0]) && !sl::Build(b, false) && sl::hp->n == 2 && sl::hp->r[0].w == &g_slW2[1] && sl::BuiltFor(&g_slW2[0]), "two sets: the tab page's built while the map's is held");
+            sl::Arm(&g_slW2[0]);
+        }
+        check(sl::SetNow() == sl::kSetMap && sl::hs[0].n == 2 && sl::hs[0].nRec == 8 && !sl::hs[0].armed && sl::hs[1].armed, "two sets: the map's set untouched by the other's build");
+        g_slTraceN = 0;
+        sl::BeforeTake(&g_slW[1]), sl::AfterTake(&g_slW[1]);  // a root of the set that is not handed out: nothing
+        check(g_slTraceN == 0 && pairs({1, 3, 4, 5}, false), "two sets: a take in the held (not handed out) set replays nothing");
+        sl::BeforeTake(&g_slW2[5]), sl::AfterTake(&g_slW2[5]), sl::BeforeTake(&g_slW2[1]), sl::AfterTake(&g_slW2[1]), sl::AfterTake(&g_slW2[0]);
+        check(trace() == "S5R5S3R3S4R4S1R1" && sl::hs[1].c.adopted == 2 && sl::hs[0].c.adopted == 0 && !sl::hs[1].page && sl::hs[0].page == &g_slW[0] && g_slReleased == 0,
+              "two sets: the tab page's roots replayed and counted for it, its set closed, the map's still held");
+        // the map's own walk is still its own: a nested widget of it taken early is found by it (S3-4)
+        sl::Arm(&g_slW[0]);
+        sl::BeforeTake(&g_slW[3]);
+        check(sl::hs[0].c.earlyTakes == 1 && sl::hs[1].c.earlyTakes == 0 && sl::s.stopped, "two sets: the map's walk survived the other set's walk");
+        sl::AfterTake(&g_slW[0]);
+        sl::s.stopped = false;
+        // both handed out in the same frame: each take replays its own set's calls only
+        fresh();
+        check(!sl::Build(a, false), "two sets: map built again");
+        {
+            const sl::Use u(sl::kSetTab);
+            check(!sl::Build(b, false), "two sets: tab built again");
+            sl::Arm(&g_slW2[0]);
+        }
+        sl::Arm(&g_slW[0]);
+        sl::BeforeTake(&g_slW[5]), sl::AfterTake(&g_slW[5]);
+        check(trace() == "S5R5" && sl::hs[0].c.adopted == 1 && sl::hs[1].c.adopted == 0 && g_slW2[5].pair[0] == 0, "two sets, both handed out: the map's root replays the map's calls only");
+        sl::AfterTake(&g_slW[0]);
+        check(g_slReleased == 1 && sl::hs[0].c.released == 1 && sl::hs[1].c.released == 0 && sl::hs[1].armed && sl::hs[1].n == 2, "two sets: the map's page take closes the map's set only");
+        // a dropped tab page: its roots queued and released on its own count
+        {
+            const sl::Use u(sl::kSetTab);
+            sl::hp->armed = false;
+            check(sl::OnDrop(b.w) && sl::nRel == 2 && !sl::hp->page, "two sets: the tab page's drop queues its roots");
+        }
+        sl::FrameEnd();
+        check(sl::nRel == 0 && sl::hs[1].c.released == 2 && sl::hs[0].c.released == 1 && sl::SetNow() == sl::kSetMap, "two sets: queued roots are released on their own set's count");
+        // 120 frames without the page's take, per set
+        fresh();
+        check(!sl::Build(a, false), "two sets: map built a third time");
+        {
+            const sl::Use u(sl::kSetTab);
+            check(!sl::Build(b, false), "two sets: tab built a third time");
+            sl::Arm(&g_slW2[0]);
+        }
+        for (int f = 0; f < 121; ++f) sl::FrameEnd();
+        check(sl::hs[1].c.armedLost == 1 && !sl::hs[1].page && sl::hs[0].page == &g_slW[0] && sl::hs[0].c.armedLost == 0 && g_slReleased == 2, "two sets: the armed one is given back after 120 frames, the held one stays");
+        sl::mode.store(0), sl::tabMode.store(0);
+    }
+    fresh();
+    for (int k = 0; k < sl::kSets; ++k) sl::hs[k].c = savedC[k];
     sl::testChildren = nullptr, sl::testDenied = nullptr, sl::testTake = nullptr, sl::testRelease = nullptr;
-    sl::mode.store(0);
-    sl::ResetHeld();
-    sl::nRel = 0;
     sl::s = savedS;
     g_slPairCheck = false;
     g_tImg = 1;
@@ -4451,5 +5046,713 @@ int MenuHintAheadTestSteps()
     g_testOn = false;
     return fails;
 }
+
+// ---- self-test (CharPageAhead): records, learning, the schedule, hand-out and letting go of page and rows with fakes
+namespace {
+alignas(8) uint8_t g_chObj[2][0x40];       // the made pages, in turn
+alignas(8) uint8_t g_chP3[2][0x40];        // their third parts
+alignas(8) uint8_t g_chRows[256][8];
+int g_chMade = 0, g_chRow = 0, g_chRowBinds = 0;
+uint64_t g_chRowSig = 5;
+bool g_chRowNone = false;
+void* ChMake(int k)
+{
+    if (k != kStats) return TestMakeMap(k);
+    ch::testP3 = g_chP3[g_chMade % 2];
+    if (g_tAppend) TestAppend(3);
+    return g_chObj[g_chMade++ % 2];
+}
+void* ChRow(void*)
+{
+    if (g_chRowBinds) TestAppend(g_chRowBinds);
+    ++g_chRow;
+    return g_chRowNone ? nullptr : g_chRows[(g_chRow - 1) % 256];
+}
+uint8_t* g_chTree[2][4];  // two fake trees of three objects
+int ChTree(void* root, void** out, int max)
+{
+    const int t = root == g_chTree[1][0];
+    int n = 0;
+    for (; n < 3 && n < max; ++n) out[n] = g_chTree[t][n];
+    return n;
+}
+}  // namespace
+int CharPageLiveSwitchTest(int mode)
+{
+    const bool was = g.installed;
+    g.installed = true;
+    SetCharPageAhead(mode);
+    const int now = ch::Mode();
+    g_charMode.store(0);
+    g.installed = was;
+    return now;
+}
+int CharPageAheadTestSteps()
+{
+    int fails = 0;
+    auto check = [&](bool ok, const char* what) {
+        if (!ok) {
+            ++fails;
+            Log("[charpage] self-test FAILED: %s", what);
+        }
+    };
+    const State saved = g;
+    const ch::St savedSt = ch::st;
+    g = State{};
+    g_testOn = true;
+    {   // two held pages, two records (the map's stayed valid only as long as no second image was taken)
+        alignas(8) static uint64_t obj[6][8];
+        static const int32_t size = 0x40;
+        static uint8_t big[0x80];
+        memcpy(big + kStructSize, &size, 4);
+        for (int i = 0; i < 6; ++i) {
+            for (int q = 0; q < 8; ++q) obj[i][q] = static_cast<uint64_t>(100 * i + q);
+            void* const c = big;
+            memcpy(reinterpret_cast<uint8_t*>(obj[i]) + kObjClass, &c, 8);
+            g_chTree[i / 3][i % 3] = reinterpret_cast<uint8_t*>(obj[i]);
+        }
+        g_testTree = &ChTree;
+        int nm = 0, nc = 0;
+        const uint64_t m = ImageOf(obj[0], &nm), c = ImageOf(obj[3], &nc, g_charImg);
+        check(m && c && nm == 3 && nc == 3 && ImageSame(obj[0], m, nm) && ImageSame(obj[3], c, nc, g_charImg), "records: the map's spare and the Character page's both valid at the same time");
+        obj[4][6] ^= 1;
+        check(ImageSame(obj[0], m, nm) && !ImageSame(obj[3], c, nc, g_charImg), "records: a write to one refuses that one only");
+        obj[4][6] ^= 1, obj[2][6] ^= 1;
+        check(!ImageSame(obj[0], m, nm) && ImageSame(obj[3], c, nc, g_charImg), "records: and the other way round");
+        g_testTree = nullptr;
+        g_mapImg.n = g_charImg.n = 0, g_mapImg.page = g_charImg.page = nullptr;
+    }
+    static uint8_t outer[8], world0[8], world[8], lp[8], strange[0x40];
+    alignas(8) static uint8_t cls[0x40], rowCls[0x40], otherRow[0x40];
+    const NameId name{77, 0};
+    memcpy(cls + kObjName, &name, 8);
+    g_testMake = &ChMake;
+    g_testImage = &TestImage;
+    g_testVt = &TestVt;
+    g_testComp = g_tComp, g_testCompSize = 0x100;
+    g_testFreeBind = [](void*) {};
+    ch::testRow = &ChRow;
+    ch::testSig = [](void*) { return g_chRowSig; };
+    ch::Print list{0, reinterpret_cast<uint64_t>(cls), 0x5EED, reinterpret_cast<uint64_t>(rowCls)};
+    static const ch::Print* listAt;
+    listAt = &list;
+    auto frames = [](int freeze, int n) {
+        g_testFreeze = freeze;
+        for (int i = 0; i < n; ++i) MenuPageAheadFrameEnd();
+    };
+    auto session = [&](int mode) {  // this key alone: all others 0
+        g = State{};
+        ch::st = ch::St{};
+        g.orig = &TestOrig;
+        g.cls[kStats] = name;
+        SetMenuPageAhead(0, 32, 0, 0, 0);
+        SetMapPageAhead(0, 1, 0);
+        SetMenuHintAhead(0);
+        SetCharPageAhead(mode);
+        g_testWorld = world0;
+        g_testDepth = 0, g_testFade = 0, g_testGameUp = 1, g_testUe4ss = 0, g_testNamed = 0, g_testMenuPage = -2, g_testNowUs = -1;
+        g_testSinceOpenUs = 400000, g_testBuildMs = 9, g_testAgeUs = 0;
+        g_tImg = 1, g_tAppend = true, g_tStock = 0, g_tMade = 0;
+        g_chMade = g_chRow = g_chRowBinds = 0, g_chRowSig = 5;
+        ch::testStats = nullptr, ch::testShell = false, ch::testPopup = false, ch::testEpoch = 0, ch::testInput = 0, ch::testSlate = nullptr;
+        ch::testRowMs = 0.4, ch::testP3 = nullptr, ch::testPrint = listAt, ch::testIcons = 0;
+        hn::testBusy = -1;
+        TestComp(3, 60, 2);
+    };
+    auto calm = [](double busy) {
+        for (int i = 0; i < 10; ++i) g.intMs[i] = 16.7, g.busyMs[i] = busy;
+        g.busyN = 10;
+    };
+    auto create = [&](int depth) {
+        g_testDepth = depth;
+        void* const r = CreateHook(outer, cls, 0, g_testWorld, lp);
+        g_testDepth = 0;
+        return r;
+    };
+    auto learn = [&] {  // one opening by the game with its fill of 23 rows, then closed
+        const bool stock = create(1) == g_fakeStock;
+        ch::testP3 = strange;
+        int asked = 0;
+        for (int i = 0; i < 23; ++i) asked += CharPageRow(rowCls, strange) == nullptr;
+        frames(0, 1);
+        return stock && asked == 23;
+    };
+    auto load = [&](void* to) {
+        frames(1, 1);
+        g_testWorld = to;
+        frames(1, kAfterFrames + 1);
+    };
+    // the list of the game's own classes
+    session(1);
+    ch::testPrint = nullptr;
+    check(learn() && ch::st.args.known, "an opening by the game teaches the arguments");
+    load(world);
+    check(g_chMade == 0, "value 1: nothing is made for classes that are not on the list");
+    session(1);
+    list.page = 1;
+    learn(), load(world);
+    check(g_chMade == 0 && ch::st.args.known, "value 1: nor when the session's own page showed other parts than the list's");
+    list.page = 0x5EED;
+    // behind a loading screen: page, then rows by time; the key alone
+    session(1);
+    check(CreateHook(outer, cls, 0, world0, lp) == g_fakeStock && !ch::st.args.known, "a create outside the player menu teaches nothing");
+    learn();
+    frames(1, 1);
+    g_testWorld = world;
+    frames(1, kAfterFrames - 1);
+    check(g_chMade == 0, "nothing before the loading screen's 31st frame");
+    frames(1, 1);
+    check(g_chMade == 1 && ch::st.sp.w.obj == g_chObj[0] && ch::st.sp.bind.n == 3 && TestNum(0x40) == 3 && ch::st.held.n == 0 && !g.spare[kStats].w.obj,
+          "the page in one frame, its key events held");
+    frames(1, 1);
+    const int first = ch::st.held.n;
+    check(first > 5 && first < 23, "then rows, 8 ms of them in a frame");
+    g_testFade = 1;
+    frames(1, 1);
+    check(ch::st.held.n > first && ch::st.held.n <= first + 4, "2 ms of them once the screen fades");
+    g_testFade = 0;
+    frames(1, 3);
+    check(ch::st.held.n == 23 && g_chRow == 23 && g_chMade == 1, "as many as one fill asked for, no more");
+    frames(0, 20);
+    check(ch::st.held.n == 23 && ch::st.sp.w.obj, "held in the world");
+    check(CharPageRow(rowCls, g_chP3[0]) == nullptr && CreateHook(outer, cls, 5, world, lp) == g_fakeStock && ch::st.sp.w.obj, "a waiting page's rows are not handed out, nor the page to a named create");
+    // hand-out at the opening
+    check(create(1) == g_chObj[0] && TestNum(0x40) == 6 && !ch::st.sp.w.obj && ch::st.open.n == 23 && ch::st.used == 1, "the opening gets the page, its key events are back");
+    ch::testShell = true, ch::testStats = g_chObj[0], g_testMenuPage = 0;
+    ch::testP3 = strange;
+    check(CharPageRow(rowCls, strange) == nullptr && CharPageRow(otherRow, g_chP3[0]) == nullptr && ch::st.open.n == 23, "no row for another page's list or of another class");
+    ch::testP3 = g_chP3[0];
+    int ready = 0;
+    for (int i = 0; i < 30; ++i) ready += CharPageRow(rowCls, g_chP3[0]) != nullptr;
+    check(ready == 23 && ch::st.open.n == 0 && ch::st.rowsUsed == 23, "23 ready rows, then the game's own");
+    // the open menu: the next page by the map page's rule, rows after it, rows for the page in use first
+    g_testNamed = 1;
+    calm(8);
+    frames(0, 1);
+    check(g_chMade == 2 && ch::st.sp.w.obj == g_chObj[1] && ch::st.sp.idle, "a quiet menu frame: the next page");
+    frames(0, 2);
+    const int open1 = ch::st.open.n;
+    check(open1 > 0 && open1 <= 2 * 7 && ch::st.held.n == 0 && ch::st.open.p3.obj == g_chP3[0], "then rows for the page in use, 3 ms a frame");
+    frames(0, 30);
+    check(ch::st.open.n == 30 && ch::st.held.n == 30, "up to one fill for each of the two pages (30 were asked for in one frame)");
+    ch::testStats = nullptr;
+    frames(0, 1);
+    check(ch::st.open.n == 0 && !ch::st.open.page && ch::st.sp.w.obj, "the menu gave its page up: that page's unused rows are let go, the waiting page stays");
+    // rows in the world: one per calm frame, never a page
+    g_testNamed = 0, g_testMenuPage = -2, ch::testShell = false;
+    const int held = ch::st.held.n = 5;
+    hn::testBusy = 9;
+    frames(0, 3);
+    check(ch::st.held.n == held + 3, "a calm frame of the world: one row");
+    hn::testBusy = 15;
+    frames(0, 3);
+    check(ch::st.held.n == held + 3, "a busy one: none");
+    hn::testBusy = 9, g_testUe4ss = 1;
+    frames(0, 2);
+    check(ch::st.held.n == held + 3, "UE4SS loaded (MapPageAheadIdle 1): none");
+    g_testUe4ss = 0;
+    // letting go
+    ch::testEpoch = 1;
+    frames(0, 1);
+    check(!ch::st.sp.w.obj && ch::st.held.n == 0 && ch::st.dropsSetting == 1 && g_chMade == 2, "a changed setting: page and rows let go, no page made in the world");
+    frames(0, 5);
+    check(g_chMade == 2 && ch::st.held.n == 0, "no page in the world, and no rows without one");
+    // Esc lands on System: allowed there, not beside a question or while a key is set; the tab click takes it
+    session(1);
+    learn();
+    ch::testShell = true, g_testMenuPage = kPageSystem, g_testNamed = 1, ch::testPopup = true;
+    calm(8);
+    frames(0, 3);
+    check(g_chMade == 0, "System with a question open or a key being set: nothing");
+    ch::testPopup = false;
+    calm(16);
+    frames(0, 3);
+    check(g_chMade == 0 && ch::st.noRoom == 1 && !ch::st.tried, "no room: refused and counted once, not a used try");
+    calm(8);
+    frames(0, 1);
+    check(g_chMade == 1 && ch::st.sp.w.obj, "room a moment later on the same page: made on System");
+    frames(0, 12);
+    check(ch::st.held.n == 23 && ch::st.sp.w.obj, "its rows after it; the page being System lets nothing go");
+    check(create(0) == g_fakeStock && ch::st.sp.w.obj && ch::st.stock == 1, "System still the menu's page: another create, the set is not touched");
+    g_testMenuPage = 0;
+    ch::testStats = strange;
+    check(create(0) == g_fakeStock && ch::st.sp.w.obj, "a Character page there already: not touched");
+    ch::testStats = nullptr;
+    check(create(0) == g_chObj[0] && ch::st.open.n == 23, "a tab click: the ready page and its rows");
+    // learnt at a tab click too
+    session(1);
+    ch::testShell = true, g_testMenuPage = 0;
+    check(create(0) == g_fakeStock && ch::st.args.known && ch::st.args.world.obj == world0, "a click on the tab teaches the arguments as an opening does");
+    // refusals: each makes the game's own page and lets the set go
+    for (int i = 0; i < 6; ++i) {
+        session(1);
+        learn(), load(world), frames(0, 1);
+        const bool had = ch::st.sp.w.obj != nullptr;
+        if (i == 0) g_tImg = 2;
+        if (i == 1) ch::testInput = 1;
+        if (i == 2) ch::testEpoch = 4;
+        if (i == 3) ch::testSlate = g_chObj[0];
+        if (i == 4) g_testWorld = world0;
+        if (i == 5) ch::st.sp.inputComp = Weak{lp, 0, 0};
+        check(had && create(1) == g_fakeStock && !ch::st.sp.w.obj && ch::st.held.n == 0 && ch::st.dropsStock == 1 && g.bindsFreed == 3,
+              "changed page / pad / setting / Slate / world / input component: the game's own page, the set let go");
+    }
+    // a changed row is the game's, the next one is fine
+    session(1);
+    learn(), load(world), frames(1, 4);
+    create(1);
+    ch::st.open.sig[ch::st.open.n - 1] = 9;
+    check(CharPageRow(rowCls, g_chP3[0]) && ch::st.rowBad == 1 && ch::st.open.n == 21, "a row that changed while it waited is passed over");
+    // a row that binds keys: no rows this session, the page still
+    session(1);
+    learn();
+    g_chRowBinds = 1;
+    load(world), frames(1, 3);
+    check(ch::st.rowsOff && ch::st.held.n == 0 && ch::st.sp.w.obj && TestNum(0x40) == 3, "a row that takes key events: no rows, the events taken off");
+    check(create(1) == g_chObj[0], "the page is still used");
+    // the game's menu and row, but another page (a UI mod's page 3): no rows for it, and none handed out
+    session(1);
+    learn();
+    ch::testShell = true, ch::testStats = strange, g_testMenuPage = 0, g_testNamed = 1;
+    list.page = 1;
+    calm(8);
+    frames(0, 3);
+    const bool noneMade = g_chMade == 0 && g_chRow == 0 && ch::st.open.n == 0 && ch::st.rowPrint;
+    list.page = 0x5EED;
+    ch::st.sp = Spare{}, ch::st.tried = true;
+    frames(0, 2);
+    const int modRows = ch::st.open.n;
+    list.page = 1;
+    check(noneMade && modRows > 0 && CharPageRow(rowCls, strange) == nullptr && ch::st.open.n == modRows,
+          "the game's menu and row class with another page: no rows made, none handed out");
+    list.page = 0x5EED;
+    check(CharPageRow(rowCls, strange) != nullptr, "with the game's page again: handed out");
+    // a row that cannot be made: tried once
+    session(1);
+    learn();
+    g_chRowNone = true;
+    load(world), frames(1, 5);
+    hn::testBusy = 9;
+    frames(0, 5);
+    check(g_chRow == 1 && ch::st.rowsOff && ch::st.sp.w.obj, "a row that cannot be made is tried once in the session, not in every frame");
+    g_chRowNone = false;
+    // a setting changed on the page shown: made again a second after the last change
+    session(1);
+    learn();
+    ch::testShell = true, g_testMenuPage = kPageSystem, g_testNamed = 1;
+    calm(8);
+    frames(0, 1);
+    check(g_chMade == 1 && ch::st.tried, "made on System");
+    ch::testEpoch = 1;
+    frames(0, 5);
+    check(g_chMade == 1 && !ch::st.sp.w.obj && ch::st.dropsSetting == 1, "a setting changed there: let go, not made again at once");
+    const uint64_t change1 = ch::st.changeUs;
+    ch::testEpoch = 2;
+    frames(0, 1);
+    check(change1 && ch::st.changeUs >= change1 && ch::st.changeEpoch == 2, "a further change starts the wait again");
+    g_testSinceOpenUs = 1100000;
+    frames(0, 1);
+    check(g_chMade == 2 && ch::st.sp.w.obj && !ch::st.changeUs, "a second after the last change: made again on the same page");
+    ch::testInput = 1, g_testSinceOpenUs = 400000;
+    frames(0, 16);
+    const bool gone = !ch::st.sp.w.obj && ch::st.dropsInput == 1 && g_chMade == 2;
+    g_testSinceOpenUs = 1100000;
+    frames(0, 1);
+    check(gone && g_chMade == 3 && ch::st.sp.w.obj, "the same after a switch between keyboard and pad");
+    // memory: the map's icons and page count against the same limit
+    session(1);
+    learn();
+    ch::testIcons = 700;  // 28 MB
+    load(world), frames(1, 3);
+    check(g_chMade == 0 && ch::st.noMemory > 0, "over MenuPageAheadMB with the page: not made");
+    check(ch::LedgerMb(1, 375, 8, 1, 23) < 32.5 && ch::LedgerMb(1, 512, 8, 1, 46) > 32, "memory: the sizes per unit");
+    session(1);
+    learn();
+    ch::testIcons = 602;  // 24.08 MB, then more once their number is known: rows give way first, then the page
+    load(world), frames(1, 3);
+    const bool full = g_chMade == 1 && ch::st.held.n == 14;
+    ch::testIcons = 625;
+    frames(1, 1);
+    const bool fewer = ch::st.held.n == 10 && ch::st.sp.w.obj;
+    frames(1, 3);
+    const bool steady = ch::st.held.n == 10 && g_chRow == 14;
+    ch::testIcons = 700;
+    frames(1, 3);
+    check(full && fewer && steady && !ch::st.sp.w.obj && ch::st.held.n == 0 && g_chMade == 1, "map icons that come later take their room from this set, and it stays so");
+    check(ch::LedgerMb(1, 512, 8, 0, 0) + ch::kPageMb > 32 && ch::LedgerMb(1, 375, 8, 1, 46) > 32, "memory: beside 512 icons no page, beside 375 not two fills");
+    session(1);
+    const double noMap = ch::LedgerNow();
+    SetMapPageAhead(1, 1, 0);
+    check(ch::LedgerNow() == noMap + ch::kMapMb, "memory: the map's page counts while its key will make it again");
+    SetMapPageAhead(0, 1, 0);
+    // one piece per frame over both keys, after the frame's picture
+    session(1);
+    learn();
+    SetMapPageAhead(3, 1, 0);
+    g.args[kMap].outer.obj = outer, g.args[kMap].cls.obj = strange, g.args[kMap].world.obj = world0, g.args[kMap].lp.obj = lp, g.args[kMap].known = true;
+    g.lastPrint = 0x5EED;
+    ch::testShell = true, g_testMenuPage = 1, g_testNamed = 1;
+    calm(8);
+    MenuPageAheadFrameEdge();
+    frames(0, 1);
+    check(g.edgeDue && g_chMade == 0 && g_tMade == 0, "edges come: nothing at the frame end");
+    g_testNowUs = 8000;
+    MenuPageAheadFrameEdge();
+    check(g_tMade == 1 && g_chMade == 0, "one piece per frame: the map's page first");
+    frames(0, 1);
+    check(MenuPageAheadFrameEdge() > 0 && g_tMade == 1 && g_chMade == 1, "the next frame: the Character page, reported as work before the wait");
+    check(g.spare[kMap].w.obj && ch::st.sp.w.obj, "both held");
+    g_testMenuPage = kPageSystem;
+    frames(0, 1);
+    check(!g.spare[kMap].w.obj && ch::st.sp.w.obj, "System shown: the map's rule lets its page go as before, this set stays");
+    SetMapPageAhead(0, 1, 0);
+    g_testNowUs = -1;
+    // read from the player menu before any opening, and let go after half an hour; switched off
+    session(1);
+    learn();
+    load(world);
+    ch::st.fromShell = true;
+    g_testAgeUs = kFirstKeepUs + 1000000;
+    frames(0, 1);
+    check(!ch::st.sp.w.obj && ch::st.dropsOld == 1, "made before any opening and not used for half an hour: let go");
+    g_testAgeUs = 0;
+    load(world0), frames(1, 3);
+    check(ch::st.sp.w.obj && ch::st.held.n > 0, "made again behind the next loading screen");
+    SetCharPageAhead(0);
+    frames(0, 1);
+    check(!ch::Holds() && create(1) == g_fakeStock && CharPageRow(rowCls, g_chP3[0]) == nullptr, "switched off: everything let go, the game's own way");
+    SetCharPageAhead(4);
+    check(ch::Mode() == 1, "public: 2 to 4 read as 1");
+    SetCharPageAhead(0);
+    ch::testRow = nullptr, ch::testSig = nullptr, ch::testPrint = nullptr, ch::testP3 = ch::testStats = ch::testSlate = nullptr, ch::testShell = false, ch::testRowMs = -1;
+    ch::testEpoch = 0, ch::testInput = 0, ch::testIcons = 0;
+    hn::testBusy = -1;
+    g_testNamed = 0, g_testMenuPage = -1, g_testSinceOpenUs = 0, g_testBuildMs = -1, g_testUe4ss = -1, g_testGameUp = -1, g_testAgeUs = 0;
+    g_testFreeBind = nullptr, g_tAppend = false, g_tImg = 1, g_testVt = nullptr, g_testImage = nullptr, g_testComp = nullptr, g_testCompSize = 0;
+    g_testWorld = nullptr, g_testFreeze = -2, g_testFade = 0, g_testMake = nullptr, g_testDepth = -1, g_testOn = false;
+    g_mode.store(0), g_mapMode.store(0);
+    g = saved;
+    ch::st = savedSt;
+    return fails;
+}
+
+// ---- self-test (TabPageAhead): the announcement, the make, the old-style key events, hand-out and letting go with fakes
+namespace {
+constexpr int kTpKeys = 0xB8;
+alignas(8) uint8_t g_tpKey[2][0x60];  // what a page's create adds: two entries of the same part
+int32_t g_tpWeak[2] = {0x5000, 7};             // the part (its address as the fakes read it, serial)
+uint8_t g_tpOwn[8];                            // the player's own entries: never touched
+int g_tpRemoved = 0, g_tpBound = 0, g_tpFreed = 0;
+bool g_tpBothKinds = false, g_tpKeysClean = true, g_tpNoKeys = false;
+int g_tpKind = 3;
+void TpHeader(const void* data, int32_t num, int32_t max)
+{
+    memcpy(g_tComp + kTpKeys, &data, 8), memcpy(g_tComp + kTpKeys + 8, &num, 4), memcpy(g_tComp + kTpKeys + 12, &max, 4);
+}
+bool TpOwnThere(int num)
+{
+    void* d = nullptr;
+    int32_t n = 0, m = 0;
+    memcpy(&d, g_tComp + kTpKeys, 8), memcpy(&n, g_tComp + kTpKeys + 8, 4), memcpy(&m, g_tComp + kTpKeys + 12, 4);
+    return d == g_tpOwn && n == num && m == 20;
+}
+void* TpMake(int k)
+{
+    ++g_tMade;
+    if (g_tAppend) TestAppend(3);
+    if (k == kInv && !g_tpNoKeys) {
+        for (int i = 0; i < 16; ++i) g_tpKeysClean = g_tpKeysClean && g_tComp[kTpKeys + i] == 0;
+        for (auto& e : g_tpKey) {
+            const void* const d = g_tpWeak;
+            memset(e, 0, sizeof e), memcpy(e + 0x48, &d, 8), e[0x58] = static_cast<uint8_t>(g_tpKind);
+        }
+        TpHeader(g_tpKey, 2, 4);
+    }
+    return g_fakeObj[k];
+}
+void TpRemoveAt(void* a, int index, int count, bool)
+{
+    const void* d = nullptr;
+    int32_t n = 0;
+    memcpy(&d, a, 8), memcpy(&n, static_cast<uint8_t*>(a) + 8, 4);
+    if (d == g_tpKey && index == 0 && count == n) g_tpRemoved += count;
+    memset(a, 0, 16);
+}
+void TpBind(const void* cls, void* comp, void* o)
+{
+    g_tpBound += cls == o && comp == g_tComp && o == reinterpret_cast<void*>(static_cast<intptr_t>(g_tpWeak[0]));
+    if (g_tpBothKinds) TestAppend(2);
+}
+}  // namespace
+int TabPageLiveSwitchTest(int mode, bool installed)
+{
+    const bool was = g.installed;
+    g.installed = installed;
+    SetTabPageAhead(mode);
+    const int now = tp::Mode();
+    g_tabMode.store(0);
+    g.installed = was;
+    return now;
+}
+int TabPageAheadTestSteps()
+{
+    int fails = 0;
+    auto check = [&](bool ok, const char* what) {
+        if (!ok) {
+            ++fails;
+            Log("[tabpage] self-test FAILED: %s", what);
+        }
+    };
+    const State saved = g;
+    const tp::St savedSt = tp::st;
+    const ch::St savedCh = ch::st;
+    const TabPageSites savedSites = tp::g_sites;
+    g = State{};
+    g_testOn = true;
+    static uint8_t outer[8], world[8], world2[8], lp[8];
+    alignas(8) static uint8_t cls[2][0x40];
+    const NameId names[2] = {{77, 0}, {78, 0}};
+    memcpy(cls[kInv] + kObjName, &names[kInv], 8), memcpy(cls[kMagic] + kObjName, &names[kMagic], 8);
+    tp::testCls[0] = cls[0], tp::testCls[1] = cls[1];
+    g_testMake = &TpMake;
+    g_testImage = &TestImage;
+    g_testVt = &TestVt;
+    g_testComp = g_tComp, g_testCompSize = 0x100;
+    g_testFreeBind = [](void*) { ++g_tpFreed; };
+    tp::Print list[2];
+    for (int k = 0; k < 2; ++k) list[k] = {0, reinterpret_cast<uint64_t>(cls[k]), 0x5EED};
+    auto look = [&](int cur, int next, bool wait, bool key) {  // what the menu shows; key: a press (the time noted), else a click
+        tp::testView.ok = true, tp::testView.cur = cur, tp::testView.next = next, tp::testView.wait = wait;
+        if (key) tp::testView.input += 1;
+        g_testMenuPage = cur;
+        const int k = tp::KindOfPage(next);
+        tp::testPrint = k >= 0 ? &list[k] : nullptr;
+    };
+    auto session = [&](int mode, int page) {  // the open menu on this page, frames with an edge, this key alone
+        g = State{};
+        tp::st = tp::St{};
+        ch::st = ch::St{};
+        g.orig = &TestOrig;
+        g.cls[kInv] = names[0], g.cls[kMagic] = names[1];
+        tp::g_sites = TabPageSites{kTpKeys, &TpRemoveAt, &TpBind};
+        tp::st.outer = Weak{outer, 0, 0}, tp::st.lp = Weak{lp, 0, 0};  // seen at the menu's first page
+        SetMenuPageAhead(0, 32, 0, 0, 0);
+        SetMapPageAhead(0, 1, 0);
+        SetMenuHintAhead(0);
+        SetCharPageAhead(0);
+        SetTabPageAhead(mode);
+        g_testWorld = world, g_testDepth = 0, g_testFade = 0, g_testGameUp = 1, g_testUe4ss = 0, g_testNamed = 1, g_testFreeze = 0, g_testNowUs = 5000;
+        g_testPrebuildHeld = false;
+        g_testSinceOpenUs = 400000, g_testBuildMs = 9, g_testAgeUs = 0;
+        g_tImg = 1, g_tAppend = true, g_tStock = g_tMade = 0;
+        g_tpRemoved = g_tpBound = g_tpFreed = 0, g_tpBothKinds = false, g_tpKeysClean = true, g_tpKind = 3, g_tpWeak[0] = 0x5000, g_tpNoKeys = false;
+        ch::testShell = true, ch::testEpoch = 0, ch::testInput = 0, ch::testSlate = nullptr, ch::testIcons = 0;
+        tp::testView = tp::View{}, tp::testSlot[0] = tp::testSlot[1] = nullptr, tp::testAddUs = 0, tp::testMs = 10;
+        TestComp(3, 60, 2);
+        TpHeader(g_tpOwn, 5, 20);
+        look(page, page, false, false);
+        MenuPageAheadFrameEdge(), MenuPageAheadFrameEnd();
+    };
+    auto frame = [&] {  // one frame: its edge (picture handed over), then the start of the next
+        const uint64_t took = MenuPageAheadFrameEdge();
+        MenuPageAheadFrameEnd();
+        return took;
+    };
+    auto create = [&](int k) { return CreateHook(outer, cls[k], 0, g_testWorld, lp); };
+    const auto held = [] { return tp::st.sp.w.obj != nullptr; };
+
+    // a click on Magic
+    session(1, 0);
+    frame();
+    check(g_tMade == 0, "no page change on its way: nothing made");
+    look(0, 2, true, false);
+    check(frame() > 0 && g_tMade == 1 && held() && TestNum(0x40) == 3 && TpOwnThere(5), "a click: made at the frame's edge, reported as work, its key events taken off, the player's left alone");
+    frame();
+    check(g_tMade == 1, "one page per change");
+    look(2, 2, false, false);
+    check(create(kMagic) == g_fakeObj[kMagic] && TestNum(0x40) == 6 && g_tStock == 0 && !held() && g_tpBound == 0, "the game asks for it: handed out, its key events back");
+    check(create(kMagic) == g_fakeStock && g_tStock == 1, "handed out once only");
+    // a press on Inventory: 0.1 s
+    session(1, 0);
+    look(0, 1, true, true);
+    frame(), frame();
+    check(g_tMade == 0, "a press: nothing before 0.1 s");
+    tp::testAddUs = 110000;
+    frame();
+    check(g_tMade == 1 && held() && g_tpKeysClean && TpOwnThere(5) && g_tpRemoved == 2 && g_tpBound == 0 && tp::st.nKeyObj == 1 && TestNum(0x40) == 3,
+          "after it: made with the old-style list empty, its two entries removed, the player's list back");
+    look(1, 1, false, false);
+    check(create(kInv) == g_fakeObj[kInv] && g_tpBound == 1 && TpOwnThere(5) && TestNum(0x40) == 6, "handed out: the game's bind function called once for the part");
+    session(1, 0);
+    g_tpBothKinds = true;
+    look(0, 1, false, false), frame(), look(1, 1, false, false);
+    check(create(kInv) == g_fakeObj[kInv] && TestNum(0x40) == 6 && g_tpFreed == 2, "a part with key events of both kinds: the second set taken off again and freed");
+    // the change already sent
+    session(1, 0);
+    look(0, 1, true, true), frame();
+    look(0, 1, false, false), frame();
+    check(g_tMade == 1, "the change sent to the game: made at once");
+    // three quick presses, pages passed over
+    session(1, 0);
+    look(0, 1, true, true), frame(), look(0, 2, true, true), frame(), look(0, 3, true, true), frame();
+    tp::testAddUs = 110000, frame(), frame();
+    check(g_tMade == 0, "three quick presses to the map: nothing made for the pages passed over");
+    session(1, 0);
+    look(0, 1, true, true), frame(), tp::testAddUs = 110000, frame(), tp::testAddUs = 0;
+    check(held() && tp::st.kind == kInv, "inventory waits");
+    look(0, 2, true, true), frame();
+    check(!held() && g_tMade == 1 && g_tpFreed == 3 && tp::st.passed == 1, "a further press: the page passed over is let go, the next waits its 0.1 s");
+    tp::testAddUs = 110000, frame();
+    check(held() && tp::st.kind == kMagic, "then the next page is made");
+    // a second press while the first page is on its way in
+    session(1, 0);
+    look(0, 1, true, true), frame(), look(0, 1, false, false), frame(), look(0, 2, true, true), frame(), look(1, 2, true, false), frame();
+    check(g_tMade == 1, "the first page's arrival does not turn the second press into a click: nothing before its 0.1 s");
+    tp::testAddUs = 110000, frame();
+    check(held() && tp::st.kind == kMagic, "then its page");
+    // a click during a press's wait
+    session(1, 0);
+    look(0, 1, true, true), frame(), look(0, 2, true, false), frame();
+    check(held() && tp::st.kind == kMagic, "a click during a press's wait: its page at once");
+    look(0, 0, true, false), frame();
+    check(!held(), "back to the page shown: let go");
+    // Esc
+    session(1, 0);
+    look(0, 1, true, true), tp::testView.closeAsked = true, tp::testAddUs = 110000, frame();
+    check(g_tMade == 0, "Esc during the wait: nothing is made");
+    session(1, 0);
+    look(0, 1, false, false), frame();
+    tp::testView.closing = true, frame();
+    check(!held() && tp::st.dropsClose == 1 && g_tpFreed == 3, "the menu closes: let go, held key events freed");
+    session(1, 0);
+    look(0, 2, false, false), frame(), g_testMenuPage = tp::testView.cur = -2, frame();
+    check(!held(), "the menu is closed: let go");
+    // the slot
+    session(1, 0);
+    tp::testSlot[kMagic] = world;
+    look(0, 2, false, false), frame();
+    check(g_tMade == 0, "a page that is there already is not made again");
+    session(1, 0);
+    look(0, 2, false, false), frame(), tp::testSlot[kMagic] = world, frame();
+    check(!held(), "the menu got that page elsewhere: let go");
+    // room in the frame
+    session(1, 0);
+    look(0, 1, false, false), g_testNowUs = 9800, frame();
+    check(g_tMade == 0 && tp::st.noRoom == 1, "9.8 ms of work and an inventory page of 12.2 expected: over 25 ms, not made");
+    frame();
+    check(tp::st.noRoom == 1, "counted once per change");
+    g_testNowUs = 9000, frame();
+    check(g_tMade == 1, "asked again at the next edge");
+    session(1, 0);
+    look(0, 2, false, false), tp::testMs = 14, frame();
+    check(tp::st.est[1] == 14, "a longer make raises the expected time");
+    look(2, 2, false, false), create(kMagic), tp::testMs = 25, look(1, 1, false, false), create(kInv), tp::testMs = 14;
+    check(tp::st.est[0] == 14, "one slow make raises it to 14 ms at most: later changes are not refused for it");
+    session(1, 0);
+    look(0, 2, false, false), tp::testMs = 14, frame();
+    look(2, 2, false, false), create(kMagic), tp::testMs = 5, look(1, 1, false, false), create(kInv);
+    check(tp::st.est[0] == 0.8 * tp::kStartMs[0], "the game's own make lowers it by a fifth at most");
+    // refusals
+    const auto refuse = [&](auto change, const char* what) {
+        session(1, 0);
+        look(0, 2, false, false), frame(), look(2, 2, false, false);
+        const bool had = held();
+        change();
+        const void* const r = create(kMagic);
+        check(had && r == g_fakeStock && !held() && g_tpFreed == 3 && TestNum(0x40) == 3, what);
+    };
+    refuse([] { g_tImg = 2; }, "a write to the waiting page: the game's own");
+    refuse([] { g_testWorld = world2; }, "another world: the game's own");
+    refuse([] { ch::testInput = 1; }, "keyboard or pad changed: the game's own");
+    refuse([] { ch::testEpoch = 1; }, "a setting changed: the game's own");
+    refuse([] { ch::testSlate = g_fakeObj[kMagic]; }, "it has Slate: the game's own");
+    refuse([] { tp::st.stopped = true; }, "stopped: the game's own");
+    session(1, 0);
+    look(0, 2, false, false), frame(), look(1, 1, false, false);
+    check(create(kInv) == g_fakeStock && !held(), "another page asked for: the game's own, ours let go");
+    session(1, 0);
+    look(0, 2, false, false), frame();
+    check(create(kMagic) == g_fakeStock && held(), "a create while another page is shown is none of ours");
+    look(2, 2, false, false), ch::testShell = false;
+    check(create(kMagic) == g_fakeStock && held(), "nor one without the player menu");
+    ch::testShell = true, g_testDepth = 1;
+    check(create(kMagic) == g_fakeStock, "nor one inside the menu's opening");
+    // time, loading, live switch
+    session(1, 0);
+    look(0, 2, false, false), frame(), tp::testAddUs = 2100000, frame();
+    check(!held() && tp::st.late == 1, "no page change within two seconds: let go");
+    frame();
+    check(g_tMade == 1, "and not made again for the same change");
+    session(1, 0);
+    look(0, 2, false, false), frame(), g_testFreeze = 1, MenuPageAheadFrameEnd();
+    check(!held() && tp::st.dropsWorld == 1, "a loading screen: let go");
+    session(1, 0);
+    look(0, 2, false, false), frame(), SetTabPageAhead(0), MenuPageAheadFrameEnd();
+    check(!held() && create(kMagic) == g_fakeStock, "switched off live: let go");
+    // not understood: never kept
+    session(1, 0);
+    g_tpKind = 1, look(0, 1, false, false), frame();
+    check(!held() && tp::st.kindOff[kInv] && TpOwnThere(5) && g_tpRemoved == 2 && TestNum(0x40) == 3 && g_tpFreed == 3, "old-style key events of another kind: removed, not kept, off for the session");
+    look(1, 1, false, false), look(1, 2, false, false), frame();
+    check(held(), "the other page still works");
+    session(1, 0);
+    g_tpWeak[0] = 0, look(0, 1, false, false), frame();
+    check(!held() && tp::st.kindOff[kInv], "old-style key events of an unknown part: not kept");
+    session(1, 0);
+    tp::g_sites = TabPageSites{}, look(0, 1, false, false), frame();
+    check(g_tMade == 0, "their place not found: no inventory page");
+    look(0, 2, false, false), frame();
+    check(held(), "but a magic page");
+    // the list
+    session(1, 0);
+    tp::testPrint = nullptr;
+    tp::Print none{};
+    look(0, 2, false, false), tp::testPrint = &none, frame(), frame();
+    check(g_tMade == 0 && tp::st.listLogged[kMagic], "value 1: classes that are not on the list: nothing made");
+    session(1, 0);
+    list[kMagic].page = 1, look(0, 2, false, false), frame(), list[kMagic].page = 0x5EED;
+    check(g_tMade == 1 && !held() && tp::st.kindOff[kMagic] && g_tpFreed == 3, "value 1: a page with other parts than the list's is not kept");
+    // memory, MenuPrebuildLoad, MenuPageAhead's spare
+    session(1, 0);
+    SetMenuPageAhead(0, 4, 0, 0, 0), look(0, 2, false, false), frame();
+    check(g_tMade == 1 && held(), "the spares' memory limit does not count for it: the game makes the same page a moment later");
+    session(1, 0);
+    g_testPrebuildHeld = true, look(0, 2, false, false), frame(), g_testPrebuildHeld = false;
+    check(g_tMade == 0, "not beside a menu built ahead");
+    // first in line: the map's page waits while a change is on its way
+    session(1, 0);
+    SetMapPageAhead(3, 1, 0);
+    g.args[kMap].outer.obj = outer, g.args[kMap].cls.obj = world2, g.args[kMap].world.obj = world, g.args[kMap].lp.obj = lp, g.args[kMap].known = true;
+    g.lastPrint = 0x5EED;
+    for (int i = 0; i < 10; ++i) g.intMs[i] = 16.7, g.busyMs[i] = 8;
+    g.busyN = 10;
+    look(1, 2, true, true), frame(), frame();
+    check(g_tMade == 0, "a press waits its 0.1 s: the map's maker stays out");
+    tp::testAddUs = 110000, frame();
+    check(g_tMade == 1 && held() && !g.spare[kMap].w.obj, "then the announced page alone");
+    look(2, 2, false, false), create(kMagic), frame(), frame();
+    check(g_tMade == 2 && g.spare[kMap].w.obj, "the change done: the map's page has its turn");
+    SetMapPageAhead(0, 1, 0);
+    // the key off: nothing, the same with values 2 to 4 in the public build
+    session(0, 0);
+    look(0, 2, false, false), frame(), look(2, 2, false, false);
+    check(g_tMade == 0 && create(kMagic) == g_fakeStock, "off: the game's way");
+    SetTabPageAhead(4);
+    check(tp::Mode() == 1, "public: 2 to 4 read as 1");
+    SetTabPageAhead(0);
+    tp::testPrint = nullptr, tp::testCls[0] = tp::testCls[1] = nullptr, tp::testMs = -1, tp::testAddUs = 0, tp::testView = tp::View{}, tp::testSlot[0] = tp::testSlot[1] = nullptr;
+    ch::testShell = false, ch::testEpoch = 0, ch::testInput = 0, ch::testSlate = nullptr, ch::testIcons = 0;
+    g_testNamed = 0, g_testMenuPage = -1, g_testSinceOpenUs = 0, g_testBuildMs = -1, g_testUe4ss = -1, g_testGameUp = -1, g_testAgeUs = 0, g_testNowUs = -1, g_testPrebuildHeld = false;
+    g_testFreeBind = nullptr, g_tAppend = false, g_tImg = 1, g_testVt = nullptr, g_testImage = nullptr, g_testComp = nullptr, g_testCompSize = 0;
+    g_testWorld = nullptr, g_testFreeze = -2, g_testFade = 0, g_testMake = nullptr, g_testDepth = -1, g_testOn = false;
+    g_mode.store(0), g_mapMode.store(0);
+    g = saved;
+    tp::st = savedSt, ch::st = savedCh, tp::g_sites = savedSites;
+    return fails;
+}
+
+#include "tab_page_parts_test.h"
+#include "tab_page_slate_test.h"
+#include "container_ahead_test.h"
 
 }  // namespace opf

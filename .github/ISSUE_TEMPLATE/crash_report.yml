@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         Sorry about that. To make this easy to look into, please download the optional **report tool**
-        (`OblivionPerfFix-<version>-ReportTool.zip` on the Releases page or the mod's Nexus Files tab), extract it anywhere and
+        (`OblivionPerfFix-<version>-ReportTool.zip` on the [Releases page](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/releases/latest)), extract it anywhere and
         double-click **`OblivionPerfFix-CollectReport.bat`**. It writes one zip file, copies a short summary to your clipboard
         and sends nothing anywhere. Then fill in the boxes below: first say what you were doing, then paste the summary (Ctrl+V)
         and drag the zip into the upload box. No tool? Attach `OblivionPerfFix.log` (next to `version.dll`) and
@@ -15,7 +15,7 @@ body:
     id: what
     attributes:
       label: What were you doing?
-      description: Where in the game (place, indoors/outdoors), what you did just before, whether it happens every time, and whether it also happens without the fix (set every switch in `OblivionPerfFix.ini` to 0 or remove `version.dll`).
+      description: Where in the game (place, indoors/outdoors), what you did just before, whether it happens every time, and whether it also happens without the fix (remove `version.dll`, OBSE64: `OblivionPerfFix.dll`, and try again).
     validations:
       required: true
   - type: dropdown

@@ -22,9 +22,10 @@ static void ProActivated(void*) { if (g_proScript) g_proScript(); }
 static uint64_t* ProFName(uint64_t* out, const wchar_t* name, int)
 {
     static const wchar_t* const names[] = {L"DisplayPlayerPreview", L"EnableInventoryCamera", L"ShowInventoryCharacter", L"ForceRefreshItemBodyParts",
-                                           L"BP_InventoryPlayer_C", L"bIsInItemPreviewMode", L"PlayerCameraManager", L"ViewTarget"};
+                                           L"BP_InventoryPlayer_C", L"bIsInItemPreviewMode", L"PlayerCameraManager", L"ViewTarget",
+                                           L"NewEquippedShield", L"NewEquippedWeapon", L"NewEquippedQuiver", L"NewEquippedTorch"};
     *out = 0;
-    for (uint32_t i = 0; g_proNames && i < 8; ++i)
+    for (uint32_t i = 0; g_proNames && i < 12; ++i)
         if (!wcscmp(names[i], name)) *out = 500 + i;
     return out;
 }
@@ -102,7 +103,7 @@ static void PreviewRefreshOnceRun(const GameModule& game)
             struct H {
                 static uint64_t f(uint64_t a, uint8_t b, uint64_t c) { return a * 10000 + b * 100 + c; }
             };
-            PreviewRefreshOnceStub(mem, reinterpret_cast<void*>(&H::f));
+            FigureRefreshStub(mem, reinterpret_cast<void*>(&H::f));
             // push rbx; sub rsp,20h; mov rbx,r8; mov r8d,0; mov rax,stub; call rax; add rsp,20h; pop rbx; ret
             uint8_t code[] = {0x53, 0x48, 0x83, 0xEC, 0x20, 0x49, 0x8B, 0xD8, 0x41, 0xB8, 0, 0, 0, 0, 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,
                               0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0xC3};
@@ -223,6 +224,45 @@ static void PreviewRefreshOnceRun(const GameModule& game)
     g_proScript = [] { g_proSeq.push_back(-1); };
     PreviewRefreshOnceTestActivate(g_proObj[3]);
     Check(waits && g_proSeq == Seq({15, -1}) && !PreviewRefreshOnceTestWaiting(), "MenuPreviewRefreshLater: a second menu activation runs the waiting one first");
+    {   // TabPageAhead's question: is this the refresh of a page that shows the figure, with nothing a later refresh would undo?
+        PreviewRefreshOnceTestOff();
+        PreviewRefreshOnceTestSetup(&ProPick, &ProActivated, reinterpret_cast<void*>(&ProFName));
+        static uint8_t worn[4][0x80];  // the figure's four actors at +0x20, +0x28, +0x30 and, the shield, +0x08
+        auto fresh = [&] {
+            ProWorld();
+            memset(worn, 0, sizeof worn);
+            const int32_t at[4] = {0x08, 0x20, 0x28, 0x30};
+            for (int i = 0; i < 4; ++i) ProPut<uint64_t>(worn[i], 0x20, 508ull + i), ProPut<int32_t>(worn[i], 0x44, at[i]), ProPut<void*>(worn[i], 0x18, i < 3 ? worn[i + 1] : nullptr);
+            ProPut<void*>(g_proProp, 0x18, worn[0]);
+        };
+        auto ask = [&](std::initializer_list<int> fns, int who = 0) {
+            memset(g_proFrame, 0, sizeof g_proFrame);
+            int i = 0;
+            for (const int f : fns) {
+                ProPut<void*>(g_proFrame[i], 0x10, g_proFn[f]), ProPut<void*>(g_proFrame[i], 0x18, g_proObj[2]);
+                if (i) ProPut<void*>(g_proFrame[i - 1], 0x78, g_proFrame[i]);
+                ++i;
+            }
+            return PreviewRefreshPageShow(g_proObj[who], g_proFrame[0]);
+        };
+        fresh();
+        Check(PreviewRefreshShown(g_proObj[0]) == 1 && PreviewRefreshShown(g_proObj[2]) == -1 && ask({3, 2, 0, 5}), "page change's refresh: ShowInventoryCharacter under DisplayPlayerPreview, the figure shown, no shield: may wait");
+        Check(!ask({3, 5}) && !ask({3, 2, 5}) && !ask({3, 2, 0, 5}, 2), "page change's refresh: from another script, or another character: not");
+        ProPut<void*>(g_proObj[0], 0x08, g_proObj[3]);
+        const bool shieldAlone = ask({3, 2, 0, 5});
+        ProPut<void*>(g_proObj[0], 0x28, g_proObj[3]);
+        Check(!shieldAlone && ask({3, 2, 0, 5}), "page change's refresh: a shield alone: not; with a quiver (its script refreshes first): may wait");
+        fresh();
+        g_proObj[0][0x38] = 4;
+        Check(PreviewRefreshShown(g_proObj[0]) == 0 && !ask({3, 2, 0, 5}), "page change's refresh: a page that hides the figure: not");
+        fresh();
+        ProPut<int32_t>(g_proFn[2], 0x68, 338);
+        Check(!ask({3, 2, 0, 5}), "page change's refresh: a script of another length (a UI mod): not");
+        fresh();
+        ProPut<uint64_t>(worn[2], 0x20, 900);
+        ProPut<void*>(g_proObj[0], 0x08, g_proObj[3]);
+        Check(!ask({3, 2, 0, 5}), "page change's refresh: the figure's items not readable: not");
+    }
     PreviewRefreshOnceTestOff();
     NpcPacingTestGameThread(gtWas);
     g_proScript = nullptr;

@@ -34,6 +34,7 @@ void FakeFree(void* p)
     free(p);
 }
 void* g_lastLoaded = nullptr;  // the block the fake loader returned last
+const uint8_t* g_loader = nullptr;  // the game's loader on the mapped exe, found before the hook went in (selftest_oldrows.h)
 void* FakeLoader(const char*, const char* text)
 {
     ++g_calls;
@@ -68,6 +69,7 @@ static void MenuFileRun(const GameModule& game)
         Check(d.call - game.base == 0x66F9024 && d.loader - game.base == 0x66F8950 && d.opNew - game.base == 0x4702CB0,
               "MenuFileCache: call exe+0x66F9024, loader exe+0x66F8950, operator new exe+0x4702CB0 (build 19115871)");
     if (!d.call) return;
+    mfc::g_loader = d.loader;
     Check(MenuFileTestInstall(), "MenuFileCache: installs on the mapped exe");
     {
         int32_t rel;

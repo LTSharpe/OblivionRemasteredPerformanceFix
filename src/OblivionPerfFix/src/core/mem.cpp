@@ -645,6 +645,29 @@ uint8_t* AllocNear(const uint8_t* module, size_t sizeOfImage, size_t size)
     return nullptr;
 }
 
+void PutStubFrame(uint8_t* block, size_t tableAt, size_t infoAt, size_t begin, size_t end, uint8_t prolog, std::span<const uint8_t> codes)
+{
+    uint8_t* const info = block + infoAt;
+    info[0] = 1;  // version 1, no handler
+    info[1] = prolog;
+    info[2] = static_cast<uint8_t>(codes.size() / 2);
+    info[3] = 0;  // no frame register
+    memcpy(info + 4, codes.data(), codes.size());
+    if (info[2] & 1) memset(info + 4 + codes.size(), 0, 2);  // an even number of slots
+    const RUNTIME_FUNCTION f{static_cast<DWORD>(begin), static_cast<DWORD>(end), {static_cast<DWORD>(infoAt)}};
+    memcpy(block + tableAt, &f, sizeof f);
+}
+
+bool RegisterStubFrames(uint8_t* block, size_t tableAt, uint32_t count)
+{
+    return RtlAddFunctionTable(reinterpret_cast<RUNTIME_FUNCTION*>(block + tableAt), count, reinterpret_cast<DWORD64>(block)) != FALSE;
+}
+
+void UnregisterStubFrames(uint8_t* block, size_t tableAt)
+{
+    RtlDeleteFunctionTable(reinterpret_cast<RUNTIME_FUNCTION*>(block + tableAt));
+}
+
 uint8_t* AllocNearGame(size_t size) { return AllocNear(Game().base, Game().sizeOfImage, size); }
 
 // ---- other mods' hooks (obseparity, 2026-11-21) ----
@@ -1183,6 +1206,55 @@ const uint8_t* FindFNamePool(const GameModule& game)
         r = end;
     }
     return nullptr;
+}
+
+// ---- has the game started? (#128; the rule is in common.h) ----
+namespace {
+GameNames g_gameNames;  // monitor thread only
+std::atomic<const uint8_t*> g_namePool{nullptr};
+}  // namespace
+
+void GameNamesStep(GameNames& names, const GameModule& game)
+{
+    if (names.pool) return;
+    ++names.looks;
+    if (names.looks > kGameNamesLooks && names.looks % 10) return;
+    names.pool = FindFNamePool(game);
+}
+
+void GameNamesTick()
+{
+    if (g_gameNames.pool) return;
+    GameNamesStep(g_gameNames, Game());
+    if (g_gameNames.pool) {
+        g_namePool.store(g_gameNames.pool, std::memory_order_release);
+        if (g_gameNames.looks > 1) Log("[startup] the game's name table is there in round %u (one a second)", g_gameNames.looks);
+    } else if (g_gameNames.looks == 1) {
+        // no more than this is known: the game has not begun, or it has not yet made 128 KB of names
+        Log("[startup] the game's name table is not there yet: the fixes that need it wait");
+    } else if (g_gameNames.looks == kGameNamesLooks) {
+        Log("[startup] the game's name table not found in %u rounds: looked for every 10 s from here. Until it is found the compass, the "
+            "ridden horse's turning, dry ground in water volumes, the kept map icons and the kept menu files stay as in the game", g_gameNames.looks);
+    }
+}
+
+const uint8_t* GameNamePool() { return g_namePool.load(std::memory_order_acquire); }
+
+unsigned GameNamesRound() { return g_gameNames.pool ? g_gameNames.looks : 0; }
+
+bool TakeGameNames(std::atomic<const uint8_t*>& slot)
+{
+    if (slot.load(std::memory_order_acquire)) return false;
+    const uint8_t* const pool = GameNamePool();
+    if (!pool) return false;
+    slot.store(pool, std::memory_order_release);
+    return true;
+}
+
+void GameNamesTestReset()
+{
+    g_gameNames = {};
+    g_namePool = nullptr;
 }
 
 }  // namespace opf

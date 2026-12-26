@@ -45,6 +45,17 @@
 //    held) and no GC purge pending. Held actors whose time is up may also be destroyed after a frame without slack under
 //    the same guards (one per frame, as after a slack frame), so a long ride without slack does not fill the pool. Identical to a slack build of the same reference: only the frame that
 //    pays for it moves (DuePick / DueTrack below).
+//    Room (goblin 2026-12-24, S-005; our bug: until then only the slack counted, whatever the build cost: a goblin shaman's
+//    SpawnActor takes 9 ms, begun after a frame with 4.4 ms of slack it made a 25 ms frame). Every form's SpawnActor time is
+//    kept (the game's own creates and every build, the largest of the last 4; a form never timed: the largest known of its
+//    class, else 4 ms). After a frame with slack only something is built whose cost fits: the largest work of the last 4
+//    frames + the cost <= 22 ms (kRoomUs; a frame cap slower than that: its period). The oldest reference that fits comes
+//    first, then a spare that fits. The due rule's estimate is the form's own cost too (it was the largest of the last 8
+//    builds of any form, so one dear build held back the next 8). Same actors from the same call; only the frame that pays
+//    for a build moves.
+//    ClothBuildFar (cloth_far.cpp) keeps the old mesh cloth out of a build ahead and out of the form's cost. A spare can be taken
+//    by a create next to the player, which would then make that cloth in its own frame; so a spare keeps its cloth when the same
+//    room rule allows the form's cost + its cloth (known from a create near the player or an earlier spare; not known: it waits).
 //    UWorld::SpawnActor's two broadcasts (OnActorPreSpawnInitialization, OnActorSpawned; their two call sites inside
 //    SpawnActor are redirected to a hook that passes everything on except on the thread that is inside a build) are held
 //    back: nobody is told of an actor built ahead. (Found the hard way, chain c1 of 2026-11-16: a world subsystem of the
@@ -209,7 +220,9 @@ constexpr double kSpareIdleS = 20.0;
 // crossing); never within kDueAfterCreateS of a character create, within kDueAfterShiftS of a grid shift, or when the player
 // crosses a cell-middle line (where the grid shifts) within kDueEdgeS; see DueGuard.
 constexpr int kDueHist = 4;                // the fit takes the largest work of the last 4 frames
-constexpr int kDueBuildHist = 8;           // a build's estimate: the upper quartile of the last 8 builds' SpawnActor times
+constexpr int kFormCosts = 4;               // a form's cost: the largest of its last 4 SpawnActor times
+constexpr int kRoomUs = 22000;              // room for a build after a frame with slack: work + cost at most this (22 ms: lone
+                                            // frames of 20-23 ms gave a present gap of 28 ms in 0-2 % of cases, 24-25 ms in 12-21 %)
 constexpr double kDueGapS = 0.25;
 constexpr uint64_t kDueGapFrames = 10;
 constexpr double kDueWindowS = 6.0;
@@ -217,7 +230,7 @@ constexpr double kDueAfterCreateS = 1.0;
 constexpr double kDueAfterShiftS = 2.5;
 constexpr double kDueEdgeS = 0.6;
 constexpr double kDueBuildFloorMs = 3.0;   // the estimate is never below this
-constexpr double kDueBuildFirstMs = 4.0;   // before any build was timed
+constexpr double kDueBuildFirstMs = 4.0;   // a form (and class) never timed
 constexpr double kCellOld = 4096.0;        // an exterior cell's side in old-engine units
 constexpr int kDueMaxHeld = 8;             // at most this many due-built actors held at once (gateaheadrev S3)
 constexpr double kDueDestroyMs = 1.0;      // a held actor's destroy, as an estimate for the guards (0.1-0.4 ms measured)
@@ -265,6 +278,7 @@ struct State {
     std::atomic<int> pool{0};  // CreateAheadPool (0 = kMaxHeld, no eviction of idle spares)
     std::atomic<int> levelled{0};  // CreateAheadLevelled (1: run-time references already made, found in the cells ahead)
     std::atomic<int> dueUs{0};     // CreateAheadDueMs (gateahead) in us; 0 = off
+    std::atomic<int> roomUs{kRoomUs};  // room for a build after a frame with slack (lab CreateAheadRoomMs; 0 = the rule before)
     std::atomic<int> menuKeep{0};  // CreateAheadMenuKeep (dlgclose2): 1 = held actors are not destroyed at a menu / conversation
     int keepWait = 0;              // playing frames left before a kept actor may be destroyed (the frames right after a close)
     double keepCloseS = 0.0;       // the first playing frame after the last menu that kept actors (0 = in a menu / none)
@@ -301,9 +315,13 @@ struct State {
     bool haveTmpl = false, tmplRefused = false;
     bool inCreate = false, curUsed = false, curAdopted = false;
     uint32_t curRef = 0, curBase = 0;
-    struct BaseScale {
+    struct BaseForm {        // what the creates and builds of a base form have shown
         uint32_t base;
-        double scale;
+        double scale;        // the scale of its last create (0 = none seen yet)
+        const uint8_t* cls;  // the class of its last timed SpawnActor (compared only)
+        float cost[kFormCosts];  // its last SpawnActor times, ms
+        int nCost, costAt;
+        float clothMs;  // its old mesh cloth when a SpawnActor made it (0 = never seen)
     } learned[kMaxLearned]{};
     int nLearned = 0, learnedNext = 0;
     struct SpareBase {
@@ -338,11 +356,15 @@ struct State {
     // CreateAheadDueMs (gateahead; game thread). The frame's work = the time between two frame-end calls minus the cap's sleep
     // and minus the build(s) of the earlier call (a build runs after the call's clock read: it belongs to the next frame)
     double dueCallS = 0.0;              // the last call's clock (0: none since a menu / loading screen)
-    double dueBuildMsThisCall = 0.0;    // SpawnActor time spent in the current call (subtracted from the next frame's work)
+    double dueBuildMsThisCall = 0.0;    // our work in the current call: SpawnActor time and the cloth pieces of ClothBuildFar
+                                        // just before it (subtracted from the next frame's work)
+    double callBuildMs = 0.0;           // SpawnActor time of the last call alone (ClothBuildFar's work history asks)
+    bool lastCallBuilt = false;         // the last call built something: the frame now ending carried it
+    double roomWorkMs = 0.0, roomCostMs = 0.0;  // the last build's room (lab log)
+    bool withCloth = false;                      // the running build is a spare with room for its cloth too
+    std::atomic<uint64_t> roomSkipped{0}, afterFrames{0}, afterMaxUs{0}, after22{0}, after25{0};
     float dueWork[kDueHist]{};
     int dueWorkN = 0, dueWorkAt = 0;
-    float dueBuild[kDueBuildHist]{};
-    int dueBuildN = 0, dueBuildAt = 0;
     uint64_t dueFrame = 0, dueLastFrame = 0;
     double dueLastS = -1e300;           // the last due build or due expiry (the gap)
     double dueLastBuildS = -1e300;      // the last due build only (MISSED, dueShiftsAfter; review re-check R2)
@@ -533,9 +555,14 @@ void ReleaseAll(const char* why, std::atomic<uint64_t>* counter)
 
 // FActorSpawnParameters (UE 5.3): Name, Template, Owner, Instigator, OverrideLevel, OverrideParentComponent (0x00-0x2F);
 // collision handling 0x30, scale method 0x31, the flag bits 0x32 (remote owned, no fail, defer construction, allow during
-// construction script, force globally unique name), name mode 0x33, ObjectFlags 0x34; the pre-spawn TFunction 0x38
-// (UE 5.3 Function.h:663-666: Callable 0x38, Storage's heap allocation 0x40; both 0 = unbound). Returns 0 when equal to the
-// template, else the first differing offset + 1.
+// construction script, force globally unique name), name mode 0x33, ObjectFlags 0x34; the pre-spawn TFunction 0x40: its
+// inline storage (32 bytes, UE 5.3 CoreDefines.h:61) is 16-byte aligned (Function.h:41), so the function starts at 0x40, not
+// 0x38: Callable 0x40 (0 = unbound, the one field UWorld::SpawnActor tests, exe+0x332DF77), the heap allocation 0x50, the
+// inline object 0x60-0x7F. 0x38-0x3F and 0x48-0x4F are alignment padding: the game's constructor (exe+0x384E8B0) and its copy
+// (exe+0x471EFB0) never write them, so they hold whatever was on the stack and are not looked at (padfix 2026-12-24, S-005, our
+// bug: 0x38 was taken for the callable; with leftovers there the first create was refused and nothing was built all session).
+// Returns 0 when equal to the template, else the first differing offset + 1.
+constexpr size_t kPreSpawnCallable = 0x40;
 int ParamsDiffer(const uint8_t* tmpl, const uint8_t* p)
 {
     for (int o = 0; o < 0x30; o += 8)
@@ -545,18 +572,19 @@ int ParamsDiffer(const uint8_t* tmpl, const uint8_t* p)
     if ((p[0x32] & 0x1F) != (tmpl[0x32] & 0x1F)) return 0x33;
     if (p[0x33] != tmpl[0x33]) return 0x34;
     if (memcmp(p + 0x34, tmpl + 0x34, 4)) return 0x35;
-    if (*reinterpret_cast<const uint64_t*>(p + 0x38)) return 0x39;
-    if (*reinterpret_cast<const uint64_t*>(p + 0x40)) return 0x41;
+    if (*reinterpret_cast<const uint64_t*>(p + kPreSpawnCallable)) return static_cast<int>(kPreSpawnCallable) + 1;
     return 0;
 }
 // A parameter set the fix may copy: a deferred AlwaysSpawn create with no name, template, owner, instigator, level, parent
-// component or pre-spawn function (so the copy holds no pointer).
-bool ParamsUsable(const uint8_t* p)
+// component or pre-spawn function (so the copy holds no pointer). Returns 0 when it may, else the offending offset + 1.
+int ParamsRefused(const uint8_t* p)
 {
     for (int o = 0; o < 0x30; o += 8)
-        if (*reinterpret_cast<const uint64_t*>(p + o)) return false;
-    return p[0x30] == 1 && (p[0x32] & 4) && *reinterpret_cast<const uint64_t*>(p + 0x38) == 0 &&
-           *reinterpret_cast<const uint64_t*>(p + 0x40) == 0;
+        if (*reinterpret_cast<const uint64_t*>(p + o)) return o + 1;
+    if (p[0x30] != 1) return 0x31;
+    if (!(p[0x32] & 4)) return 0x33;
+    if (*reinterpret_cast<const uint64_t*>(p + kPreSpawnCallable)) return static_cast<int>(kPreSpawnCallable) + 1;
+    return 0;
 }
 // The scale rule: the three requested components equal the build scale bit for bit, and scale * (1 / scale) is exactly 1
 // (FinishSpawning's re-place computes root * original^-1 * requested: exact only then).
@@ -589,27 +617,69 @@ uint8_t* ClassOf(uint32_t base, bool request)
     return static_cast<uint8_t*>(CreatePreloadClassFor(base, request));
 }
 
-void LearnScale(uint32_t base, double scale)
+State::BaseForm* KnownForm(uint32_t base)
 {
     for (int k = 0; k < g.nLearned; ++k)
-        if (g.learned[k].base == base) {
-            g.learned[k].scale = scale;
-            return;
-        }
+        if (g.learned[k].base == base) return &g.learned[k];
+    return nullptr;
+}
+State::BaseForm& FormOf(uint32_t base)  // its entry, made when there is none (the table full: one after the other makes room)
+{
+    if (State::BaseForm* const f = KnownForm(base)) return *f;
     int k = g.nLearned;
     if (k < kMaxLearned) ++g.nLearned;
     else k = g.learnedNext = (g.learnedNext + 1) % kMaxLearned;
-    g.learned[k] = {base, scale};
+    g.learned[k] = {};
+    g.learned[k].base = base;
+    return g.learned[k];
 }
+void LearnScale(uint32_t base, double scale) { FormOf(base).scale = scale; }
 bool LearnedScale(uint32_t base, double* scale)
 {
-    for (int k = 0; k < g.nLearned; ++k)
-        if (g.learned[k].base == base) {
-            *scale = g.learned[k].scale;
-            return true;
-        }
-    return false;
+    const State::BaseForm* const f = KnownForm(base);
+    if (!f || f->scale == 0.0) return false;
+    *scale = f->scale;
+    return true;
 }
+// A SpawnActor of this form took ms (the game's own create or a build), clothMs of it for its old mesh cloth. With ClothBuildFar on
+// that part is not the form's cost: a build ahead (500 m away) holds the cloth.
+void LearnCost(uint32_t base, const uint8_t* cls, double ms, double clothMs)
+{
+    State::BaseForm& f = FormOf(base);
+    if (f.cls != cls) f.nCost = f.costAt = 0, f.clothMs = 0.0f;  // another class now: its times say nothing
+    f.cls = cls;
+    if (clothMs > 0.0) f.clothMs = std::max(static_cast<float>(clothMs), 0.8f * f.clothMs);
+    if (ClothFarOn()) ms -= clothMs;
+    f.cost[f.costAt] = static_cast<float>(std::max(0.0, ms));
+    f.costAt = (f.costAt + 1) % kFormCosts;
+    if (f.nCost < kFormCosts) ++f.nCost;
+}
+double LargestCost(const State::BaseForm& f)
+{
+    float m = 0.0f;
+    for (int i = 0; i < f.nCost; ++i) m = std::max(m, f.cost[i]);
+    return m;
+}
+// What a SpawnActor of this form is expected to cost: the largest of its last times; never timed: the largest known of its class
+// (cls null = not known), else kDueBuildFirstMs.
+double CostMs(uint32_t base, const uint8_t* cls)
+{
+    if (const State::BaseForm* const f = KnownForm(base); f && f->nCost) return LargestCost(*f);
+    double m = -1.0;
+    for (int k = 0; cls && k < g.nLearned; ++k)
+        if (g.learned[k].nCost && g.learned[k].cls == cls) m = std::max(m, LargestCost(g.learned[k]));
+    return m >= 0.0 ? m : kDueBuildFirstMs;
+}
+double CapPeriodMs() { return g.test ? 0.0 : NpcPacingCapPeriodUs() / 1000.0; }
+// The largest work of the last kDueHist frames; none measured yet (the first frame after a menu): the cap's period - its sleep.
+double RecentWorkMs(uint64_t sleepUs)
+{
+    if (!g.dueWorkN) return std::max(0.0, CapPeriodMs() - static_cast<double>(sleepUs) / 1000.0);
+    double work = 0.0;
+    for (int i = 0; i < g.dueWorkN; ++i) work = std::max(work, static_cast<double>(g.dueWork[i]));
+    return work;
+}
+double RoomLimitMs() { return std::max(static_cast<double>(g.roomUs.load(std::memory_order_relaxed)) / 1000.0, CapPeriodMs()); }
 
 Entry* Find(uint32_t ref)
 {
@@ -757,9 +827,10 @@ uint8_t* SpawnCallHook(uint8_t* world, uint8_t* cls, const uint8_t* xf, const ui
         if (!MakeHandle(world, &g.world, false)) g.world = {};
     }
     if (!g.haveTmpl && !g.tmplRefused && g.world.obj) {
-        if (ParamsUsable(params)) {
+        const int refused = ParamsRefused(params);
+        if (!refused) {
             memcpy(g.tmpl, params, kParamsSize);
-            memset(g.tmpl + 0x38, 0, kParamsSize - 0x38);  // the unbound pre-spawn function's storage is not copied
+            memset(g.tmpl + 0x38, 0, kParamsSize - 0x38);  // the unbound pre-spawn function, its storage and the padding: 0
             g.haveTmpl = true;
             const int n = Listeners(world, g.spawnedDelegate, "OnActorSpawned");
             const int nPre = Listeners(world, g.preSpawnDelegate, "OnActorPreSpawnInitialization");
@@ -776,8 +847,9 @@ uint8_t* SpawnCallHook(uint8_t* world, uint8_t* cls, const uint8_t* xf, const ui
             }
         } else {
             g.tmplRefused = true;
-            Log("[createahead] the spawner's parameters carry a name, template, owner, instigator, level, parent or pre-spawn function: "
-                "nothing is built ahead");
+            Log("[createahead] the spawner's parameters carry a name, template, owner, instigator, level, parent or pre-spawn function "
+                "(field +0x%02X): nothing is built ahead",
+                refused - 1);
         }
     }
     const double* const s = reinterpret_cast<const double*>(xf + 0x40);
@@ -870,7 +942,11 @@ uint8_t* SpawnCallHook(uint8_t* world, uint8_t* cls, const uint8_t* xf, const ui
         g.late.fetch_add(1, std::memory_order_relaxed);
         en->state = kFree;
     }
-    return DoSpawn(world, cls, xf, params);
+    const double t0 = NowS(), cloth0 = ClothFarCreateBuildMs();
+    uint8_t* const made = DoSpawn(world, cls, xf, params);
+    const double ms = (NowS() - t0) * 1000.0;
+    if (made) LearnCost(g.curBase, cls, ms, ClothFarCreateBuildMs() - cloth0);
+    return made;
 }
 
 // The cell's character / creature references without an actor (SEH: no C++ objects here). At most 64. runtime: also the
@@ -941,13 +1017,15 @@ void Build(Entry* pick, uint64_t sleepUs, double now)
     xf[6] = static_cast<double>(pick->pos[2]) * kOldToUe - kParkCm;
     xf[8] = xf[9] = xf[10] = pick->scale;
     bool fault = false;
-    const double t0 = NowS();
+    const double t0 = NowS(), cloth0 = ClothFarCreateBuildMs();
     g.quietKind.store(1, std::memory_order_relaxed);
     g.quietThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
     uint8_t* const a = GuardedSpawn(g.world.obj, pick->cls, reinterpret_cast<const uint8_t*>(xf), params, &fault);
     g.quietThread.store(0, std::memory_order_relaxed);
     const double ms = (NowS() - t0) * 1000.0;
     g.dueBuildMsThisCall += ms;
+    g.callBuildMs += ms;
+    g.lastCallBuilt = true;
     if (fault) {
         Log("[createahead] SpawnActor faulted while building ahead: switched off for this session (an ini change does not switch it "
             "back on)");
@@ -970,10 +1048,7 @@ void Build(Entry* pick, uint64_t sleepUs, double now)
     ++g.held;
     g.built.fetch_add(1, std::memory_order_relaxed);
     g.builtUs.fetch_add(static_cast<uint64_t>(ms * 1000.0), std::memory_order_relaxed);
-    // CreateAheadDueMs: every build's SpawnActor time feeds the due rule's estimate (and is not the next frame's own work)
-    g.dueBuild[g.dueBuildAt] = static_cast<float>(ms);
-    g.dueBuildAt = (g.dueBuildAt + 1) % kDueBuildHist;
-    if (g.dueBuildN < kDueBuildHist) ++g.dueBuildN;
+    LearnCost(pick->base, pick->cls, ms, ClothFarCreateBuildMs() - cloth0);
     if (g.buildDue) {
         g.dueHeld.fetch_add(1, std::memory_order_relaxed);
         g.dueBuilt.fetch_add(1, std::memory_order_relaxed);
@@ -1149,6 +1224,7 @@ double g_dueCur[2] = {0.0, 0.0};  // the player's place at the last call (old-en
 
 void DueReset()
 {
+    g.lastCallBuilt = false;
     g.dueCallS = 0.0;
     g.dueBuildMsThisCall = 0.0;
     g.dueWorkN = g.dueWorkAt = 0;
@@ -1161,6 +1237,15 @@ void DueReset()
 void DueTrack(double now, uint64_t sleepUs)
 {
     ++g.dueFrame;
+    if (g.dueCallS > 0.0 && g.lastCallBuilt) {  // the frame that carried any build: its time with the build
+        const double withBuild = (now - g.dueCallS) * 1000.0 - static_cast<double>(sleepUs) / 1000.0;
+        const uint64_t us = static_cast<uint64_t>(std::max(0.0, withBuild) * 1000.0);
+        g.afterFrames.fetch_add(1, std::memory_order_relaxed);
+        if (us > g.afterMaxUs.load(std::memory_order_relaxed)) g.afterMaxUs.store(us, std::memory_order_relaxed);
+        if (us >= 22000) g.after22.fetch_add(1, std::memory_order_relaxed);
+        if (us >= 25000) g.after25.fetch_add(1, std::memory_order_relaxed);
+    }
+    g.lastCallBuilt = false;
     if (g.dueCallS > 0.0 && g.dueLastCall) {
         // the frame that carried the last call's due build: its time with the build (what the player got), against the target
         const double withBuild = (now - g.dueCallS) * 1000.0 - static_cast<double>(sleepUs) / 1000.0;
@@ -1247,16 +1332,10 @@ double DueShiftLineS()
     return t;
 }
 
-// The largest SpawnActor time of the last 8 builds (gateaheadrev S4: the max, not a quartile), at least kDueBuildFloorMs;
-// kDueBuildFirstMs before any build was timed
-double DueEstimateMs()
+// A build's estimate for the due rule: the form's own cost, at least kDueBuildFloorMs
+double DueEstimateMs(const Entry& en)
 {
-    double est = kDueBuildFirstMs;
-    if (g.dueBuildN) {
-        est = kDueBuildFloorMs;
-        for (int i = 0; i < g.dueBuildN; ++i) est = std::max(est, static_cast<double>(g.dueBuild[i]));
-    }
-    return est;
+    return std::max(kDueBuildFloorMs, CostMs(en.base, en.cls));
 }
 
 // The coming frame's known work besides ours (gateaheadrev S1/S2): the timer GC pass due in it (bit 1), a cell's removal going
@@ -1312,7 +1391,17 @@ Entry* DuePick(double now, int maxHeld)
         if (now - en.tSeen <= kDueWindowS && (!pick || en.tSeen < pick->tSeen)) pick = &en;
     }
     if (!any) return nullptr;
-    const double est = DueEstimateMs();
+    // the oldest that fits by its own cost; none fits: the oldest, and DueGuard says so
+    const double target = static_cast<double>(g.dueUs.load(std::memory_order_relaxed)) / 1000.0, recent = RecentWorkMs(0);
+    if (pick && recent + DueEstimateMs(*pick) > target) {
+        Entry* fit = nullptr;
+        for (Entry& en : g.e)
+            if (en.state == kReady && !en.spare && now - en.tSeen <= kDueWindowS && recent + DueEstimateMs(en) <= target &&
+                (!fit || en.tSeen < fit->tSeen))
+                fit = &en;
+        if (fit) pick = fit;
+    }
+    const double est = pick ? DueEstimateMs(*pick) : 0.0;
     double work = 0.0, edge = 0.0;
     std::atomic<uint64_t>* why = nullptr;
     if (!pick) why = &g.dueSkipOld;  // only references noted longer ago than the look-ahead
@@ -1330,9 +1419,11 @@ Entry* DuePick(double now, int maxHeld)
 }  // namespace
 
 // npcs/npc_pacing.cpp's frame-end hook, game thread, after the cap's wait. sleepUs: that wait; busy: NpcCreationPacing
-// holds a unit or deferred a command in the frame that just ended; travel: a fast travel is pending.
-void CreateAheadFrame(uint64_t sleepUs, bool busy, bool travel)
+// holds a unit or deferred a command in the frame that just ended; travel: a fast travel is pending. clothMs: the time
+// ClothBuildFar's step took just before this call; clothPiece: it built a cloth, this frame's one piece of our work.
+void CreateAheadFrame(uint64_t sleepUs, bool busy, bool travel, double clothMs, bool clothPiece)
 {
+    g.callBuildMs = 0.0;
     if (!g.installed.load(std::memory_order_relaxed) || !OnGt()) return;
     const int mode = g.mode.load(std::memory_order_relaxed);
     if (!mode) {
@@ -1389,13 +1480,14 @@ void CreateAheadFrame(uint64_t sleepUs, bool busy, bool travel)
         DueReset();
         return;
     }
-    const double now = NowS();
+    const double now = NowS() - clothMs / 1000.0;  // the frame ended before the cloth piece; the piece belongs to the next one
     // CreateAheadMenuKeep: nothing held is destroyed in the first kKeepWaitFrames frames after a close (kept or not, also not to
     // make room: review dlgclose2 finding 3)
     const bool keptMayGo = g.keepWait == 0;
     if (g.keepWait > 0) --g.keepWait;
     if (g.keepCloseS == 0.0) g.keepCloseS = now;
     DueTrack(now, sleepUs);  // CreateAheadDueMs: this frame's work, creates, grid shifts, the player's velocity
+    g.dueBuildMsThisCall += clothMs;
     // new references from the old-engine thread
     Seen in[kMaxQueue];
     int n = 0;
@@ -1423,7 +1515,7 @@ void CreateAheadFrame(uint64_t sleepUs, bool busy, bool travel)
     // timeouts, actors the engine took away, the packages and classes. A held actor's timeout destroy (0.1-0.3 ms) is paced
     // like a build: only after a frame with slack while pacing holds nothing, one per frame, and that frame builds nothing.
     const bool slack = sleepUs >= static_cast<uint64_t>(g.slackUs.load(std::memory_order_relaxed));
-    bool destroyed = false;
+    bool destroyed = clothPiece;  // ClothBuildFar's piece was this frame's one piece of work: nothing destroyed or built
     // CreateAheadDueMs (gateaheadrev S3): after a frame without slack, a held actor whose time is up (a reference's 20 s, a
     // spare whose base form was not created for 90 s) may be destroyed under the due rule's guards, one per frame and as that
     // frame's one piece of work, as after a slack frame; else a long stretch without slack keeps them until a menu
@@ -1505,7 +1597,7 @@ void CreateAheadFrame(uint64_t sleepUs, bool busy, bool travel)
             }
         }
     }
-    if (destroyed && !slack) {  // the destroy above ran under the due rule's guards: it counts for the gap like a due build
+    if (destroyed && !clothPiece && !slack) {  // the destroy above ran under the due rule's guards: it counts for the gap like a due build
         if (dueExpire) g.dueExpired.fetch_add(1, std::memory_order_relaxed);  // else a kept actor's late destroy (dropKeptLate;
                                                                               // review dlgclose3 nit 11)
         g.dueLastS = now;
@@ -1518,7 +1610,7 @@ void CreateAheadFrame(uint64_t sleepUs, bool busy, bool travel)
         g.haveTmpl = false;
         return;
     }
-    if (destroyed) return;  // this frame's one piece of work was a destroy
+    if (destroyed) return;  // this frame's one piece of work was a destroy (or a cloth piece)
     // CreateAheadMenuKeep: nothing built in the first frames after a close either (review dlgclose3 nit 6: an actor built there
     // and refused by its create would be destroyed inside the wait)
     if (!keptMayGo) return;
@@ -1584,6 +1676,23 @@ void CreateAheadFrame(uint64_t sleepUs, bool busy, bool travel)
         }
         return;
     }
+    // room for the build's own cost (S-005): the oldest reference that fits, else a spare that fits. One that will not be built
+    // anyway (too old, no scale, an offset class) needs no room: it is let go below.
+    const bool roomRule = g.roomUs.load(std::memory_order_relaxed) != 0;
+    const double work = RecentWorkMs(sleepUs), limit = RoomLimitMs();
+    bool noRoom = false;
+    if (pick && roomRule) {
+        Entry* fit = nullptr;
+        for (Entry& en : g.e) {
+            if (en.state != kReady || (fit && en.tSeen >= fit->tSeen)) continue;
+            double scale = en.scale;
+            const bool letGo = IsOffsetClass(en.cls) || now - en.tSeen > kBuildWindowS ||
+                               !ScaleBuildable(scale != 0.0 || LearnedScale(en.base, &scale) ? scale : 0.0);
+            if (letGo || work + CostMs(en.base, en.cls) <= limit) fit = &en;
+            else noRoom = true;
+        }
+        pick = fit;
+    }
     if (pick) {
         if (IsOffsetClass(pick->cls)) {  // noted ready before its class was found to have an offset (SF2)
             pick->state = kFree;
@@ -1613,9 +1722,16 @@ void CreateAheadFrame(uint64_t sleepUs, bool busy, bool travel)
             int have = 0;
             for (const Entry& en : g.e)
                 if (en.state == kHeld && en.spare && !en.kept && en.base == g.sb[k].base) ++have;
+            if (have < kSparesPerBase && roomRule && work + CostMs(g.sb[k].base, nullptr) > limit) {
+                noRoom = true;
+                continue;
+            }
             if (have < kSparesPerBase && (best < 0 || g.sb[k].lastUse > g.sb[best].lastUse)) best = k;
         }
-        if (best < 0) return;
+        if (best < 0) {
+            if (noRoom) g.roomSkipped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         const bool full = g.held >= maxHeld - kRoomForRefs;
         if (full && !poolKey) return;  // without the key: nothing (as before)
         // the spare for `best` must be buildable now before anything is destroyed for it (class resident, a free entry, the
@@ -1674,7 +1790,24 @@ void CreateAheadFrame(uint64_t sleepUs, bool busy, bool travel)
         slot->tSeen = now;
         pick = slot;
     }
-    if (pick) Build(pick, sleepUs, now);
+    if (!pick) return;
+    g.roomWorkMs = work;
+    g.roomCostMs = CostMs(pick->base, pick->cls);
+    if (pick->spare && roomRule && ClothFarOn()) {  // it keeps its cloth when that fits too
+        const State::BaseForm* const f = KnownForm(pick->base);
+        const double cloth = f ? f->clothMs : 0.0;
+        g.withCloth = cloth > 0.0 && work + g.roomCostMs + cloth <= limit;
+        if (g.withCloth) g.roomCostMs += cloth;
+    }
+    Build(pick, sleepUs, now);
+    g.withCloth = false;
+}
+
+double CreateAheadCallBuildMs() { return g.callBuildMs; }
+int CreateAheadBuilding()
+{
+    if (g.quietThread.load(std::memory_order_relaxed) != GetCurrentThreadId() || g.quietKind.load(std::memory_order_relaxed) != 1) return 0;
+    return g.withCloth ? 2 : 1;
 }
 
 bool InstallCreateAhead(bool beforeGameCode)
@@ -1909,6 +2042,13 @@ void LogCreateAheadStats()
         static_cast<unsigned long long>(g.rejBase.load()), static_cast<unsigned long long>(g.runtimeNever.load()),
         static_cast<unsigned long long>(g.runtimeNeverBuilt.load()), static_cast<unsigned long long>(g.purgeWait.load()),
         static_cast<unsigned long long>(g.classRenewed.load()), static_cast<unsigned long long>(g.classLost.load()));
+    int costs = 0;
+    for (int k = 0; k < g.nLearned; ++k) costs += g.learned[k].nCost != 0;
+    Log("[createahead] room: %llu frames with slack in which nothing that waited fitted, %d form costs known; frames after a build %llu: "
+        "max %.1f ms, >= 22 ms: %llu, >= 25 ms: %llu",
+        static_cast<unsigned long long>(g.roomSkipped.load()), costs, static_cast<unsigned long long>(g.afterFrames.load()),
+        static_cast<double>(g.afterMaxUs.load()) / 1000.0, static_cast<unsigned long long>(g.after22.load()),
+        static_cast<unsigned long long>(g.after25.load()));
     if (g.menuKeep.load() || g.menuKept.load())
         Log("[createahead] CreateAheadMenuKeep: %llu held actors kept through menus / conversations, %llu of them destroyed after the close "
             "(one per frame; %llu of them 20 s after it without slack)",
@@ -1948,7 +2088,9 @@ void CreateAheadTestSetup(const CreateAheadFakes* f)
     g.dropKept.store(0);
     g.dropKeptLate.store(0);
     DueReset();
-    g.dueBuildN = g.dueBuildAt = 0;
+    g.roomUs.store(kRoomUs);
+    g.callBuildMs = 0.0;
+    for (std::atomic<uint64_t>* c : {&g.roomSkipped, &g.afterFrames, &g.afterMaxUs, &g.after22, &g.after25}) c->store(0);
     g.dueFrame = g.dueLastFrame = 0;
     g.dueLastS = g.dueLastBuildS = g.dueCreateS = g.dueShiftS = -1e300;
     g.dueCreatesSeen = g.pawnCreates.load();
@@ -1986,8 +2128,9 @@ uint8_t* CreateAheadTestSpawnCall(uint8_t* world, uint8_t* cls, const uint8_t* x
 }
 void CreateAheadTestBroadcast(void* delegate, uint8_t* actor) { BroadcastHook(delegate, actor); }
 void CreateAheadTestFault() { g.faulted.store(true); g.mode.store(0); }
-int CreateAheadTestParams(const uint8_t* tmpl, const uint8_t* p) { return ParamsUsable(tmpl) ? ParamsDiffer(tmpl, p) : -1; }
+int CreateAheadTestParams(const uint8_t* tmpl, const uint8_t* p) { return ParamsRefused(tmpl) ? -1 : ParamsDiffer(tmpl, p); }
 bool CreateAheadTestScale(const double* s, double built) { return ScaleAdoptable(s, built); }
+double CreateAheadTestCost(uint32_t base, const void* cls) { return CostMs(base, static_cast<const uint8_t*>(cls)); }
 CreateAheadTestCounts CreateAheadTestRead()
 {
     CreateAheadTestCounts c{};
@@ -2036,6 +2179,9 @@ CreateAheadTestCounts CreateAheadTestRead()
     c.dueSkipStream = static_cast<int>(g.dueSkipStream.load());
     c.dueExpired = static_cast<int>(g.dueExpired.load());
     c.dueHeld = g.dueHeld.load();
+    c.roomSkipped = static_cast<int>(g.roomSkipped.load());
+    c.afterFrames = static_cast<int>(g.afterFrames.load());
+    c.after22 = static_cast<int>(g.after22.load());
     return c;
 }
 

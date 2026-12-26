@@ -44,13 +44,10 @@
 #include "common.h"
 
 #include <d3d12.h>
-#include <dxgi1_4.h>
 
 #include <atomic>
 
 namespace opf {
-IDXGIAdapter3* GameAdapter();  // memory_monitor.cpp: the game's GPU once it renders (not AddRef'd)
-
 namespace {
 constexpr int kSlotCommitted = 27;  // d3d12.h: IUnknown 0-2, ID3D12Object 3-6, ID3D12Device ... CreateCommittedResource
 constexpr uint64_t kPageBytes = 4ull << 20;
@@ -60,8 +57,6 @@ using CommittedFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_HEAP_
 CommittedFn g_orig = nullptr;
 std::atomic<bool> g_on{false}, g_installed{false};
 bool g_gaveUp = false;
-int g_tries = 0;
-ID3D12Device* g_device = nullptr;  // the game's device, our reference kept for the session
 thread_local bool t_arm = false, t_moved = false;
 std::atomic<uint64_t> s_moved{0}, s_refused{0}, s_screenMoved{0};
 std::atomic<int> g_ramPages{0};  // our pages in the page pool's list now (the probe's count, under the allocator's lock)
@@ -99,27 +94,14 @@ HRESULT STDMETHODCALLTYPE CommittedHook(ID3D12Device* d, const D3D12_HEAP_PROPER
     return g_orig(d, p, f, desc, s, c, r, ppv);
 }
 
-// true: done (installed or given up)
+// true: done (installed or given up). The device is the game's own, from its renderer (game_device.cpp); while that is still
+// looked for this asks again a second later, and never makes one (S-160, #125).
 bool Install()
 {
-    IDXGIAdapter3* adapter = GameAdapter();
-    if (!adapter) return false;
-    HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
-    auto create = d3d12 ? reinterpret_cast<PFN_D3D12_CREATE_DEVICE>(GetProcAddress(d3d12, "D3D12CreateDevice")) : nullptr;
-    if (!create || FAILED(create(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&g_device))) || !g_device) {
-        g_device = nullptr;
-        if (++g_tries < 30) return false;
-        Log("[loadstaging] LoadStagingRam: no D3D12 device for the game's adapter after 30 tries: off");
-        g_gaveUp = true;
-        return true;
-    }
-    ID3D12Device* const device = g_device;  // the adapter's existing device (the game's); our reference is kept
-    const ULONG refs = device->AddRef();
-    device->Release();
-    if (refs <= 2) {  // only our reference: the runtime made a new device, not the game's (a layer or another factory)
-        device->Release();
-        g_device = nullptr;
-        Log("[loadstaging] LoadStagingRam: D3D12CreateDevice gave a new device, not the game's: off");
+    ID3D12Device* const device = GameDevice();
+    if (!device) {
+        if (GameDevicePending()) return false;
+        Log("[loadstaging] LoadStagingRam: the game's D3D12 device is not known (%s): off", GameDeviceWhyNot());
         g_gaveUp = true;
         return true;
     }
@@ -185,5 +167,18 @@ int LoadStagingRamPages() { return g_ramPages.load(std::memory_order_relaxed); }
 // Self-test: the hook on a fake device call
 void LoadStagingRamTestOrig(void* orig) { g_orig = reinterpret_cast<CommittedFn>(orig); }
 void* LoadStagingRamTestHook() { return reinterpret_cast<void*>(&CommittedHook); }
+// Self-test: one try at the device (GameDeviceTestSet); the caller owns the device's function table
+int LoadStagingRamTestInstall()
+{
+    const bool installed = g_installed.exchange(false), gaveUp = g_gaveUp;
+    const CommittedFn orig = g_orig;
+    g_gaveUp = false;
+    const bool done = Install();
+    const int r = !done ? 0 : g_installed.load() ? 1 : 2;
+    g_installed.store(installed);
+    g_gaveUp = gaveUp;
+    g_orig = orig;
+    return r;
+}
 
 }  // namespace opf

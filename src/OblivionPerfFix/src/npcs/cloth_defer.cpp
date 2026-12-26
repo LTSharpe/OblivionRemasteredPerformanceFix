@@ -365,6 +365,15 @@ bool Fail(const char* why)
 
 }  // namespace
 
+// MarkRenderTransformDirty (null: not found once, or not as expected); also for ClothBuildFar (cloth_far.cpp)
+uint8_t* FindMarkRenderTransformDirty(const GameModule& game)
+{
+    const auto mark = FindAll(game.text, ParsePattern(kMarkTransformDirty));
+    if (mark.size() != 1) return nullptr;
+    uint8_t* const endOfFrame = RipTarget(mark[0] + kMarkJmp, 1, 5);
+    return game.text.Contains(endOfFrame) && MatchesAt(endOfFrame, ParsePattern(kMarkEndOfFrame)) ? mark[0] : nullptr;
+}
+
 bool InstallClothBuildDefer(bool beforeGameCode)
 {
     if (g_installed) return true;
@@ -412,13 +421,10 @@ bool InstallClothBuildDefer(bool beforeGameCode)
         FindAll({cb, cb + kCalcBoundsSearch}, ParsePattern(kCalcBoundsProxy)).size() != 1 ||
         FindAll({cb, cb + kCalcBoundsSearch}, ParsePattern(kCalcBoundsStore)).size() != 1)
         return Fail("CalcBounds (vtable slot +0x568) not as expected");
-    const auto mark = FindAll(game.text, ParsePattern(kMarkTransformDirty));
-    if (mark.size() != 1) return Fail("MarkRenderTransformDirty not found exactly once");
-    uint8_t* const endOfFrame = RipTarget(mark[0] + kMarkJmp, 1, 5);
-    if (!game.text.Contains(endOfFrame) || !MatchesAt(endOfFrame, ParsePattern(kMarkEndOfFrame)))
-        return Fail("MarkRenderTransformDirty's MarkForNeededEndOfFrameUpdate not as expected");
+    uint8_t* const mark = FindMarkRenderTransformDirty(game);
+    if (!mark) return Fail("MarkRenderTransformDirty not found exactly once, or its MarkForNeededEndOfFrameUpdate not as expected");
     g_calcBounds = reinterpret_cast<CalcBoundsFn>(cb);
-    g_markTransform = reinterpret_cast<MarkFn>(mark[0]);
+    g_markTransform = reinterpret_cast<MarkFn>(mark);
     g_clothVtable = vtable;
 
     g_region = AllocNearGame(256);
@@ -489,7 +495,7 @@ bool InstallClothBuildDefer(bool beforeGameCode)
         static_cast<unsigned>(recreate - game.base), static_cast<unsigned>(reinterpret_cast<uint8_t*>(g_unregSlot) - game.base),
         g_unregOrig == reinterpret_cast<UnregisterFn>(unreg[0]) ? "" : " (in front of ClothRegisterLite's hook)",
         static_cast<unsigned>(g_suspendedCall - game.base), static_cast<unsigned>(g_enabledThunk - game.base),
-        static_cast<unsigned>(cb - game.base), static_cast<unsigned>(mark[0] - game.base));
+        static_cast<unsigned>(cb - game.base), static_cast<unsigned>(mark - game.base));
     return true;
 }
 

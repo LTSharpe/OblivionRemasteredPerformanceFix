@@ -276,6 +276,59 @@ static void GpuShotRun(const GameModule& game)
             Check(bad == 0, "GpuMenuShotBuffersAhead: rule (behind a loading screen only, probe first, the arrival rule's allowance, LoadPeakKeepsBack's episode no block, relief / later screen's LoadPeakKeepsBack / any later screen 200 ms up (review4 S3-7) / setup / key / GpuMenuShot off give back)");
             if (bad) printf("    buffers-ahead rule failed bits: 0x%X\n", bad);
         }
+        {  // pauseopen: the pair in a calm frame of play
+            GpuMenuShotBuffersCalmView v;
+            v.playing = v.vramRead = v.layerKnown = v.setUp = true;
+            v.sinceLoadMs = 6000, v.calm = 10, v.format = 18, v.w = 3840, v.h = 2160, v.busyMs = 9, v.nowMs = 8;
+            v.pairBytes = 2ull * 3840 * 4 * 2160, v.freeBytes = v.pairBytes + (1ull << 30);
+            int bad = GpuMenuShotBuffersCalmRule(v) ? 1 : 0, bit = 1;
+            const auto no = [&](auto change) {
+                GpuMenuShotBuffersCalmView w = v;
+                change(w);
+                bit <<= 1;
+                if (!GpuMenuShotBuffersCalmRule(w)) bad |= bit;
+            };
+            no([](auto& w) { w.playing = false; });         // a menu or a loading screen
+            no([](auto& w) { w.sinceLoadMs = -1; });        // before the first loading screen
+            no([](auto& w) { w.sinceLoadMs = 4999; });      // the arrival
+            no([](auto& w) { w.tried = true; });            // once per visit
+            no([](auto& w) { w.relief = true; });
+            no([](auto& w) { w.loadPeak = true; });
+            no([](auto& w) { w.layer = true; });            // gh54
+            no([](auto& w) { w.layerKnown = false; });      // a module came or went a moment ago
+            no([](auto& w) { w.inFlight = true; });
+            no([](auto& w) { w.format = 2; });
+            no([](auto& w) { w.w = 0; });
+            no([](auto& w) { w.calm = 9; });                // one long frame among the last ten
+            no([](auto& w) { w.busyMs = 11.5; });           // no room for it
+            no([](auto& w) { w.nowMs = 11.5; });            // this frame is already long
+            no([](auto& w) { --w.freeBytes; });             // under the pair + 1 GB
+            no([](auto& w) { w.setUp = false; });           // 9 ms of work: room for the pair, not for the first-time set-up too (8 ms)
+            {
+                GpuMenuShotBuffersCalmView w = v;
+                w.setUp = false, w.busyMs = 8, w.nowMs = 7.9;
+                if (GpuMenuShotBuffersCalmRule(w)) bad |= 1 << 21;
+            }
+            GpuMenuShotBuffersCalmView w = v;
+            w.vramRead = false, w.freeBytes = 0, w.nowMs = -1;
+            if (GpuMenuShotBuffersCalmRule(w)) bad |= 1 << 20;  // the memory is read only once all the rest allows it
+            Check(bad == 0, "GpuMenuShotBuffersAhead: rule in play (5 s after a loading screen, ten calm frames, room in the frame, 1 GB free besides the pair, once per visit)");
+            if (bad) printf("    buffers in play, failed bits: 0x%X\n", bad);
+        }
+        {
+            const int bad = GpuMenuShotTestSetupSteps();
+            Check(bad == 0, "GpuMenuShot: a step of the first-time set-up that fails (root signature, pipeline, tables, their map) gives everything back, and the next menu makes it anew, in HDR too");
+            if (bad) printf("    first-time set-up, failed bits: 0x%X\n", bad);
+        }
+        {  // pauseopen: the module list read ahead
+            const bool due = !GpuMenuShotLayersDue(false, false, 0, 5, 5) && !GpuMenuShotLayersDue(true, false, 0, 4, 5) && GpuMenuShotLayersDue(true, false, 0, 5, 5) &&
+                             !GpuMenuShotLayersDue(true, true, 5, 5, 5) && GpuMenuShotLayersDue(true, true, 4, 5, 5);
+            const bool hold = GpuMenuShotLayersHold(true, true, 5, 5) && !GpuMenuShotLayersHold(true, true, 5, 6) && !GpuMenuShotLayersHold(true, false, 5, 5) &&
+                              !GpuMenuShotLayersHold(false, true, 5, 5);
+            const int bad = GpuMenuShotLayersTest();
+            Check(due && hold && bad == 0, "GpuMenuShot setup gate: the modules read ahead count only while none was loaded or unloaded since (tried with a real library), and say what a reading at that moment says");
+            if (bad) printf("    module list read ahead, failed bits: 0x%X\n", bad);
+        }
         // Leftover save-thumbnail bindings (shot130q): the save's callback (removes itself from the engine delegate the
         // service binds to) and the save function's idle check, by pattern.
         if (!why) {

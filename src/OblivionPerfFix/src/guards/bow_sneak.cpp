@@ -21,6 +21,9 @@
 //  - the old engine's hit uses the multiplier the Unreal side computed for the player's most recent arrow hit (the
 //    weapon is a bow on this path, so the value only changes with the Sneak column) instead of 1.0. Until the first
 //    Unreal-side arrow hit of a session there is no value, and the old engine's hit stays at 1.0 as in the stock game.
+// Known gap (S-164, open in 2.1.0): when both engines report that first arrow and the old engine's hit comes first, the
+// 1.0 hit is kept and the Unreal side's right one that follows is left out by the first rule, so this one shot does less
+// damage than without the fix (stock: 1x + 2x).
 // The multiplier only matters on the hit function's sneak-attack branch; other hits are the same as before. Calls
 // whose attacker is not the player go to the game's function unchanged.
 #include "common.h"

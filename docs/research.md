@@ -2155,13 +2155,18 @@ Game bugs (they also happen without OblivionPerfFix). Bugs in our own fixes are 
 - **Fix (`guards/bow_sneak.cpp`, 2026-10-28):** the handler's call to the hit thunk (`exe+0x65574B0`) and the old
   engine's impact call through the attacker's vtable (`call [r10+868h]` at `exe+0x6665A43`, rewritten as a call to a
   stub plus a 2-byte nop) go through wrappers, only for the player as attacker: the first hit of an arrow on a target
-  is made, a second one within 500 ms (either path) is not; the old engine's hit gets the Unreal side's last multiplier
+  is made, a second one within 250 ms (either path) is not; the old engine's hit gets the Unreal side's last multiplier
   for the player's arrow hits instead of 1.0, only for projectiles of the class those hits carried, and only once one
   exists. Rejected: switching the old engine's impact off for the player (its 9 of 23 hits that the Unreal side never
   reported would deal nothing); only correcting the multiplier (double hits would become 2x + 2x); only one hit per
   arrow (the old engine is usually first, so double hits would become 1x); delaying the old engine's hit until the
   Unreal one could arrive (same result as the fix, more code on the OblivionThread). Self-test: sites, patches and
   the wrappers' decisions with fakes.
+- **Known gap (open in 2.1.0):** the multiplier is empty at every start of the game. Until the Unreal side has reported
+  one arrow hit, an arrow the old engine reports keeps 1.0; if both engines report that arrow and the old engine is
+  first, the 1.0 hit is kept and the right one that follows is left out, so this one shot does less damage than
+  without the fix. Seen in the logs of two play sessions, which do not say whether the
+  character was sneaking.
 - **Ruled out:** the table being unloaded (`UVPairedAssetsLoadingSubsystem`'s start-up, `exe+0x48BF870` ->
   `exe+0x48C4E40`, loads it and adds it to the root set); hit location and headshots (no input to the getter or to
   the arrow damage); the old engine's detection check at the queued hit (`exe+0x65A5220`), which gives no sneak attack

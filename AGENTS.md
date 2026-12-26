@@ -46,6 +46,17 @@ then open only the doc or source file you need. Plain-language overview: [README
   frames of 20-30 ms instead of two, Epic's own settings (`MaxSubstepDeltaTime` 0.03, `MaxSubsteps` 4).
   `FarPawnMoveHalfRate` / `FarHorseMove` are **not identical** (user decision, on by default, switchable off): calm
   pawns and horses >= 100 m away move at `FarPawnMoveHz` (30) with the skipped frames' time summed, as on a 30 fps PC.
+  New in 2.1.0, timing only or equivalent: `LandscapeRtRefitSkip`, `RtDeadInstanceTrim`, `FgCopySkip` (same picture), `DeepWaterBedSkip`
+  (a black sheet under at least 6.4 m of water, where under 0.2 % of the light gets through), `NaniteReadbackTrim` (after a jump the end of
+  a few request lists is asked for again a frame later), `LightShaftZeroSkip` (streaks that come back start without a
+  smoothed last picture), `SettingsPagesSpread`, `SlateCloseFast`, `CharPageAhead`, `TabPageAhead`, `PauseOpenPageFirst` (the same menu parts, made
+  earlier, later or not twice), `OldRowsSlim` (hidden parts nobody reads are not made). Three **change the picture on
+  purpose** (game bug fixes): `RayTracedLeavesFix` (trees have leaves for ray tracing again, so some forests get darker), `WaterReflectionFogFix`
+  (haze in water reflections) and `RayHitCloudShade` (clouds shade what rays hit). A fourth,
+  `MenuCloseExposureFix`, changes the brightness of the first seconds after the player menu closes. Timing or look trade-offs, each with its default in its
+  row: `SkyCaptureSpread`, `ClothBuildFar`, `MapShownListParts`, `MenuFigureKeepCloth`, `LoadingScreenKeepsMoving`, `WaterReflectionRayTraced`
+  (with its two parts `WaterFarTrees` and `RayHitSunReach`, which install nothing while the water is the game's at start-up),
+  `WaterFarLandFit` (a part of `WaterFarTrees`), `WaterReflectionSkyLight` (a part of `WaterReflectionRayTraced`).
   A fix whose code does not match switches itself off and logs why.
 - **A benchmark suite** (PowerShell, C# compiled at run time, a UE4SS Lua mod) that starts the game hidden and muted,
   runs fixed scenes unattended and compares runs. Only needed to measure, not to use the fix. The **benchmark kit** for
@@ -55,7 +66,7 @@ then open only the doc or source file you need. Plain-language overview: [README
 ## Layout
 | Path | What |
 |---|---|
-| `src/OblivionPerfFix/src/core/` | `main.cpp` (entry points: proxy `DllMain`, OBSE64 `OBSEPlugin_Load`; installs the fixes in order; the monitor thread that re-reads the ini every second), `common.h` (`OPF_VERSION`, `Config` with every default, the pattern API, every fix's entry points), `config.cpp` (ini reading), `log.cpp`, `mem.cpp` (pattern search, code and pointer writes), `proxy.cpp` + `proxy_stubs.asm` (`version.dll` forwarding) |
+| `src/OblivionPerfFix/src/core/` | `main.cpp` (entry points: proxy `DllMain`, OBSE64 `OBSEPlugin_Load`; installs the fixes in order; the monitor thread that looks at the ini every second and reads its keys again when it changed), `common.h` (`OPF_VERSION`, `Config` with every default, the pattern API, every fix's entry points), `config.cpp` (ini reading), `ini_custom.cpp` (the player's own ini), `ini_round.cpp` (the once-a-second look at both files), `log.cpp`, `mem.cpp` (pattern search, code and pointer writes), `proxy.cpp` + `proxy_stubs.asm` (`version.dll` forwarding) |
 | `src/OblivionPerfFix/src/<area>/` | one file per fix, grouped: `render`, `streaming`, `physics`, `npcs`, `loading`, `menus`, `saves`, `framegen`, `guards`, `memory`, `diagnostics` (index below). The comment at the top of each file explains the problem, the patch and why the output is identical |
 | `src/OblivionPerfFix/tests/` | offline self-test: maps the game exe, applies every fix to that copy, checks the result |
 | `src/OblivionPerfFix/OblivionPerfFix.ini` | the shipped ini (every switch, explained in plain words) |
@@ -94,7 +105,7 @@ tools\GamePaths.ps1                        # where the game, its exe and its con
    slots and struct layouts against what the fix relies on.
 3. Only then patch: a few code bytes, a vtable or import slot, a console variable's value, or a call redirected to a
    stub in free memory within ±2 GB of the code. Anything unexpected: log `[tag] ...: fix disabled` / `not installed` /
-   `not found` and leave the game's code alone. Most fixes re-read the ini every second and can be switched live.
+   `not found` and leave the game's code alone. Most fixes follow a change of the ini within about a second and can be switched live.
 
 ## Fix index
 Every fix has one row (ini key, log tag, source file, what it changes) in [docs/fix-index.md](docs/fix-index.md). It is long
@@ -119,7 +130,8 @@ display/quality profiles in `bench/profiles.json` (`small` is the quiet default;
 resolution). `tools\Bench-Report.ps1` = stock vs fix, shareable report.
 
 **Xbox / PC Game Pass:** the DLL accepts `OblivionRemastered-WinGDK-Shipping.exe` (players confirm it works; not tested by us); it is a
-separate compile, so expect some patterns to differ. The benchmark is Steam-only.
+separate compile, so expect some patterns to differ. The benchmark finds that game too (`tools\GamePaths.ps1`), not yet
+tried on a real Game Pass install.
 
 ## Rules
 - **Identical output.** A fix may only skip or reorder work when the result is bit-identical ("skip only when nothing
@@ -143,6 +155,10 @@ separate compile, so expect some patterns to differ. The benchmark is Steam-only
 - **Licences.** No game files, and no game bytes beyond short search patterns. No Unreal Engine source text: names,
   offsets and descriptions in your own words are fine, copied engine code or comments are not
   (`python tools\Audit-UESource.py --ue <your UE checkout> src docs` checks for copied runs of text).
+- **The game can begin late** (#128). With `obse64_loader.exe` the monitor thread can run seconds before the game's main thread
+  has. On that thread, and on any thread of ours that no job of the game has woken, read the exe's memory at any time, but call
+  a function of the exe only once `GameHasStarted()` says so (`core/mem.cpp`). Take the name table with `TakeGameNames`; add a
+  new round that needs it to `tests/selftest_gamestart.h`.
 - **Benchmark etiquette.** Runs keep the game window hidden and muted. Never minimise the game (it crashes); start the
   game for measurements only through `tools\Run-Benchmark.ps1`, which also restores your settings and saves afterwards.
   Stop a run or a chain with `tools\Run-Benchmark.ps1 -Stop`, never with `Stop-Process` (run chains in-process so

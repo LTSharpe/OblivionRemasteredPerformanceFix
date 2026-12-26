@@ -102,10 +102,17 @@ if ($Reuse) { $Session = 'reuse' }
 if (-not $Scenario) { $Scenario = if ($Scenes -or $Tags -or $List) { 'full' } else { 'cheydinhal' } }
 $scn = Get-BenchScenario $Scenario
 $presentMon = Join-Path $root 'third_party\PresentMon-2.6.0-x64.exe'
-$configDir = Join-Path $script:GameSaved 'Config\Windows'
+$configDir = Join-Path $script:GameSaved "Config\$($script:GameConfigName)"   # Windows (Steam) or WinGDK (Xbox / Game Pass)
 $saveDir = Join-Path $script:GameSaved 'SaveGames'
 $guardDir = Join-Path $script:BenchRun 'save-guard'
 $fixIniPath = Join-Path $script:GameWin64 'OblivionPerfFix.ini'
+# The player's own overrides (OblivionPerfFixCustom.ini, read by the DLL over OblivionPerfFix.ini): renamed in place to
+# OblivionPerfFixCustom.ini.benchmark-aside while the runner's game runs (Set-RunConfig), so a run measures the ini the
+# runner records; renamed back with the config files, never over a newer OblivionPerfFixCustom.ini. -Profile own / user
+# without -FixIni leaves it in place (the player's own setup) and records its settings. A file with no setting in it (the
+# commented-out one the DLL creates when there is none) is never set aside.
+$customIniPath = Join-Path $script:GameWin64 'OblivionPerfFixCustom.ini'
+$customIniAside = "$customIniPath.benchmark-aside"
 $idlePidFile = Join-Path $script:BenchRun 'bench-idle.pid'
 if (-not ($List -or $Close -or $Park -or $Stop) -and -not (Test-Path $presentMon)) { throw "PresentMon not found at $presentMon (run tools\Setup-Bench.ps1 first)" }
 if (-not ($List -or $Close -or $Park -or $Stop)) {
@@ -119,6 +126,31 @@ function Read-SharedLines([string]$path) {
     $fs = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
     try { $text = (New-Object IO.StreamReader $fs).ReadToEnd() } finally { $fs.Dispose() }
     @($text -split "`r?`n" | Where-Object { $_ })
+}
+
+# The settings an OblivionPerfFixCustom.ini changes, as "[Section] Key=value" (key=value lines under a [section] with a
+# value after '=', as the DLL reads them; comments, blank values and stray lines left out). None for a missing file and
+# for the commented-out one the DLL creates. A file that cannot be read counts as one with settings (set aside, kept).
+function Get-CustomIniOverrides([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { return @() }
+    try {
+        $fs = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
+        try { $text = (New-Object IO.StreamReader $fs).ReadToEnd() } finally { $fs.Dispose() }
+    } catch { return @("(could not be read: $($_.Exception.Message))") }
+    $section = $null
+    $out = @()
+    foreach ($raw in ($text -split "`r`n|`n|`r")) {
+        $l = $raw.Trim([char[]]@([char]' ', [char]"`t", [char]0xFEFF))
+        if (-not $l -or $l[0] -eq ';' -or $l[0] -eq '#') { continue }
+        if ($l[0] -eq '[') { $c = $l.IndexOf(']'); $section = if ($c -gt 1) { $l.Substring(1, $c - 1).Trim() } else { $null }; continue }
+        $eq = $l.IndexOf('=')
+        if ($eq -lt 1 -or -not $section) { continue }
+        $k = $l.Substring(0, $eq).Trim()
+        $v = $l.Substring($eq + 1).Trim()
+        if ($v.Length -ge 2 -and ($v[0] -eq '"' -or $v[0] -eq "'") -and $v[-1] -eq $v[0]) { $v = $v.Substring(1, $v.Length - 2) }
+        if ($k -and $v) { $out += "[$section] $k=$v" }
+    }
+    $out
 }
 
 # $null, or the warning for start-up settings this run asked for that a reused game does not have: -FixIni keys whose
@@ -151,6 +183,9 @@ function Get-ReuseIgnoredWarning {
 # Returns the note for the run's warnings: the runner cannot tell a live key from one read only at start-up.
 function Set-LiveFixIni {
     if (-not (Test-Path -LiteralPath $fixIniPath)) { throw 'OblivionPerfFix is not installed (tools\Install-PerfFix.ps1), so -FixIni has nothing to configure.' }
+    # a reused -Profile own / user game keeps the player's OblivionPerfFixCustom.ini, whose keys win over these writes
+    $won = @(Get-CustomIniOverrides $customIniPath | Where-Object { $_ -match '^\[Fixes\] (\w+)=' -and $FixIni.ContainsKey($Matches[1]) })
+    if ($won.Count) { throw "-LiveFixIni: OblivionPerfFixCustom.ini sets $($won -join ', '), which wins over OblivionPerfFix.ini, so the run would not measure -FixIni: use -Session fresh (the runner then sets the file aside) or take the key out of OblivionPerfFixCustom.ini" }
     $list = @(Get-PendingConfig)
     if (-not @($list | Where-Object { $_.target -eq $fixIniPath }).Count) {
         $dir = Join-Path $script:BenchRun 'live-fixini'
@@ -373,6 +408,7 @@ function Restore-Saves {
 }
 
 function Protect-Saves {
+    if (-not (Test-Path -LiteralPath $saveDir)) { return }   # no SaveGames folder (Xbox / Game Pass keeps saves elsewhere): nothing to guard
     if (Test-Path $guardPending) {
         if (Get-Game) { return }                         # game still open from an earlier run: the snapshot is already in place
         Restore-Saves                                    # left over from an aborted run
@@ -425,10 +461,36 @@ function Get-PendingConfig {
     @($entries | ForEach-Object { $_ })
 }
 
+# The player's OblivionPerfFixCustom.ini set aside by Set-RunConfig: renamed back only if no OblivionPerfFixCustom.ini is
+# there now. One that appeared meanwhile (the player made or copied one) is the newer: it is kept, and the set-aside file
+# stays beside it with a warning; a file with no settings in it (the DLL's template) is no newer file and is replaced.
+# Returns $false only when the set-aside file is gone and nothing is in its place.
+function Restore-CustomIni($e) {
+    $backupThere = $e.backup -and (Test-Path -LiteralPath $e.backup)
+    $targetThere = Test-Path -LiteralPath $e.target
+    if (-not $backupThere) { return $targetThere }       # never set aside (a stop before the rename), or put back by hand
+    if (-not $targetThere) {
+        if ($e.aside) { Move-Item -LiteralPath $e.backup -Destination $e.target } else { Copy-Item -LiteralPath $e.backup -Destination $e.target }
+        return $true
+    }
+    if ((Get-FileHash -LiteralPath $e.backup -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $e.target -Algorithm SHA256).Hash) {
+        if ($e.aside) { Remove-Item -LiteralPath $e.backup }   # the same file is back already: no second copy left
+        return $true
+    }
+    # the file there holds no settings (the DLL's commented-out template, made while yours was set aside): yours replaces it
+    if (-not @(Get-CustomIniOverrides $e.target).Count) {
+        if ($e.aside) { Move-Item -LiteralPath $e.backup -Destination $e.target -Force } else { Copy-Item -LiteralPath $e.backup -Destination $e.target -Force }
+        return $true
+    }
+    Write-Warning "A new OblivionPerfFixCustom.ini appeared while the benchmark had yours set aside: the new one is kept, and yours is still at $($e.backup) (rename it back to OblivionPerfFixCustom.ini if that is the one you want)."
+    $true
+}
+
 function Restore-Config {
     if (-not (Test-Path $configPending)) { return }
     $missing = @()
     foreach ($e in Get-PendingConfig) {
+        if ($e.target -eq $customIniPath) { if (-not (Restore-CustomIni $e)) { $missing += $e.target }; continue }
         if ($e.backup -and (Test-Path -LiteralPath $e.backup)) { Copy-Item -LiteralPath $e.backup -Destination $e.target -Force }
         else { $missing += $e.target }
     }
@@ -503,6 +565,18 @@ function Set-RunConfig([string]$backupDir) {
     Show-SavedSizeWarning
     New-Item -ItemType Directory -Force $backupDir | Out-Null
     $list = @()
+    # OblivionPerfFixCustom.ini with settings in it: its keys would win over -FixIni and over the ini the result records,
+    # so it is renamed in place to OblivionPerfFixCustom.ini.benchmark-aside (the DLL reads neither it nor, while it is there,
+    # makes an empty file in its place) and renamed back by Restore-Config (end of run, -Close, the idle watcher, the next
+    # run after a crash), never over a newer file. -Profile own / user without -FixIni: left in place (the player's setup).
+    if (@(Get-CustomIniOverrides $customIniPath).Count -and ($FixIni.Count -or -not (Test-OwnProfile $prof))) {
+        $aside = $customIniAside
+        if (Test-Path -LiteralPath $aside) { $aside = "$customIniAside-$(Get-Date -Format 'yyyyMMdd-HHmmss')" }   # one left by an earlier conflict: never written over
+        $list += [pscustomobject]@{ backup = $aside; target = $customIniPath; aside = $true }
+        Save-PendingConfig $list
+        Move-Item -LiteralPath $customIniPath -Destination $aside
+        Step "OblivionPerfFixCustom.ini (the player's own settings) set aside for the run as $(Split-Path $aside -Leaf); renamed back with the config files"
+    }
     # The game opens its window at the profile's size, windowed (or borderless for a borderless profile), never
     # at the player's: less GPU load (and fan noise) from the first frame, and nothing to resize later. UE reads
     # the size from GameUserSettings.ini at start-up, then the game applies its own options (Save_Settings.sav:
@@ -618,7 +692,7 @@ function ConvertTo-SortedText($h) { (@($h.Keys | Sort-Object | ForEach-Object { 
 
 <# Everything a game process can only take in at start-up. A running game is reused only if it matches. #>
 function Get-LaunchFingerprint {
-    [ordered]@{
+    $fp = [ordered]@{
         iniCvars = ConvertTo-SortedText $IniCvars
         fixIni = ConvertTo-SortedText $FixIni
         ini = ConvertTo-SortedText $Ini
@@ -636,6 +710,12 @@ function Get-LaunchFingerprint {
         # the game's own command-line arguments (-FixedSeed): only a new launch changes them
         launchArgs = ($script:GameLaunchArgs -join ' ')
     }
+    # the settings in OblivionPerfFixCustom.ini (in place for -Profile own / user, or put next to a running benchmark
+    # game): a game started with other ones is not reused. None (no file, set aside, or the DLL's commented-out file): the
+    # key is left out, so fingerprints of games started before this check still match.
+    $customOv = @(Get-CustomIniOverrides $customIniPath)
+    if ($customOv.Count) { $fp.customIni = Get-TextHash ($customOv -join "`n") }
+    $fp
 }
 
 <# $null if the running game can be used for this run, else why not. Throws if it is not the benchmark's
@@ -1783,7 +1863,7 @@ function Invoke-Session([string]$kind, [string]$runDir, [object[]]$sceneList, [i
                             # what are the threads doing during the stall? time-stamped stack samples for Analyze-Hitch.ps1
                             $stackPrefix = Join-Path $runDir ('stacks\' + "$($scene.id)-$leg")
                             $stackProc = Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
-                                "`"$(Join-Path $PSScriptRoot 'Sample-Timeline.ps1')`"", '-OutPrefix', "`"$stackPrefix`"", '-Seconds', ($hold + 14), '-Threads', "`"$($Stacks -join ',')`"", '-Sampler', $StackSampler, '-IntervalMs', $StackIntervalMs)
+                                "`"$(Join-Path $PSScriptRoot 'Sample-Timeline.ps1')`"", '-OutPrefix', "`"$stackPrefix`"", '-Seconds', ($hold + 14), '-Threads', "`"$($Stacks -join ',')`"", '-ProcessName', $script:GameProcessName, '-Sampler', $StackSampler, '-IntervalMs', $StackIntervalMs)
                             # above the game's loading threads, or it gets almost no samples during the long frames
                             try { $stackProc.PriorityClass = 'High' } catch { }
                             Wait-Game 5                       # compiling and attaching takes a few seconds
@@ -1868,7 +1948,7 @@ function Invoke-Session([string]$kind, [string]$runDir, [object[]]$sceneList, [i
                         $stackProc = $null
                         if ($Stacks) {
                             $stackProc = Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
-                                "`"$(Join-Path $PSScriptRoot 'Sample-Timeline.ps1')`"", '-OutPrefix', "`"$(Join-Path $runDir ('stacks\' + $scene.id))`"", '-Seconds', ($measure + 8), '-Threads', "`"$($Stacks -join ',')`"", '-Sampler', $StackSampler, '-IntervalMs', $StackIntervalMs)
+                                "`"$(Join-Path $PSScriptRoot 'Sample-Timeline.ps1')`"", '-OutPrefix', "`"$(Join-Path $runDir ('stacks\' + $scene.id))`"", '-Seconds', ($measure + 8), '-Threads', "`"$($Stacks -join ',')`"", '-ProcessName', $script:GameProcessName, '-Sampler', $StackSampler, '-IntervalMs', $StackIntervalMs)
                             Wait-Game 5                       # compiling and attaching takes a few seconds
                         }
                         Send-Bench 'watch 1' | Out-Null          # cell and level changes along the way, to line hitches up with
@@ -1935,7 +2015,7 @@ function Invoke-Session([string]$kind, [string]$runDir, [object[]]$sceneList, [i
                         if ($Stacks) {
                             # time-stamped stack samples of the flight for Analyze-Hitch.ps1; attaching takes ~5 s, which the hover covers
                             $stackProc = Start-Process powershell -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
-                                "`"$(Join-Path $PSScriptRoot 'Sample-Timeline.ps1')`"", '-OutPrefix', "`"$(Join-Path $runDir ('stacks\' + $scene.id))`"", '-Seconds', ($settle + $expect + 4), '-Threads', "`"$($Stacks -join ',')`"", '-Sampler', $StackSampler, '-IntervalMs', $StackIntervalMs)
+                                "`"$(Join-Path $PSScriptRoot 'Sample-Timeline.ps1')`"", '-OutPrefix', "`"$(Join-Path $runDir ('stacks\' + $scene.id))`"", '-Seconds', ($settle + $expect + 4), '-Threads', "`"$($Stacks -join ',')`"", '-ProcessName', $script:GameProcessName, '-Sampler', $StackSampler, '-IntervalMs', $StackIntervalMs)
                         }
                         function Wait-FlyEvent([string]$pattern, [double]$sec) {
                             $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -2366,7 +2446,10 @@ if ($Stop) {
 }
 
 if ($Close -or $Park) {
-    $busy = Get-GameBusyReason
+    # the runner's own PresentMon (session OblvBench) is stopped first and never counts as "another capture"; -Close is
+    # never refused for a PresentMon of someone else's session (2026-12-21: it ended chains with the game left running)
+    if ($Close) { Stop-BenchPresentMon $presentMon | Out-Null }
+    $busy = Get-GameBusyReason -ForClose:$Close
     if ($busy -and -not $Force) { throw "The game is in use ($busy). Not touching it; use -Force to override." }
     Stop-IdleWatcher
     if ($Park) {
@@ -2489,6 +2572,10 @@ for ($run = 1; $run -le $Runs; $run++) {
         # runs only after the result is written). .NET read: strings from Get-Content carry provider properties that
         # ConvertTo-Json would serialise.
         if (Test-Path -LiteralPath $fixIniPath) { $result.perfFix.ini = @(Read-SharedLines $fixIniPath | Where-Object { $_ -match '^\s*\w+\s*=' }) }
+        # the player's OblivionPerfFixCustom.ini: set aside for this run's games, or (-Profile own / user) in effect: its
+        # settings. Nothing recorded when it holds none (or there is none).
+        if (@(Get-PendingConfig | Where-Object { $_.target -eq $customIniPath -and $_.backup -and (Test-Path -LiteralPath $_.backup) }).Count) { $result.perfFix.customIni = 'set aside for the run' }
+        elseif (($customOv = @(Get-CustomIniOverrides $customIniPath)).Count) { $result.perfFix.customIni = $customOv }
         # -FixIni / -IniCvars / -Ini asked for but not in effect in a reused game (Get-ReuseIgnoredWarning)
         if ($script:ReuseIgnored -and $sessions.Count) { [void]$sessions[0].warnings.Add($script:ReuseIgnored) }
         if ($script:LiveFixNote -and $sessions.Count) { [void]$sessions[0].warnings.Add($script:LiveFixNote) }

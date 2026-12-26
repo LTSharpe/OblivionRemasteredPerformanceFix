@@ -52,6 +52,11 @@
 // the payload of its last list, is reset only after all of them have finished. Parallel-translate contexts are not
 // touched: their lists are submitted in the render graph's order, not in the order they were recorded.
 //
+// CopyAllocatorShare (its own key, default 0, live; S-106, 2026-12-25): the same idea for the copy queue, but only while many copy
+// allocators are out: up to 16 copies in one, counted, because those batches can come back in any order. Rules, books and reasons:
+// copy_allocator_share.h; here only the calls from the three hooks (it works with CommandAllocatorTrim=0 too). The copy queue is
+// looked at there and nowhere else: the lab's ParallelAllocatorLists below is for the direct queue only.
+//
 // Found by shape (build 19115871 addresses in the comments):
 //  - ObtainCommandAllocator (exe+0x2527730): queues array (inline or heap), stride 0x300, pool at +0x240, the lock-free
 //    pop (exe+0xDE3320), link blocks (exe+0x8FFF980, 24-byte links, payload at +8), link free (exe+0xDE12C0), then
@@ -63,6 +68,7 @@
 //  - ReleaseCommandAllocator (exe+0x252E2E0): the Reset helper (exe+0x2505EC0: [this+0x10]->Reset, vtable +0x40), then
 //    the same queue/pool arithmetic and the push.
 #include "common.h"
+#include "copy_allocator_share.h"
 
 #include <d3d12.h>
 
@@ -192,6 +198,7 @@ double g_longestReleaseMs = 0, g_trimmedMB = 0;
 std::atomic<int> g_immediateLists{0};
 int g_immediateUses = 0;                 // the thread that finalizes the immediate context (the RHI thread)
 std::atomic<int64_t> g_immediateKept{0}, g_immediateHanded{0};
+CopyShare g_copyShare;  // CopyAllocatorShare: nothing in it moves while the key is 0
 
 int QueueOf(void* allocator)
 {
@@ -233,6 +240,9 @@ void* CtorHook(void* self, void* device, int queueType)
 void* ObtainHook(void* device, int queueType)
 {
     void* a = g.obtainOrig(device, queueType);
+    // CopyAllocatorShare's check: an allocator that somebody still uses is dropped and the next one taken (the game makes one when its
+    // pool is empty). Never seen; at key 0 one flag is read.
+    while (a && queueType == kCopyQueue && !g_copyShare.OnObtain(a)) a = g.obtainOrig(device, queueType);
     if (!a) return a;
     if (D3dOf(a) == &g_stub) {
         // A wrapper whose allocator was trimmed: give it a new one the way the engine makes one (its constructor creates
@@ -256,6 +266,14 @@ void* ObtainHook(void* device, int queueType)
 void ReleaseHook(void* device, void* allocator)
 {
     const int q = QueueOf(allocator);
+    if (q == kCopyQueue) {
+        const CopyShare::Back back = g_copyShare.OnRelease(allocator);
+        if (back == CopyShare::Back::Held) return;  // another copy's batch or its context still uses it
+        if (back == CopyShare::Back::KeepOut) {     // its books do not agree: neither reset nor given back
+            g_q[q].inFlight.fetch_sub(1, std::memory_order_relaxed);
+            return;
+        }
+    }
     if (q >= 0) g_q[q].inFlight.fetch_sub(1, std::memory_order_relaxed);
     g.releaseOrig(device, allocator);
 }
@@ -266,6 +284,12 @@ void ReleaseHook(void* device, void* allocator)
 void FinalizeHook(void* context, void* payloads)
 {
     auto* c = static_cast<uint8_t*>(context);
+    // The copy queue: CopyAllocatorShare or the game's way, nothing below is for it.
+    if (*reinterpret_cast<int32_t*>(c + g.queueTypeOff) == kCopyQueue) {
+        if (!g_copyShare.OnFinalize(context, *reinterpret_cast<void**>(c + g.allocOff), payloads, g.finalizeOrig, g_q[kCopyQueue].inFlight))
+            g.finalizeOrig(context, payloads);
+        return;
+    }
     const int lists = g_immediateLists.load(std::memory_order_relaxed);
     if (lists > 1 && c[g.defaultFlagOff] && *reinterpret_cast<int32_t*>(c + g.queueTypeOff) == 0) {
         void*& allocator = *reinterpret_cast<void**>(c + g.allocOff);
@@ -595,6 +619,66 @@ void SetAllocatorTrimCopyFloor(int floor)
 }
 
 namespace {
+void CopyShareError(const char* why)
+{
+    Log("[copyshare] ERROR: %s: that one is left out of the game's stock, CopyAllocatorShare is off until the game is started again. Please "
+        "report this with the log", why);
+}
+
+// Monitor thread, once a second: one line for each burst of copies that shared.
+void CopyShareTick()
+{
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    CopyShare::Burst b;
+    if (!g_copyShare.TakeBurst(g_q[kCopyQueue].inFlight, static_cast<double>(f.QuadPart) / 1000.0, &b)) return;
+    Log("[copyshare] a burst of copies: %lld copies shared %lld allocators, most out at once %lld; the first came back after %.0f ms, the "
+        "last after %.0f ms",
+        static_cast<long long>(b.copies), static_cast<long long>(b.blocks), static_cast<long long>(b.peak), b.firstBackMs, b.lastBackMs);
+}
+
+// With the regular report, when something was shared since the last one or a check failed.
+void LogCopyShareStats()
+{
+    static int64_t lastCopies = 0, lastFailed = 0;
+    const int64_t copies = g_copyShare.copies.load(), failed = g_copyShare.checksFailed.load();
+    if (copies == lastCopies && failed == lastFailed) return;
+    Log("[copyshare] since the start: %lld copies shared %lld allocators, %lld handed over, %lld given back later, %lld kept by a "
+        "copy context now; table full %lld, checks failed %lld, left out for good %lld",
+        static_cast<long long>(copies), static_cast<long long>(g_copyShare.blocks.load()), static_cast<long long>(g_copyShare.handed.load()),
+        static_cast<long long>(g_copyShare.heldBack.load()), static_cast<long long>(g_copyShare.kept.load()),
+        static_cast<long long>(g_copyShare.tableFull.load()), static_cast<long long>(failed), static_cast<long long>(g_copyShare.keptOut.load()));
+    lastCopies = copies;
+    lastFailed = failed;
+}
+}  // namespace
+
+// Monitor thread, with every ini reload. copyFloor: AllocatorTrimCopyFloor, so many stay in the pool anyway.
+void SetCopyAllocatorShare(bool on, bool always, int copyFloor)
+{
+    g_copyShare.say = &CopyShareError;
+    if (on && !g.finalizeInstalled) {
+        static bool said = false;
+        if (!said) Log("[copyshare] CopyAllocatorShare unavailable: Finalize not recognised (every copy takes its own allocator, as in the game)");
+        said = true;
+        on = false;
+    }
+    const int from = (std::max)(CopyShare::kFrom, (std::min)(copyFloor, kCopyFloorMax));
+    const bool fromMoved = g_copyShare.from.exchange(from) != from;
+    const bool changed = (g_copyShare.always.exchange(always) != always) || fromMoved;
+    const bool was = g_copyShare.on.exchange(on);
+    if (was == on && !(on && changed)) return;
+    if (!on)
+        Log("[copyshare] CopyAllocatorShare=0: every copy takes its own allocator, as in the game");
+    else if (g_copyShare.failed.load())
+        Log("[copyshare] CopyAllocatorShare=1 has no effect: a check failed, off until the game is started again");
+    else if (always)
+        Log("[copyshare] CopyAllocatorShare=1 (lab: every copy): up to %d copies share one allocator", CopyShare::kLists);
+    else
+        Log("[copyshare] CopyAllocatorShare=1: up to %d copies share one allocator while %d or more are out", CopyShare::kLists, from);
+}
+
+namespace {
 // The self-test's fake pool: the push stands for the engine's release (reset + push), and after the first push the
 // "engine" takes the top wrapper out again (another thread's obtain), as in the 19:42 crash of 2026-10-21.
 struct FakeWrapper {
@@ -807,6 +891,108 @@ const char* AllocatorTrimSelfTest()
     return fail;
 }
 
+namespace {
+// CopyAllocatorShare through the real hooks: the game's four functions replaced by these.
+struct FakeCopyGame {
+    void* pool[256] = {};
+    int n = 0, obtains = 0, releases = 0, finalizes = 0;
+    const char* fail = nullptr;
+};
+FakeCopyGame g_fakeCopy;
+FakeWrapper g_fakeCopyAllocators[256];
+int g_fakeCopyD3d[256];
+struct FakeCopyBatch {
+    void* carried = nullptr;
+};
+void* FakeCopyObtain(void*, int)
+{
+    FakeCopyGame& f = g_fakeCopy;
+    ++f.obtains;
+    return f.n > 0 ? f.pool[--f.n] : nullptr;
+}
+void FakeCopyRelease(void*, void* a)
+{
+    FakeCopyGame& f = g_fakeCopy;
+    ++f.releases;
+    for (int i = 0; i < f.n && !f.fail; ++i)
+        if (f.pool[i] == a) f.fail = "copy share (hooks): an allocator went back into the pool twice";
+    if (f.n < 256) f.pool[f.n++] = a;
+}
+void FakeCopyFinalize(void* context, void* payloads)
+{
+    ++g_fakeCopy.finalizes;
+    void*& field = *reinterpret_cast<void**>(static_cast<uint8_t*>(context) + g.allocOff);
+    static_cast<FakeCopyBatch*>(payloads)->carried = field;
+    field = nullptr;
+}
+}  // namespace
+
+// CopyAllocatorShare: that the hooks call the rules (whose own cases are in tests/selftest_copyshare.h) and add nothing of their own. Needs the
+// layout FindAllocatorTrim found. Returns the first failure or nullptr. Only in the self-test: no game code runs.
+const char* CopyAllocatorShareHookSelfTest()
+{
+    if (!g.finalizeFound) return "copy share (hooks): Finalize not found";
+    const char* fail = nullptr;
+    auto expect = [&](bool ok, const char* what) { if (!ok && !fail) fail = what; };
+    const State saved = g;
+    QueueStats& q = g_q[kCopyQueue];
+    const int64_t savedInFlight = q.inFlight.exchange(0);
+    g.obtainOrig = &FakeCopyObtain;
+    g.releaseOrig = &FakeCopyRelease;
+    g.finalizeOrig = &FakeCopyFinalize;
+    g.finalizeInstalled = true;
+    g_fakeCopy = FakeCopyGame{};
+    for (int i = 0; i < 256; ++i) {
+        g_fakeCopyAllocators[i] = {nullptr, kCopyQueue, &g_fakeCopyD3d[i]};
+        g_fakeCopy.pool[g_fakeCopy.n++] = &g_fakeCopyAllocators[i];
+    }
+    alignas(8) static uint8_t contexts[2][0x500];
+    memset(contexts, 0, sizeof contexts);
+    for (auto& c : contexts) *reinterpret_cast<int32_t*>(c + g.queueTypeOff) = kCopyQueue;
+    auto member = [&](int c) -> void*& { return *reinterpret_cast<void**>(contexts[c] + g.allocOff); };
+    auto copy = [&](int c, FakeCopyBatch& b) {  // OpenCommandList, then Finalize
+        if (!member(c)) member(c) = ObtainHook(nullptr, kCopyQueue);
+        FinalizeHook(contexts[c], &b);
+    };
+    static FakeCopyBatch batches[256];
+    // Key 0 from the start: a hundred copies at once, each its own allocator, no books.
+    SetCopyAllocatorShare(false, false, 64);
+    for (int i = 0; i < 100; ++i) copy(0, batches[i]);
+    expect(g_fakeCopy.obtains == 100 && g_fakeCopy.finalizes == 100 && q.inFlight.load() == 100 && !member(0), "copy share (hooks): key 0: one allocator for each copy");
+    for (int i = 0; i < 100; ++i) ReleaseHook(nullptr, batches[i].carried);
+    expect(g_fakeCopy.releases == 100 && g_fakeCopy.n == 256 && q.inFlight.load() == 0 && !g_copyShare.ever.load(), "copy share (hooks): key 0: every one goes straight back, no books kept");
+    // Key 1, a burst of 159 copies on one context: 63 alone, then 96 in 6.
+    SetCopyAllocatorShare(true, false, 64);
+    g_fakeCopy.obtains = g_fakeCopy.releases = g_fakeCopy.finalizes = 0;
+    for (int i = 0; i < 159; ++i) copy(0, batches[i]);
+    expect(g_fakeCopy.obtains == 69 && g_fakeCopy.finalizes == 159 && q.inFlight.load() == 69 && !member(0), "copy share (hooks): 159 copies at once take 63 + 6 allocators");
+    for (int i = 0; i < 159; ++i) ReleaseHook(nullptr, batches[i].carried);
+    expect(g_fakeCopy.releases == 69 && g_fakeCopy.n == 256 && q.inFlight.load() == 0, "copy share (hooks): each goes back once, with its last batch");
+    // A context of another queue is not looked at.
+    *reinterpret_cast<int32_t*>(contexts[1] + g.queueTypeOff) = 2;
+    member(1) = &g_fakeCopyAllocators[0];
+    FinalizeHook(contexts[1], &batches[0]);
+    expect(!member(1) && batches[0].carried == &g_fakeCopyAllocators[0], "copy share (hooks): another queue's context goes the game's way");
+    // The pool hands out one that is still in use: another is taken, and nobody resets the first one.
+    for (int i = 0; i < 65; ++i) copy(0, batches[i]);
+    void* const busy = member(0);
+    expect(busy != nullptr, "copy share (hooks): the 65th copy shares");
+    g_fakeCopy.pool[g_fakeCopy.n++] = busy;  // the mistake
+    const int resets = g_fakeCopy.releases;
+    void* const got = ObtainHook(nullptr, kCopyQueue);
+    expect(got && got != busy && g_copyShare.failed.load() && g_copyShare.checksFailed.load() == 1, "copy share (hooks): an allocator in use is not handed out again");
+    copy(0, batches[65]);
+    expect(!member(0), "copy share (hooks): off after the failed check: the context gives its allocator to the batch");
+    ReleaseHook(nullptr, batches[64].carried);
+    ReleaseHook(nullptr, batches[65].carried);
+    expect(g_fakeCopy.releases == resets && batches[65].carried == busy, "copy share (hooks): the one in doubt is never reset");
+    expect(g_fakeCopy.fail == nullptr, g_fakeCopy.fail);
+    SetCopyAllocatorShare(false, false, 64);
+    g = saved;
+    q.inFlight = savedInFlight;
+    return fail;
+}
+
 
 void SetImmediateAllocatorLists(int lists)
 {
@@ -874,6 +1060,7 @@ void SetAllocatorTrimPressure(bool over, bool tight)
 void AllocatorTrimTick()
 {
     if (!g.installed) return;
+    CopyShareTick();
     CmdMemPregrowTick(g_device.load(), GetTickCount64() - g_deviceSinceMs.load());
     const int next = g_bucketIndex.load() + 1;
     for (auto& s : g_q) s.bucket[next % kBuckets].store(0);
@@ -950,6 +1137,7 @@ void LogAllocatorTrimStats()
     lastKept = kept;
     lastHanded = handed;
     g_longestReleaseMs = 0;
+    LogCopyShareStats();
 }
 
 void* AllocatorTrimTestStub() { return &g_stub; }

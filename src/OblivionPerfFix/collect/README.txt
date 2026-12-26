@@ -17,7 +17,8 @@ OBSE\Plugins folder. If it cannot, give it the folder that holds version.dll as 
 It also still works when it sits next to the DLL, as in OblivionPerfFix 2.0.1 and earlier.
 
 What it reads
-  - the mod's OblivionPerfFix.log, OblivionPerfFix-crash.txt and OblivionPerfFix.ini;
+  - the mod's OblivionPerfFix.log, OblivionPerfFix-crash.txt, OblivionPerfFix.ini
+    and OblivionPerfFixCustom.ini (your own settings);
   - the game's Engine.ini and GameUserSettings.ini, and the text files of the game's newest crash folders
     (Documents\My Games\Oblivion Remastered\Saved\Crashes) and the game's own
     log (Saved\Logs\OblivionRemastered.log);

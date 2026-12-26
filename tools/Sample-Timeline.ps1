@@ -21,7 +21,7 @@ param(
     [string[]]$Threads = @('GameThread', 'OblivionThread', 'RenderThread 0', 'RHIThread'),
     [int]$MaxFrames = 48,
     [hashtable[]]$Hints = @(@{ Lo = 0x5C7550; Hi = 0x5C75EF; RetOff = 0x28 }),
-    [string]$ProcessName = 'OblivionRemastered-Win64-Shipping',
+    [string]$ProcessName = '',   # '' = the game, Steam / GOG (Win64) or Game Pass (WinGDK) build
     [ValidateSet('dbghelp', 'fast')][string]$Sampler = 'dbghelp',
     [double]$IntervalMs = 2
 )
@@ -46,7 +46,10 @@ public static class ThreadName {
 '@
 }
 
-$proc = Get-Process $ProcessName -ErrorAction Stop | Select-Object -First 1
+if (-not $ProcessName) { . (Join-Path $PSScriptRoot 'GamePaths.ps1') }
+$procNames = @(if ($ProcessName) { $ProcessName } else { Get-OblivionProcessNames })
+$proc = Get-Process $procNames -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $proc) { throw "No running process named $($procNames -join ' or ')" }
 $targets = @(foreach ($t in $proc.Threads) { $n = [ThreadName]::Get([uint32]$t.Id); if (@($Threads | Where-Object { $n -like $_ }).Count) { [pscustomobject]@{ Tid = [uint32]$t.Id; Name = $n } } })
 if (-not $targets.Count) { throw "None of the threads [$($Threads -join ', ')] found" }
 $mods = $proc.Modules

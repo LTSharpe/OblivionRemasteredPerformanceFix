@@ -31,14 +31,17 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 . (Join-Path $PSScriptRoot 'GamePaths.ps1')
-if (-not $GameDir) { $GameDir = (Get-OblivionGame).GameDir }
+$gameInfo = if ($GameDir) { Resolve-OblivionBinaries $GameDir } else { Get-OblivionGame }
+if (-not $gameInfo) { throw "Game exe not found under $GameDir" }
+$GameDir = $gameInfo.GameDir
 if (-not $Source) { $Source = Join-Path $root 'third_party\ue4ss' }
 # The mod's bootstrap (Scripts\main.lua) gets this repo's folder and the runtime folder written into its deployed copy.
 $runtime = Get-BenchRuntimeDir $root
 function ConvertTo-LuaPath([string]$p) { ($p.TrimEnd('\', '/') -replace '\\', '/') + '/' }
 function Say([string]$s) { if (-not $Quiet) { Write-Host $s } }
-$bin = Join-Path $GameDir 'OblivionRemastered\Binaries\Win64'
-if (-not (Test-Path (Join-Path $bin 'OblivionRemastered-Win64-Shipping.exe'))) { throw "Game exe not found in $bin" }
+$bin = $gameInfo.Win64   # Binaries\Win64 (Steam) or Binaries\WinGDK (Xbox / Game Pass)
+if ($gameInfo.Bin) { $bin = $gameInfo.Bin }
+if (-not (Test-Path (Join-Path $bin $gameInfo.ExeName))) { throw "Game exe not found in $bin" }
 
 $dll = Join-Path $bin 'dwmapi.dll'
 $dir = Join-Path $bin 'ue4ss'
@@ -53,7 +56,7 @@ function Test-UE4SSProxy([string]$path) {
 # Ours = installed by this script (marker), or by its older version (no marker, but our benchmark mod is in it).
 function Test-OurInstall { (Test-Path -LiteralPath $marker) -or (Test-Path -LiteralPath (Join-Path $dir 'Mods\OblvBench')) }
 function Test-Enabled { (Test-UE4SSProxy $dll) -and (Test-Path -LiteralPath (Join-Path $dir 'UE4SS.dll')) -and (Test-OurInstall) }
-function Test-GameRunning { [bool](Get-Process OblivionRemastered-Win64-Shipping, OblivionRemastered -ErrorAction SilentlyContinue) }
+function Test-GameRunning { [bool](Get-Process (@(Get-OblivionProcessNames) + 'OblivionRemastered') -ErrorAction SilentlyContinue) }
 function Get-Sha([string]$p) { if (Test-Path -LiteralPath $p) { (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash } else { $null } }
 
 function Deploy-ProjectMods {

@@ -292,13 +292,43 @@ void RegAdd(uint8_t* comp, const ClothState& st)
         Log("[unfreeze] first legacy clothing component (%p): the restore's walk now visits the registry's components", static_cast<void*>(comp));
 }
 
+int64_t ClockNow()
+{
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+}
+double ClockMs(int64_t d)
+{
+    static const double k = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return 1000.0 / static_cast<double>(f.QuadPart);
+    }();
+    return static_cast<double>(d) * k;
+}
+
 // RecreateClothingActors' entry (every caller)
 void RecreateHook(uint8_t* comp)
 {
     s_calls.fetch_add(1, std::memory_order_relaxed);
     const bool before = LegacyCloth(comp);
+    if (ClothFarHold(comp, before)) {  // ClothBuildFar (npcs/cloth_far.cpp): a far character's cloth is built later
+        RegAdd(comp, Snapshot(comp));  // the walk at a menu's close still asks for it, as the game's would
+        return;
+    }
+    const bool first = !ReadAt<void*>(comp, g_simOff);
+    const int64_t t0 = ClockNow();
     g_recreateOrig(comp);
-    if (before || ReadAt<void*>(comp, g_simOff)) RegAdd(comp, Snapshot(comp));
+    const bool sim = ReadAt<void*>(comp, g_simOff) != nullptr;
+    if (before && sim) ClothFarBuilt(comp, first, ClockMs(ClockNow() - t0));
+    if (before || sim) RegAdd(comp, Snapshot(comp));
+}
+// ClothBuildFar's later build: the game's function, and the registry's record of it
+void BuildHeld(uint8_t* comp)
+{
+    g_recreateOrig(comp);
+    RegAdd(comp, Snapshot(comp));
 }
 
 inline void LabDecision(uint8_t*, const char*) {}
@@ -645,12 +675,12 @@ bool UnfreezeClothLocate(const GameModule& game, UnfreezeClothSites* out, const 
     return true;
 }
 
-bool InstallUnfreezeClothSkip(bool beforeGameCode, int mode, bool probe, int carry)
+bool InstallUnfreezeClothSkip(bool beforeGameCode, int mode, bool probe, int carry, bool clothFar)
 {
     if (g_gate) return true;
     probe = false;
     if (mode == 2) mode = 1;
-    if (mode == 0 && !probe && !carry) {
+    if (mode == 0 && !probe && !carry && !clothFar) {
         Log("[unfreeze] UnfreezeClothSkip and UnfreezeClothCarry off in OblivionPerfFix.ini (take a restart to switch on)");
         return false;
     }
@@ -729,6 +759,24 @@ bool InstallUnfreezeClothSkip(bool beforeGameCode, int mode, bool probe, int car
             g_ownerOff = 0;
             Log("[unfreeze] the walk's call could not be redirected: UnfreezeClothCarry off");
         }
+    }
+    {   // ClothBuildFar (npcs/cloth_far.cpp) asks from the entry hook; its own reads are looked for here, so that the key is live
+        ClothFarEnv env{};
+        env.getMesh = g_getMesh;
+        env.makeWeak = g_makeWeak;
+        env.getWeak = g_getWeak;
+        env.build = &BuildHeld;
+        env.simOff = s.simOff;
+        env.numOff = s.numOff;
+        env.worldOff = s.worldOff;
+        env.sceneOff = s.sceneOff;
+        env.bitOff = s.bitOff;
+        env.bitMask = s.bitMask;
+        env.allowOff = s.allowOff;
+        env.regFlagOff = s.regFlagOff;
+        env.ownerOff = s.ownerOff;
+        env.xfOff = s.xfOff;
+        ClothFarInstall(env);
     }
     // UnfreezeClothCarry needs its reads, the walk's call and the fade-to-game hook (a loading screen's end: no carry at that
     // unfreeze); the hook is put in when the key is first on (here or live)

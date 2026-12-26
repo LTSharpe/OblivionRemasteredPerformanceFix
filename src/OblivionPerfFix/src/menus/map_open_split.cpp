@@ -1120,6 +1120,8 @@ uint8_t* FindIn(uint8_t* from, size_t span, const char* pattern)
 
 }  // namespace
 
+uint64_t MenuClassPrint(const void* cls) { return ClassPrint(static_cast<const uint8_t*>(cls)); }  // also PauseOpenPageFirst's
+
 // The sites by pattern (no patching). nullptr = found; else why not.
 const char* MapOpenSplitFindSites(const GameModule& game, MapOpenSplitSites* out)
 {

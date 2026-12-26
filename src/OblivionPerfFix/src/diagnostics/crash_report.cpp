@@ -30,12 +30,21 @@
 //    Game Pass exe too), else NpcCreationPacing's frame count. The watchdog wakes every 500 ms; a frame's open time counts only
 //    its own ticks, each capped at 1 s (a PC sleep or a suspended process is no hang). Armed after the first frame; off for the
 //    rest of the session once the game asks to exit (the exe's PostQuitMessage import on the game thread: UE spends ~10 s
-//    without frames in its exit) and while a debugger is attached.
+//    without frames in its exit) and while a debugger is attached; only a frame that has a record already is followed to its end.
+//    No record while a crash record stands: the report tool takes the file's last summary, and that must be the crash.
+//  - Start-up (S-162, GitHub issue 126): the session's first 60 frames load the main menu's data, and one of them can take over
+//    10 s on a slow PC (14 s on a Steam Deck). The record there says "hang at start-up, or a very slow start". If the frame ends
+//    in under 30 s, no message box was open (the game's, or one of another program part that a look found) and the file holds
+//    nothing else, the file is emptied and marked for deletion again: a slow start leaves log lines only.
 //  - A frame open HangReportSeconds: one record with every thread's stack (each stopped one at a time for GetThreadContext and
 //    a <= 128 KB stack copy, walked after it runs again), the render thread's frames, the event ring, the memory history and
 //    the D3D12 device's removed reason (+ DRED when removed; asked by a helper thread, waited for 3 s at most). 2 x the time:
-//    the stacks again. A frame that ends later gets one "ended after" line. At most 3 records per session. Nothing is killed,
+//    the stacks again. A frame that ends later gets one "ended after" line. At most 3 frames per session. Nothing is killed,
 //    resumed, skipped or changed.
+//
+// Message boxes (S-160): message_box_record.cpp notes every box the game program opens. A record starts with the box that is open,
+// or was answered in the last 2 minutes. A game that ends with exit code 0 (TerminateProcess or ExitProcess) while a box is
+// open, or up to 30 s after one was answered, gets a record too: "The game closed after this message: ...".
 //
 // The event ring: 512 x 64 B (static), written lock-free by the producers (CrashEvent), printed by every record.
 //
@@ -51,6 +60,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 
 namespace opf {
 bool ReadMenuFreeze(int32_t* namedFreezes, int32_t* mode);  // loading/fade_hook.cpp
@@ -95,6 +105,10 @@ std::atomic<UINT> g_reqCode{0};
 std::atomic<uint64_t> g_quitAnyQpc{0};  // first PostQuitMessage from any thread (a hang record written later says so)
 std::atomic<bool> g_quit{false};       // the game asked to exit (PostQuitMessage on the game thread)
 std::atomic<bool> g_terminating{false};
+std::atomic<bool> g_crashWritten{false};  // a crash record exists (and was not a handled exception after all)
+uint64_t g_exitBoxId = 0;                 // MessageBoxNote::id of the box that has to do with the game's end (0: none); writers only
+char g_settingsNote[512] = "";            // CrashReportSetSettingsNote (S-161), printed once g_settingsNoteOn
+std::atomic<bool> g_settingsNoteOn{false};
 uint64_t g_kiDispatcher = 0, g_kiEnd = 0, g_raise = 0, g_raiseEnd = 0;
 // header facts (start-up)
 char g_exeName[64] = "?";
@@ -146,6 +160,7 @@ struct alignas(16) Slot {
     bool sawLive;     // the late check found it still in dispatch at least once
     bool byLate;      // written by the late check (rule 2): re-checked afterwards ("handled after N s")
     bool lateNoted;   // that re-check's line was written
+    bool lateGone;    // that re-check's last look found the thread gone
     char msg[304];
 };
 Slot g_slots[kSlots];
@@ -467,7 +482,7 @@ __declspec(noinline) void Fill(Slot* s, const EXCEPTION_RECORD* er, const CONTEX
     s->regMemOk = 0;
     s->depth = 0;
     s->nScan = 0;
-    s->sawLive = s->byLate = s->lateNoted = false;
+    s->sawLive = s->byLate = s->lateNoted = s->lateGone = false;
     s->msg[0] = 0;
     // a stack overflow, or a stack nearly used up (< 32 KB left): code, registers and RIP only, so that our handler cannot
     // take the last of the stack the game's own crash handler needs
@@ -608,6 +623,29 @@ void KeepFile()
     d.DeleteFile = FALSE;
     if (!SetFileInformationByHandle(g_file, FileDispositionInfo, &d, sizeof d))
         LogCrashTry("[crash] the report file could not be kept (Windows refused to clear its delete mark): it may be gone after the game ends");
+}
+
+int64_t FilePos()
+{
+    LARGE_INTEGER zero{}, at{};
+    return g_file != INVALID_HANDLE_VALUE && SetFilePointerEx(g_file, zero, &at, FILE_CURRENT) ? at.QuadPart : -1;
+}
+
+// Back to the file OpenReportFile made: empty, and gone at the game's end unless a record is written. Under g_writeLock. False: the
+// text is still there (Windows does not cut a file that another program has mapped).
+bool EmptyFile()
+{
+    LARGE_INTEGER zero{};
+    if (g_file == INVALID_HANDLE_VALUE || !SetFilePointerEx(g_file, zero, nullptr, FILE_BEGIN)) return false;
+    if (!SetEndOfFile(g_file)) {
+        SetFilePointerEx(g_file, zero, nullptr, FILE_END);
+        return false;
+    }
+    g_fileKept.store(false);  // before the mark: if ExitProcess ends this thread in between, the exit path's KeepFile still clears it
+    FILE_DISPOSITION_INFO d{};
+    d.DeleteFile = TRUE;
+    SetFileInformationByHandle(g_file, FileDispositionInfo, &d, sizeof d);  // refused: an empty file stays, which no start keeps as .1
+    return true;
 }
 
 void ThreadName(DWORD tid, char* out, size_t cap)
@@ -797,12 +835,12 @@ void PathClass(const uint8_t* b, char* cls, size_t clsCap, char* rel, size_t rel
         if (_wcsnicmp(p, L"\\Device\\", 8) == 0) { p = wcschr(p + 8, L'\\'); p = p ? p : path; }
         char tmp[MAX_PATH];
         Narrow(p, MAX_PATH, tmp, sizeof tmp);
-        char* users = nullptr;
-        for (char* x = tmp; *x && !users; ++x)
-            if (_strnicmp(x, "\\users\\", 7) == 0) users = x;
-        if (users) {
-            char* nameEnd = strchr(users + 7, '\\');
-            snprintf(rel, relCap, "%.*s\\<user>%s", static_cast<int>(users + 6 - tmp), tmp, nameEnd ? nameEnd : "");
+        char* name = nullptr;
+        for (char* x = tmp; *x && !name; ++x)
+            if (const size_t start = UserFolderStart(x)) name = x + start;
+        if (name) {
+            char* nameEnd = strchr(name, '\\');
+            snprintf(rel, relCap, "%.*s<user>%s", static_cast<int>(name - tmp), tmp, nameEnd ? nameEnd : "");
         } else {
             snprintf(rel, relCap, "%s", tmp);
         }
@@ -906,6 +944,7 @@ struct InstallNote { const char* name; int result; };
 InstallNote g_installs[320];
 std::atomic<int> g_nInstalls{0};
 uint32_t g_iniCrc = 0, g_iniSize = 0;
+int g_customIniOverrides = 0;  // OblivionPerfFixCustom.ini settings in effect at start-up
 const char* g_clockName = "none";
 
 void Installs()
@@ -1016,10 +1055,14 @@ void Verdict(const uint64_t* pc, int depth, bool fault, const char* rtNote = nul
         }
         opfOnStack = opfOnStack || self;
     }
-    const char* where = fault ? "fault" : "the game thread";
+    const bool box = !fault && g_exitBoxId;  // the stack is the one that opened the game's last message: nothing waits there
+    const char* where = fault ? "fault" : box ? "the message was opened" : "the game thread";
     if (faultOurs)
         Out("verdict: %s inside OblivionPerfFix code%s%s%s\n", where, inStub ? " (a hook stub of " : route ? " (reached through the hook of " : "",
             inStub || route ? (route ? route : "?") : "", inStub || route ? ")" : "");
+    else if (opfOnStack && box)
+        Out("verdict: OblivionPerfFix code on the stack that opened the message (%s%s)\n", route ? "hook of " : "a pass-through frame, no key involved",
+            route ? route : "");
     else if (opfOnStack)
     {
         if (route)
@@ -1117,12 +1160,49 @@ bool RenderThreadNote(char* out, size_t cap, const uint64_t* pc, int depth, uint
     return n > 0;
 }
 
+// The game's message boxes (S-160): the summary's first lines, and further down each box's callers and the memory at that moment
+int Boxes(MessageBoxNote* out, int max)
+{
+    if (!g_outNoLock) MessageBoxRecordTick();  // not while the process ends: user32 may have shut down already
+    return MessageBoxNotes(out, max, Qpc(), kSlotMaxAgeS);
+}
+
+void BoxLines()
+{
+    static MessageBoxNote b[3];  // one writer at a time
+    const int n = Boxes(b, 3);
+    for (int i = 0; i < n; ++i) {
+        char line[900];
+        MessageBoxSentence(b[i], b[i].id == g_exitBoxId, Qpc(), line, sizeof line);
+        Out("%s\n", line);
+        MessageBoxNamed(b[i].id);
+    }
+}
+
+void BoxPart()
+{
+    static MessageBoxNote b[8];
+    const int n = Boxes(b, 8);
+    for (int i = 0; i < n; ++i) {
+        char mem[160], f[96];
+        MessageBoxMemoryText(b[i], mem, sizeof mem);
+        Out("message box %.1f s before this record on thread %lu%s%s%s, %s; %s when it opened; opened by:", QSec(static_cast<int64_t>(Qpc() - b[i].openQpc)),
+            b[i].tid, b[i].thread[0] ? " " : "", b[i].thread, ThreadLabel(b[i].tid), b[i].closeQpc ? "closed" : "open", mem);
+        for (int k = 0; k < b[i].depth; ++k) { FrameShort(b[i].pc[k], f, sizeof f); Out("%s %s", k ? " <" : "", f); }
+        Out("\n  text: \"%s\" (title \"%s\")\n", b[i].text, b[i].title);
+        if (strstr(b[i].text, "ideo memory"))
+            Out("  note: the engine shows this text for every request the graphics driver answers with \"out of memory\", also when video "
+                "memory is free; see the numbers above\n");
+    }
+}
+
 void Summary(const char* kind, const char* what, const char* where, const uint64_t* pc, int depth, const char* extra = nullptr,
              bool fault = true, const char* rtNote = nullptr, bool rtCausal = false)
 {
     const bool gdk = strstr(g_exeName, "WinGDK") != nullptr;
     ++g_recordNo;
     Out("---- OblivionPerfFix summary: paste this ----\n");
+    BoxLines();
     Out("OblivionPerfFix " OPF_VERSION OPF_RELEASE_SUFFIX " %s build, dll crc32 %08X, pdb %s, ini crc32 %08X%s%s\n",
         "public",
         g_dllCrc, g_pdb, g_iniCrc, g_testKey ? ", TEST KEY SET: " : "", g_testKey ? g_testKey : "");
@@ -1130,6 +1210,7 @@ void Summary(const char* kind, const char* what, const char* where, const uint64
         g_gameVer, g_exeName, g_exeSize, g_exeStamp, QSec(static_cast<int64_t>(Qpc() - g_startQpc)), g_recordNo,
         g_recordNo > 1 ? " (paste the first one too)" : "");
     Out("%s\n%s\n", g_sysLine, g_gpuLine);
+    if (g_settingsNoteOn.load(std::memory_order_acquire)) Out("%s\n", g_settingsNote);
     UpscalerModules();
     {
         int n = 0;
@@ -1169,7 +1250,7 @@ void Header(const char* record)
     Out("version: OblivionPerfFix " OPF_VERSION OPF_RELEASE_SUFFIX "\n");
     Out("exe: %s, TimeDateStamp 0x%08X, SizeOfImage 0x%X\n", g_exeName, g_exeStamp, g_exeSize);
     Out("dll pdb: %s\n", g_pdb);
-    Out("ini at start-up: crc32 %08X, %u bytes\n", g_iniCrc, g_iniSize);
+    Out("ini at start-up: crc32 %08X, %u bytes; OblivionPerfFixCustom.ini: %d override(s)\n", g_iniCrc, g_iniSize, g_customIniOverrides);
     Out("hang clock: %s\n", g_clockName);
     Out("game version: %s\n", g_gameVer);
     Out("process: pid %lu, started %s, up %.1f s\n", GetCurrentProcessId(), g_startText, QSec(static_cast<int64_t>(Qpc() - g_startQpc)));
@@ -1338,11 +1419,12 @@ uint8_t* g_copy = nullptr;  // kCopy, VirtualAlloc'ed at install (touched: no pa
 struct Row {
     DWORD tid;
     int priority, depth;
-    uint64_t cycles;
+    uint64_t cycles, qpc;  // qpc: when cycles was read
     char name[48];
     uint64_t pc[kDepth];
 };
 Row* g_rows = nullptr;  // kMaxThreads, VirtualAlloc'ed at the first hang record
+bool g_stNoCycles = false;  // self-test: no per-thread cycle counts, as under Wine / Proton
 
 // The stack copy buffer is shared by the watchdog and a writer on an ending thread: taken with a 200 ms try (the exit path
 // after ExitProcess, alone in the process, takes it as it is).
@@ -1384,7 +1466,7 @@ bool TakeStackLocked(DWORD tid, uint64_t* pc, uint64_t* sp, int max, int* depth,
         return false;
     }
     if (priority) *priority = GetThreadPriority(h);
-    if (cycles) { ULONG64 c = 0; *cycles = QueryThreadCycleTime(h, &c) ? c : 0; }
+    if (cycles) { ULONG64 c = 0; *cycles = !g_stNoCycles && QueryThreadCycleTime(h, &c) ? c : 0; }
     const uint8_t* const teb = static_cast<const uint8_t*>(bi.teb);
     alignas(16) CONTEXT c;
     size_t bytes = 0;
@@ -1479,21 +1561,18 @@ struct OwnThreadFlag {
     OwnThreadFlag& operator=(const OwnThreadFlag&) = delete;
 };
 
-// A copy of text with the Windows user name blanked: "\Users\<name>\" and "/Users/<name>/" (UE's fatal-error messages hold
-// paths), "<user>" in its place
+// A copy of text with the player's name blanked: "\Users\<name>\", "/Users/<name>/" and Linux's "/home/<name>/", "/run/media/<name>/" (UE's fatal-error
+// messages hold paths), "<user>" in its place
 void BlankUser(const char* in, char* out, size_t cap)
 {
     size_t o = 0;
     for (size_t i = 0; in[i] && o + 8 < cap;) {
-        if ((in[i] == '\\' || in[i] == '/') && _strnicmp(in + i + 1, "users", 5) == 0 && (in[i + 6] == '\\' || in[i + 6] == '/')) {
-            const char sep = in[i + 6];
-            memcpy(out + o, in + i, 7);
-            o += 7;
-            i += 7;
-            size_t e = i;
-            while (in[e] && in[e] != '\\' && in[e] != '/' && in[e] != ' ' && in[e] != '"' && in[e] != '\'') ++e;
+        if (const size_t start = UserFolderStart(in + i)) {
+            memcpy(out + o, in + i, start);
+            o += start;
+            i += start;
+            const size_t e = i + UserFolderLength(in + i);
             if (e > i && o + 7 < cap) { memcpy(out + o, "<user>", 6); o += 6; i = e; }
-            (void)sep;
             continue;
         }
         out[o++] = in[i++];
@@ -1683,6 +1762,7 @@ void WriteCrashLocked(Slot& s, const char* why, UINT exitCode, bool atExit)
         KeepFile();  // from here the file stays even if the process ends in the middle of the rest
     }
     Header("crash");
+    BoxPart();
     Out("why written: %s", why);
     if (exitCode) Out(" (exit code %u)", exitCode);
     Out("\n");
@@ -1729,6 +1809,7 @@ void WriteCrashLocked(Slot& s, const char* why, UINT exitCode, bool atExit)
     OutFlush();
     if (g_file != INVALID_HANDLE_VALUE && !atExit) FlushFileBuffers(g_file);
     s.state.store(kWritten, std::memory_order_release);
+    g_crashWritten.store(true);
     g_records.fetch_add(1, std::memory_order_relaxed);
     UnlockWriter();
     // the log's summary (try-locks only)
@@ -1754,6 +1835,16 @@ int StillDispatching(const Slot& s)
 int g_liveCheckMs = 1000;  // the late check looks from this age on (marks sawLive, drops handled ones); writes at g_lateCheckMs
 
 
+// A record of the late check stands until its exception is settled (its last line is written)
+bool LateOpen(const Slot& s) { return s.state.load(std::memory_order_acquire) == kWritten && s.byLate && !s.lateNoted; }
+// One is settled (its lateNoted is set). The flag is one for all records: it stays while another one's exception is still open
+void LateSettled()
+{
+    for (const Slot& s : g_slots)
+        if (LateOpen(s)) return;
+    g_crashWritten.store(false);
+}
+
 void LateCheck()
 {
     if (IsDebuggerPresent()) return;
@@ -1762,16 +1853,28 @@ void LateCheck()
         const int seen = s.state.load(std::memory_order_acquire);
         const double ageMs = QSec(static_cast<int64_t>(now - s.qpc)) * 1000.0;
         if (seen == kWritten && s.byLate && !s.lateNoted) {
-            // a record of the late check: if its thread has left that exception's dispatch and goes on, it was handled
+            // a record of the late check: if its thread has left that exception's dispatch and goes on, it was handled. Very
+            // probably also if the thread has ended and the process still runs a look later (an unhandled one ends the process).
+            // Either way a crash that comes later gets its own record, once no other record of this kind is open (LateSettled).
             const int r = StillDispatching(s);
+            const bool goneBefore = s.lateGone;
+            s.lateGone = r == -2;
             if (r == 0 && LockWriter()) {
                 s.lateNoted = true;
+                LateSettled();
                 Out("# the exception of the record above (thread %lu) was handled after %.1f s: its thread goes on; not a crash\n\n", s.tid,
                     ageMs / 1000.0);
                 OutFlush();
                 UnlockWriter();
-            } else if (r == -2) {
+                s.state.store(kDropped, std::memory_order_release);  // its last line is written: the slot may be taken again
+            } else if (r == -2 && goneBefore && !g_terminating.load() && LockWriter()) {
                 s.lateNoted = true;
+                LateSettled();
+                Out("# the thread of the record above (%lu) has ended and the game still runs: its exception was very probably handled, not a "
+                    "crash\n\n", s.tid);
+                OutFlush();
+                UnlockWriter();
+                s.state.store(kDropped, std::memory_order_release);
             }
             continue;
         }
@@ -1801,29 +1904,48 @@ void LateCheck()
 }
 
 // The exit rules (TerminateProcess on our process; written by the watchdog, else by the ending thread):
-//  - a record exists already: only the line saying how the game ended;
+//  - a crash record exists already: only the line saying how the game ended (a hang record alone does not hide a later crash);
 //  - else the calling thread's pending slot (<= 120 s): one the late check saw live, else one whose place was not found
 //    handled before (a probe of the game's or ours that faults again and again is no crash), oldest first;
 //  - else another thread's pending slot, only if that thread is still inside the exception's dispatch now;
-//  - else, for an error exit code: every thread's stack (an error exit with no exception seen).
-void ExitLine(UINT code, bool atExit)
+//  - else, if a hang record exists: only the line;
+//  - else, for an error exit code: every thread's stack (an error exit with no exception seen);
+//  - exit code 0: only when a message box of the game has to do with it (S-160): every thread's stack, the box named first. A
+//    record that names the box already, or a crash record, gets the line only (the report tool takes the file's last summary).
+void ExitLine(UINT code, bool atExit, const MessageBoxNote* box = nullptr, bool exitProcess = false)
 {
     if (!g_fileKept.load() || !LockWriter()) return;
-    Out("# the game ended (TerminateProcess, exit code %u), %.1f s after it started\n\n", code, QSec(static_cast<int64_t>(Qpc() - g_startQpc)));
+    char how[48] = "ExitProcess";
+    if (!exitProcess) snprintf(how, sizeof how, "TerminateProcess, exit code %u", code);
+    Out("# the game ended (%s), %.1f s after it started\n", how, QSec(static_cast<int64_t>(Qpc() - g_startQpc)));
+    if (box) {
+        char line[900];
+        MessageBoxSentence(*box, true, Qpc(), line, sizeof line);
+        Out("# %s\n", line);
+    }
+    Out("\n");
     OutFlush();
     if (g_file != INVALID_HANDLE_VALUE && !atExit) FlushFileBuffers(g_file);
     UnlockWriter();
 }
 
+// The end of a game that had a message box: after a request to quit it may have been the player's own quit
+const char* BoxEnd() { return g_quitAnyQpc.load() ? "the game closed after it was asked to quit" : "the game closed itself"; }
+
 void WriteHang(int stage, double openS, uint64_t frame, uint64_t rt0, uint64_t pacing0);
+void FunctionRange(const char* name, uint64_t* begin, uint64_t* end, HMODULE module = nullptr);
 
 void ExitDecision(UINT code, DWORD caller)
 {
     OwnThreadFlag own;
-    if (g_fileKept.load()) { ExitLine(code, true); return; }
     const uint64_t now = Qpc();
+    MessageBoxRecordTick();
+    MessageBoxNote box;
+    const bool boxEnd = MessageBoxAtExit(caller, g_quitAnyQpc.load(), now, &box);
+    g_exitBoxId = boxEnd ? box.id : 0;
+    if (g_fileKept.load() && g_crashWritten.load()) { ExitLine(code, true, boxEnd ? &box : nullptr); return; }
     int mine = -1, other = -1;
-    for (int i = 0; i < kSlots; ++i) {
+    for (int i = 0; i < kSlots && code != 0; ++i) {  // exit code 0: no crash, whatever is pending
         Slot& s = g_slots[i];
         int st = s.state.load(std::memory_order_acquire);
         for (int k = 0; k < 100 && st == kTaken && !g_outNoLock; ++k) { Sleep(10); st = s.state.load(std::memory_order_acquire); }
@@ -1843,7 +1965,10 @@ void ExitDecision(UINT code, DWORD caller)
         if ((st == kPending && s.state.compare_exchange_strong(st, kTaken)) || st == kTaken)
             WriteCrash(s, s.tid == caller ? "the game ended after this exception" : "the game ended while this exception was being handled",
                        code, true);
-    } else if (code != 0) {
+    } else if (g_fileKept.load() && (!boxEnd || box.named)) {
+        ExitLine(code, true, boxEnd ? &box : nullptr);
+        return;
+    } else if (code != 0 || boxEnd) {
         WriteHang(3, 0, code, caller, 0);
     }
     ExitLine(code, true);
@@ -1853,9 +1978,17 @@ void ExitDecision(UINT code, DWORD caller)
 using TerminateFn = BOOL(WINAPI*)(HANDLE, UINT);
 TerminateFn g_realTerminate = nullptr;
 
+// Does a message box of the game have to do with its end? (exit code 0: else nothing is written)
+bool EndedByBox()
+{
+    MessageBoxRecordTick();
+    MessageBoxNote box;
+    return MessageBoxAtExit(GetCurrentThreadId(), g_quitAnyQpc.load(), Qpc(), &box);
+}
+
 BOOL WINAPI TerminateHook(HANDLE proc, UINT code)
 {
-    if (g_crashOn.load() && (code != 0 || g_fileKept.load()) && (proc == GetCurrentProcess() || GetProcessId(proc) == GetCurrentProcessId()) &&
+    if (g_crashOn.load() && (code != 0 || g_fileKept.load() || EndedByBox()) && (proc == GetCurrentProcess() || GetProcessId(proc) == GetCurrentProcessId()) &&
         !g_terminating.exchange(true)) {
         if (g_watchdogTid.load() && GetCurrentThreadId() != g_watchdogTid.load()) {
             g_reqCode.store(code);
@@ -1893,7 +2026,8 @@ bool RedirectImport(const char* dll, const char* fn, void* hook, void** real)
 }
 
 // ---------------------------------------------------------------------------------------------------------------- hang
-struct HangClock { bool started = false; uint64_t seq = 0; double lastMs = 0, openMs = 0; int stage = 0; };
+// endedMs: how long the last ended frame was open, by this clock (a PC sleep counts one tick)
+struct HangClock { bool started = false; uint64_t seq = 0; double lastMs = 0, openMs = 0, endedMs = 0; int stage = 0; };
 
 // The open-time clock: returns 1 / 2 when a stage is reached, -stage when a frame that had reached one ended, else 0.
 // paused: the game thread is in a window's modal loop (a title-bar drag or resize in windowed mode, a system menu): Windows
@@ -1914,6 +2048,7 @@ int HangAdvance(HangClock& c, uint64_t seq, double nowMs, double stage1Ms, doubl
     if (seq != c.seq) {
         const int was = c.stage;
         c.seq = seq;
+        c.endedMs = c.openMs + (paused ? 0 : d);
         c.openMs = 0;
         c.stage = 0;
         return was ? -was : 0;
@@ -1923,6 +2058,24 @@ int HangAdvance(HangClock& c, uint64_t seq, double nowMs, double stage1Ms, doubl
     if (c.stage == 1 && stage2Ms > 0 && c.openMs >= stage2Ms) { c.stage = 2; return 2; }
     return 0;
 }
+
+// Our own record takes time (every thread's stack, up to 3 s for the graphics device). The next step would take it for a PC sleep and
+// count one tick; here it is counted, up to 10 s.
+void HangOwnTime(HangClock& c, double ms)
+{
+    if (ms > 10000) ms = 10000;
+    c.lastMs += ms;
+    if (c.stage > 0) c.openMs += ms;
+}
+
+// The start-up's frames (S-162): the first ones load the main menu's data, so a long one can be only slow (14 s on a Steam Deck). It is
+// recorded like any other, because a real hang there may be ended by the player soon after; if the frame ends in under kSlowStartS, the
+// record is taken out again (HangEnded). Left in the file, it would push the last real report out of OblivionPerfFix-crash.1.txt two
+// starts later.
+constexpr uint64_t kStartupFrames = 60;
+constexpr double kSlowStartS = 30;  // from here on a player calls it a freeze: the record stays, also when the frame ends
+// clock: g_clockKind. The message pump (3) has its own start-up rule (armed after 2 minutes) and its count is not in frames.
+bool StartupFrame(int clock, uint64_t frame) { return (clock == 1 || clock == 2) && frame < kStartupFrames; }
 
 // The thread is in a window's move / size loop or a menu's modal loop (GetGUIThreadInfo, looked up in user32, which the
 // game has loaded: our DLL imports kernel32 only)
@@ -1982,6 +2135,10 @@ uint64_t FrameNow() { return g_gframe ? *g_gframe : g_pacingFrames.load(std::mem
 // the GPU helper: asks the device (its calls may block in a GPU hang: only this thread waits)
 HANDLE g_gpuGo = nullptr, g_gpuDone = nullptr;
 std::atomic<bool> g_gpuBusy{false};
+std::atomic<DWORD> g_gpuTid{0};
+uint64_t g_gpuAskedQpc = 0;  // watchdog thread: when the last question was sent
+std::atomic<uint64_t> g_gpuAnsweredQpc{0};  // helper: when it had the answer (set before g_gpuDone)
+bool g_gpuTimedOut = false;  // watchdog thread: a record went without the last question's answer, and none has said since when it came
 constexpr size_t kGpuBuf = 16u << 10;
 char g_gpuBuf[kGpuBuf];
 size_t g_gpuLen = 0;
@@ -2002,27 +2159,191 @@ DWORD WINAPI GpuHelper(void*)
 {
     t_own = 1;
     WarmCrt();
+    g_gpuTid.store(GetCurrentThreadId());
     for (;;) {
         WaitForSingleObject(g_gpuGo, INFINITE);
         g_gpuLen = 0;
         g_gpuBuf[0] = 0;
         LogSetSink(&GpuSink);
-        if (!GpuReportDeviceState()) GpuSink("the game's D3D12 device was not found (no device state)");
+        if (!GpuReportDeviceState()) GpuSink("not asked (the game's graphics device is not known)");
         LogSetSink(nullptr);
+        g_gpuAnsweredQpc.store(Qpc());
+        SetEvent(g_gpuDone);  // first: not busy means the last answer's event has been set (and is cleared before the next question)
         g_gpuBusy.store(false);
-        SetEvent(g_gpuDone);
     }
 }
 
+// Graphics driver modules that run inside the game's process (NVIDIA, AMD, Intel) and Windows' software one
+const char* g_stDriver = nullptr;  // self-test: this module counts as a driver too
+bool GraphicsDriver(const char* name)
+{
+    for (const char* p : {"nvwgf2um", "nvldumd", "nvrtum", "nvgpucomp", "nvppe", "amdxc", "amdxn", "atidxx", "atiumd", "aticfx", "igd", "igc", "d3d10warp"})
+        if (_strnicmp(name, p, strlen(p)) == 0) return true;
+    return g_stDriver && _stricmp(name, g_stDriver) == 0;
+}
+
+// Where our unanswered question stands, from the helper's own stack
+void GpuWaitText(const uint64_t* pc, int depth, char* out, size_t cap)
+{
+    char f[96];
+    for (int k = 0; k < depth; ++k) {
+        const Mod* m = ModOf(pc[k]);
+        if (!m || !GraphicsDriver(m->name)) continue;
+        FrameShort(pc[k], f, sizeof f);
+        snprintf(out, cap, "our question waits inside the graphics driver, at %s; the driver can be busy with other work, this alone does not mean the "
+                 "GPU is stuck", f);
+        return;
+    }
+    // the top is nearly always Windows' own wait function, which says nothing: the first frame that is not
+    int at = 0;
+    for (int k = 0; k < depth; ++k) {
+        const Mod* m = ModOf(pc[k]);
+        if (m && (_stricmp(m->name, "ntdll.dll") == 0 || _stricmp(m->name, "KERNELBASE.dll") == 0)) continue;
+        at = k;
+        break;
+    }
+    if (depth > 0) FrameShort(pc[at], f, sizeof f);
+    snprintf(out, cap, "our question still waits%s%s: the GPU or its driver may be stuck", depth > 0 ? ", at " : "", depth > 0 ? f : "");
+}
+
+// Asks the device the game itself uses, nothing else (S-160): not known = not asked.
 void GpuPart()
 {
     if (!g_gpuGo) { Out("GPU: not asked (no helper thread)\n"); return; }
-    if (g_gpuBusy.exchange(true)) { Out("GPU: the device's last question has not been answered yet\n"); return; }
-    ResetEvent(g_gpuDone);
-    SetEvent(g_gpuGo);
-    const bool ok = WaitForSingleObject(g_gpuDone, 3000) == WAIT_OBJECT_0;
-    if (ok) { Out("GPU:\n"); OutRaw(g_gpuBuf, g_gpuLen); }
-    else Out("GPU: the device did not answer within 3 s (its call is still waiting: the GPU or its driver may be stuck)\n");
+    if (!GameDevice()) { Out("GPU: not asked (the game's graphics device is not known: %s)\n", GameDeviceWhyNot()); return; }
+    const bool late = g_gpuBusy.exchange(true);
+    // how long the last question took; only read once it is answered (not busy, or its event has come)
+    auto took = [] { return QSec(static_cast<int64_t>(g_gpuAnsweredQpc.load() - g_gpuAskedQpc)); };
+    if (!late) {
+        if (g_gpuTimedOut)
+            Out("GPU: our earlier question, asked %.0f s ago, had no answer in time; it was answered after %.1f s\n",
+                QSec(static_cast<int64_t>(Qpc() - g_gpuAskedQpc)), took());
+        g_gpuTimedOut = false;
+        ResetEvent(g_gpuDone);
+        g_gpuAskedQpc = Qpc();
+        SetEvent(g_gpuGo);
+    }
+    const double ago = QSec(static_cast<int64_t>(Qpc() - g_gpuAskedQpc));  // late: it can be from an earlier hang
+    if (WaitForSingleObject(g_gpuDone, late ? 0 : 3000) != WAIT_OBJECT_0) {
+        uint64_t pc[kDepth];
+        int depth = 0;
+        char text[320];
+        TakeStack(g_gpuTid.load(), pc, nullptr, kDepth, &depth, nullptr, nullptr);
+        if (WaitForSingleObject(g_gpuDone, 0) != WAIT_OBJECT_0) {  // else it answered in between
+            GpuWaitText(pc, depth, text, sizeof text);
+            g_gpuTimedOut = true;
+            if (late) Out("GPU: the device has not answered our earlier question, asked %.0f s ago (%s)\n", ago, text);
+            else Out("GPU: the device did not answer within 3 s (%s)\n", text);
+            return;
+        }
+    }
+    if (late) Out("GPU (the answer to our earlier question, asked %.0f s ago and answered after %.1f s):\n", ago, took());
+    else Out("GPU:\n");
+    g_gpuTimedOut = false;
+    OutRaw(g_gpuBuf, g_gpuLen);
+}
+
+// ---- what the stacks say (S-160): threads in one lock, boxes that are not the game's own ----
+
+// Where a thread waits for a lock: the call into ntdll when everything above it is ntdll itself (the system call and at least one
+// lock function: SRW lock, critical section). A thread that waits for work does so through KernelBase and is no such case. 0: none.
+uint64_t LockWaitPlace(const uint64_t* pc, int depth)
+{
+    int k = 0;
+    const Mod* m = nullptr;
+    for (; k < depth; ++k) {
+        m = ModOf(pc[k]);
+        if (!m || _stricmp(m->name, "ntdll.dll") != 0) break;
+    }
+    if (k < 2 || k >= depth || !m) return 0;
+    for (const char* n : {"KERNELBASE.dll", "kernel32.dll", "win32u.dll", "user32.dll"})
+        if (_stricmp(m->name, n) == 0) return 0;
+    return pc[k];
+}
+
+constexpr int kCrowd = 4;  // from this many threads at one place on it gets a line
+
+// The (at most two) places where the most threads wait for a lock, a line each. Returns the length written.
+int CrowdLines(const Row* rows, int threads, char* out, size_t cap)
+{
+    static uint64_t place[kMaxThreads];  // one writer at a time
+    for (int i = 0; i < threads; ++i) place[i] = LockWaitPlace(rows[i].pc, rows[i].depth);
+    int n = 0;
+    auto add = [&](const char* fmt, auto... a) {
+        if (n >= 0 && static_cast<size_t>(n) < cap) n += snprintf(out + n, cap - n, fmt, a...);
+    };
+    uint64_t done = 0;
+    for (int line = 0; line < 2; ++line) {
+        uint64_t best = 0;
+        int most = 0;
+        for (int i = 0; i < threads; ++i) {
+            if (!place[i] || place[i] == done) continue;
+            int c = 0;
+            for (int j = 0; j < threads; ++j) c += place[j] == place[i];
+            if (c > most) { most = c; best = place[i]; }
+        }
+        if (most < kCrowd) break;
+        char f[96];
+        FrameShort(best, f, sizeof f);
+        add("%s%d threads wait for a lock at one place, %s:", n ? "\n" : "", most, f);
+        int shown = 0;
+        for (int i = 0; i < threads && shown < 4; ++i)
+            if (place[i] == best) add("%s %.24s %lu", shown++ ? "," : "", rows[i].name[0] ? rows[i].name : "?", rows[i].tid);
+        if (most > shown) add(" and %d more", most - shown);
+        done = best;
+    }
+    return n < 0 ? 0 : static_cast<size_t>(n) < cap ? n : static_cast<int>(cap) - 1;
+}
+
+// Windows' own functions that show a box and wait for its answer, looked up when HangReport installs (never during a hang: the look-up
+// takes the loader's lock).
+struct BoxFn { uint64_t begin, end; };
+BoxFn g_boxFns[10];
+int g_nBoxFns = 0;
+void FindBoxFunctions()
+{
+    const HMODULE u = GetModuleHandleW(L"user32.dll");
+    g_nBoxFns = 0;
+    for (const char* name : {"MessageBoxTimeoutW", "MessageBoxTimeoutA", "MessageBoxIndirectW", "MessageBoxIndirectA", "MessageBoxW", "MessageBoxA",
+                             "DialogBoxIndirectParamAorW", "DialogBoxIndirectParamW", "DialogBoxParamW", "DialogBoxParamA"}) {
+        BoxFn& b = g_boxFns[g_nBoxFns];
+        FunctionRange(name, &b.begin, &b.end, u);
+        if (b.begin) ++g_nBoxFns;
+    }
+}
+
+// A thread that stands in a box of Windows which the box note (message_box_record.cpp: the game's own calls) does not know: its
+// frame that opened it, or -1.
+int UnknownBoxFrame(const Row& r, const MessageBoxNote* known, int nKnown)
+{
+    int last = -1;
+    for (int k = 0; k < r.depth; ++k)
+        for (int b = 0; b < g_nBoxFns; ++b)
+            if (r.pc[k] >= g_boxFns[b].begin && r.pc[k] < g_boxFns[b].end) last = k;
+    if (last < 0) return -1;
+    for (int i = 0; i < nKnown; ++i)
+        if (known[i].tid == r.tid && !known[i].closeQpc) return -1;
+    for (int k = last + 1; k < r.depth; ++k) {
+        const Mod* m = ModOf(r.pc[k]);
+        if (!m || _stricmp(m->name, "user32.dll") != 0) return k;
+    }
+    return last;
+}
+int UnknownBoxLines(const Row* rows, int threads, char* out, size_t cap)
+{
+    static MessageBoxNote known[8];  // one writer at a time
+    const int nKnown = Boxes(known, 8);
+    int n = 0;
+    for (int i = 0, lines = 0; i < threads && lines < 2; ++i) {
+        const int k = UnknownBoxFrame(rows[i], known, nKnown);
+        if (k < 0 || n < 0 || static_cast<size_t>(n) >= cap) continue;
+        char f[96];
+        FrameShort(rows[i].pc[k], f, sizeof f);
+        n += snprintf(out + n, cap - n, "%sthread %lu%s%.24s waits for a click on a message box or dialog whose text is not known (opened by %s); "
+                      "it can be hidden behind the game window", n ? "\n" : "", rows[i].tid, rows[i].name[0] ? " " : "", rows[i].name, f);
+        ++lines;
+    }
+    return n < 0 ? 0 : static_cast<size_t>(n) < cap ? n : static_cast<int>(cap) - 1;
 }
 
 int TakeAllStacks()
@@ -2040,11 +2361,18 @@ int TakeAllStacks()
         r.priority = 0;
         r.cycles = 0;
         ThreadName(r.tid, r.name, sizeof r.name);
+        r.qpc = Qpc();
         TakeStack(r.tid, r.pc, nullptr, kDepth, &r.depth, &r.priority, &r.cycles);
     }
     CloseHandle(snap);
     return n;
 }
+
+// S-162: where the start-up's records end while they are all the file holds (-1: something else is in it), and how many they are.
+// Under g_writeLock.
+int64_t g_startupEnd = -1;
+int g_startupRecords = 0;
+bool g_startupBox = false;  // a look at the open start-up frame found a box the box note does not know (UnknownBoxLines); watchdog only
 
 void WriteHang(int stage, double openS, uint64_t frame, uint64_t rt0, uint64_t pacing0)
 {
@@ -2053,9 +2381,10 @@ void WriteHang(int stage, double openS, uint64_t frame, uint64_t rt0, uint64_t p
         g_rows = static_cast<Row*>(VirtualAlloc(nullptr, sizeof(Row) * kMaxThreads, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
         if (!g_rows) return;
     }
-    // CPU time per thread over 0.25 s before the stacks (which threads spin, which wait); not on the exit path
+    // CPU time per thread over at least 0.25 s before the stacks (which threads spin, which wait); not on the exit path. Going through
+    // the threads twice takes time of its own (1.4 s in all in #125's record), so each thread's own time is measured and printed.
     static DWORD preTid[kMaxThreads];
-    static uint64_t preCyc[kMaxThreads];
+    static uint64_t preCyc[kMaxThreads], preQpc[kMaxThreads];
     static DWORD s1Tid[kMaxThreads];
     static uint64_t s1Cyc[kMaxThreads];
     static int s1N = 0;
@@ -2070,7 +2399,8 @@ void WriteHang(int stage, double openS, uint64_t frame, uint64_t rt0, uint64_t p
                 if (te.th32OwnerProcessID != pid) continue;
                 if (HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID)) {
                     ULONG64 c = 0;
-                    if (QueryThreadCycleTime(h, &c)) { preTid[preN] = te.th32ThreadID; preCyc[preN++] = c; }
+                    // Wine / Proton has no such count (the call fails; 0 is taken as none too)
+                    if (!g_stNoCycles && QueryThreadCycleTime(h, &c) && c) { preTid[preN] = te.th32ThreadID; preQpc[preN] = Qpc(); preCyc[preN++] = c; }
                     CloseHandle(h);
                 }
             }
@@ -2079,59 +2409,119 @@ void WriteHang(int stage, double openS, uint64_t frame, uint64_t rt0, uint64_t p
         Sleep(250);
     }
     const int threads = TakeAllStacks();  // first: before anything that could wait
-    auto preOf = [&](DWORD tid, uint64_t* c) { for (int i = 0; i < preN; ++i) if (preTid[i] == tid) { *c = preCyc[i]; return true; } return false; };
+    // a thread's cycles at the first pass, and the seconds until its stack was taken
+    auto preOf = [&](const Row& r, uint64_t* c, double* s) {
+        for (int i = 0; i < preN; ++i)
+            if (preTid[i] == r.tid) {
+                *c = preCyc[i];
+                *s = QSec(static_cast<int64_t>(r.qpc - preQpc[i]));
+                return *s > 0.0;
+            }
+        return false;
+    };
+    char span[40] = "", cpuNote[96] = "";  // span: "0.26 s", or "0.31 to 1.42 s" when it differs between the threads
+    {
+        double lo = 0.0, hi = 0.0;
+        for (int i = 0; i < threads; ++i) {
+            uint64_t c = 0;
+            double s = 0.0;
+            if (!preOf(g_rows[i], &c, &s)) continue;
+            if (hi == 0.0 || s < lo) lo = s;
+            if (s > hi) hi = s;
+        }
+        if (hi - lo < 0.05) snprintf(span, sizeof span, "%.2f s", hi);
+        else snprintf(span, sizeof span, "%.2f to %.2f s", lo, hi);
+        if (preN) snprintf(cpuNote, sizeof cpuNote, "; cpu = million cycles in the %s before", span);
+    }
     auto s1Of = [&](DWORD tid, uint64_t* c) { for (int i = 0; i < s1N; ++i) if (s1Tid[i] == tid) { *c = s1Cyc[i]; return true; } return false; };
     if (!LockWriter()) return;
     const uint64_t now = Qpc();
+    const bool startup = stage != 3 && StartupFrame(g_clockKind, frame);  // S-162 (stage 3: frame is the exit code)
+    const int64_t fileAt = FilePos();
+    const bool startupOnly = startup && (fileAt == 0 || (stage == 2 && fileAt > 0 && fileAt == g_startupEnd));
     const DWORD gt = g_gtTid.load() ? g_gtTid.load() : g_mainTid;
     g_nFnSeen = 0;
+    bool otherBox = false;
     {
         const Row* gr = nullptr;
         for (int i = 0; i < threads; ++i)
             if (g_rows[i].tid == gt) gr = &g_rows[i];
         char what[160];
-        if (stage == 3) snprintf(what, sizeof what, "the game ended with exit code %llu, no crash-type exception seen", static_cast<unsigned long long>(frame));
+        if (stage == 3 && g_exitBoxId)
+            snprintf(what, sizeof what, "%s (exit code %llu) with the message above, no crash-type exception seen", BoxEnd(),
+                     static_cast<unsigned long long>(frame));
+        else if (stage == 3) snprintf(what, sizeof what, "the game ended with exit code %llu, no crash-type exception seen", static_cast<unsigned long long>(frame));
+        else if (startup)
+            snprintf(what, sizeof what, "frame %llu of this session has not finished for %.0f s%s; it may be only slow",
+                     static_cast<unsigned long long>(frame), openS, stage == 2 ? " (second look)" : "");
         else snprintf(what, sizeof what, "the game's main thread has not finished a frame for %.0f s%s", openS, stage == 2 ? " (second look)" : "");
-        // the three busiest threads over the 0.25 s, and the game thread's first frame that is not a Windows wait
-        char extra[400] = "";
-        if (preN) {
-            int best[3] = {-1, -1, -1};
-            uint64_t bestD[3] = {0, 0, 0};
-            for (int i = 0; i < threads; ++i) {
-                uint64_t c0 = 0;
-                if (!preOf(g_rows[i].tid, &c0) || g_rows[i].cycles < c0) continue;
-                const uint64_t d = g_rows[i].cycles - c0;
-                for (int b = 0; b < 3; ++b)
-                    if (best[b] < 0 || d > bestD[b]) {
-                        for (int m = 2; m > b; --m) { best[m] = best[m - 1]; bestD[m] = bestD[m - 1]; }
-                        best[b] = i;
-                        bestD[b] = d;
-                        break;
-                    }
+        char extra[2000] = "";  // Out() takes 2 KB at once
+        for (auto* lines : {&UnknownBoxLines, &CrowdLines}) {  // S-160: what many stacks say together; first, it can name the cause
+            const size_t n = strlen(extra), gap = n ? 1 : 0;
+            if (n + gap + 1 >= sizeof extra || lines(g_rows, threads, extra + n + gap, sizeof extra - n - gap) <= 0) continue;
+            if (gap) extra[n] = '\n';
+            if (lines == &UnknownBoxLines) otherBox = true;
+        }
+        // the three busiest threads over that time, the game thread's first frame that is not a Windows wait, the outcome. Only the
+        // first and the words for the game thread's own work need the cycle counts (preN 0: there are none, Wine / Proton).
+        if (stage != 3) {
+            size_t n = strlen(extra);
+            auto add = [&](const char* fmt, auto... a) {
+                const int w = n < sizeof extra ? snprintf(extra + n, sizeof extra - n, fmt, a...) : 0;
+                if (w > 0) n += static_cast<size_t>(w);
+            };
+            if (preN) {
+                int best[3] = {-1, -1, -1};
+                uint64_t bestD[3] = {0, 0, 0};
+                double bestRate[3] = {0, 0, 0};
+                for (int i = 0; i < threads; ++i) {
+                    uint64_t c0 = 0;
+                    double s = 0.0;
+                    if (!preOf(g_rows[i], &c0, &s) || g_rows[i].cycles < c0) continue;
+                    const uint64_t d = g_rows[i].cycles - c0;
+                    const double rate = static_cast<double>(d) / s;
+                    for (int b = 0; b < 3; ++b)
+                        if (best[b] < 0 || rate > bestRate[b]) {
+                            for (int m = 2; m > b; --m) { best[m] = best[m - 1]; bestD[m] = bestD[m - 1]; bestRate[m] = bestRate[m - 1]; }
+                            best[b] = i;
+                            bestD[b] = d;
+                            bestRate[b] = rate;
+                            break;
+                        }
+                }
+                add("%sbusiest threads in %s (million cycles):", n ? "\n" : "", span);
+                for (int b = 0; b < 3 && best[b] >= 0; ++b)
+                    add("%s %s %lu %.0f", b ? "," : "", g_rows[best[b]].name[0] ? g_rows[best[b]].name : "?", g_rows[best[b]].tid,
+                        static_cast<double>(bestD[b]) / 1e6);
             }
-            int n = snprintf(extra, sizeof extra, "busiest threads in 0.25 s (million cycles):");
-            for (int b = 0; b < 3 && best[b] >= 0 && n > 0 && static_cast<size_t>(n) < sizeof extra; ++b)
-                n += snprintf(extra + n, sizeof extra - n, "%s %s %lu %.0f", b ? "," : "", g_rows[best[b]].name[0] ? g_rows[best[b]].name : "?",
-                              g_rows[best[b]].tid, static_cast<double>(bestD[b]) / 1e6);
-            if (gr && n > 0 && static_cast<size_t>(n) < sizeof extra) {
-                for (int k = 0; k < gr->depth; ++k) {
+            if (gr) {
+                bool placed = false;
+                for (int k = 0; k < gr->depth && !placed; ++k) {
                     const Mod* m = ModOf(gr->pc[k]);
                     if (m && (_stricmp(m->name, "ntdll.dll") == 0 || _stricmp(m->name, "KERNELBASE.dll") == 0 || _stricmp(m->name, "kernel32.dll") == 0 ||
                               _stricmp(m->name, "win32u.dll") == 0 || _stricmp(m->name, "user32.dll") == 0))
                         continue;
                     char f[96];
-                    FrameShort(gr->pc[k], f, sizeof f);
-                    n += snprintf(extra + n, sizeof extra - n, "; game thread in %s (frame %d)", f, k);
-                    break;
+                    // our wrapper is the first frame while a box of the game thread is open: name the game's call behind it
+                    static MessageBoxNote shown[8];
+                    const MessageBoxNote* mine = nullptr;
+                    if (m && m->base == reinterpret_cast<uint64_t>(g_selfBase))
+                        for (int i = 0, boxes = Boxes(shown, 8); i < boxes && !mine; ++i)
+                            if (!shown[i].closeQpc && shown[i].tid == gr->tid && shown[i].depth) mine = &shown[i];
+                    FrameShort(mine ? mine->pc[0] : gr->pc[k], f, sizeof f);
+                    add("%sgame thread in %s%s (frame %d)", preN ? "; " : n ? "\n" : "", mine ? "a message box opened by " : "", f, k);
+                    placed = true;
                 }
                 uint64_t g0 = 0;
-                if (preOf(gr->tid, &g0) && gr->cycles >= g0 && n > 0 && static_cast<size_t>(n) < sizeof extra) {
-                    const double mc = static_cast<double>(gr->cycles - g0) / 1e6;
-                    n += snprintf(extra + n, sizeof extra - n, ", %s (%.0f million cycles in 0.25 s)", mc < 25 ? "sleeping or waiting" : mc < 400 ? "partly busy" : "spinning", mc);
+                double gs = 0.0;
+                if (preOf(*gr, &g0, &gs) && gr->cycles >= g0) {
+                    const double mc = static_cast<double>(gr->cycles - g0) / 1e6, per = mc * 0.25 / gs;  // per: over a quarter of a second
+                    add("%s%s (%.0f million cycles in %.2f s)", placed ? ", " : "; game thread ",
+                        per < 25 ? "sleeping or waiting" : per < 400 ? "partly busy" : "spinning", mc, gs);
                 }
             }
-            if (stage != 3 && n > 0 && static_cast<size_t>(n) < sizeof extra)
-                snprintf(extra + n, sizeof extra - n, "\noutcome: still stuck when this was written (a \"# the frame ... ended\" line at the end of the file says if it recovered)");
+            add("%soutcome: still stuck when this was written (a \"# the frame ... ended\" line at the end of the file says if it recovered)",
+                n ? "\n" : "");
         }
         static const uint64_t none[1] = {0};
         // S-076: the render thread, when the game thread waits on it (no render frame begun during this game frame)
@@ -2146,16 +2536,33 @@ void WriteHang(int stage, double openS, uint64_t frame, uint64_t rt0, uint64_t p
                                         rtL ? QSec(static_cast<int64_t>(now - rtL)) : 0.0, now, &rtCausal))
                 rtNote[0] = 0;
         }
-        Summary(stage == 3 ? "fatal exit" : "hang", what, "the game thread's stack now", gr && gr->depth ? gr->pc : none, gr ? gr->depth : 0,
-                extra[0] ? extra : nullptr, stage == 3, rtNote[0] ? rtNote : nullptr, rtCausal);
+        static MessageBoxNote box[8];
+        const MessageBoxNote* exitBox = nullptr;  // its place is the summary's: where the game opened the message
+        if (stage == 3 && g_exitBoxId)
+            for (int i = 0, n = Boxes(box, 8); i < n; ++i)
+                if (box[i].id == g_exitBoxId) exitBox = &box[i];
+        if (exitBox) {
+            char where[128];
+            snprintf(where, sizeof where, "where the message was opened (thread %lu%s%s%s)", exitBox->tid, exitBox->thread[0] ? " " : "",
+                     exitBox->thread, ThreadLabel(exitBox->tid));
+            Summary("closed", what, where, exitBox->pc, exitBox->depth, nullptr, false);
+        } else
+            Summary(stage == 3 ? "fatal exit" : startup ? "hang at start-up, or a very slow start" : "hang", what,
+                    "the game thread's stack now", gr && gr->depth ? gr->pc : none, gr ? gr->depth : 0,
+                    extra[0] ? extra : nullptr, stage == 3, rtNote[0] ? rtNote : nullptr, rtCausal);
         OutFlush();
         KeepFile();  // from here the file stays even if the process ends in the middle of the rest
     }
     if (stage == 3) {
-        Header("the game ended itself with an error exit code, with no fatal-type exception seen (every thread's stack)");
+        Header(g_exitBoxId ? "the game closed with a message box (every thread's stack)"
+                           : "the game ended itself with an error exit code, with no fatal-type exception seen (every thread's stack)");
+        BoxPart();
         Out("exit code: %llu (TerminateProcess on thread %lu)\n", static_cast<unsigned long long>(frame), static_cast<unsigned long>(rt0));
     } else {
-        Header(stage == 1 ? "hang (the game's main thread has not finished a frame)" : "hang, second look (stacks again)");
+        Header(stage != 1 ? "hang, second look (stacks again)"
+               : startup  ? "hang (the game's main thread has not finished a frame; at start-up: a hang or a very slow start)"
+                          : "hang (the game's main thread has not finished a frame)");
+        BoxPart();
         Out("the game thread has not finished a frame for %.1f s (count %llu of the hang clock: %s)\n", openS,
             static_cast<unsigned long long>(frame), g_clockName);
     }
@@ -2175,8 +2582,8 @@ void WriteHang(int stage, double openS, uint64_t frame, uint64_t rt0, uint64_t p
     if (stage != 3 && g_quitAnyQpc.load())
         Out("note: written after the game was asked to quit (%.0f s before); may be a shutdown wait\n",
             QSec(static_cast<int64_t>(now - g_quitAnyQpc.load())));
-    Out("threads (%d; each stopped once for a few microseconds; frames innermost first; cpu = million cycles in the 0.25 s before%s):\n",
-        threads, stage == 2 ? ", since = million cycles since the first look" : "");
+    Out("threads (%d; each stopped once for a few microseconds; frames innermost first%s%s):\n",
+        threads, cpuNote, stage == 2 && preN ? ", since = million cycles since the first look" : "");
     // the game thread, then the render / RHI / loading threads in full (with code bytes), then every other thread on one line
     auto detailed = [&](const Row& r) {
         return r.tid == gt || strncmp(r.name, "RenderThread", 12) == 0 || strncmp(r.name, "RHIThread", 9) == 0 ||
@@ -2184,8 +2591,9 @@ void WriteHang(int stage, double openS, uint64_t frame, uint64_t rt0, uint64_t p
     };
     auto cpu = [&](const Row& r) {
         uint64_t c0 = 0, c1 = 0;
-        if (preOf(r.tid, &c0) && r.cycles >= c0) Out(" cpu %.1f", static_cast<double>(r.cycles - c0) / 1e6);
-        if (stage == 2 && s1Of(r.tid, &c1) && r.cycles >= c1) Out(" since %.0f", static_cast<double>(r.cycles - c1) / 1e6);
+        double s = 0.0;
+        if (preOf(r, &c0, &s) && r.cycles >= c0) Out(" cpu %.1f", static_cast<double>(r.cycles - c0) / 1e6);
+        if (stage == 2 && s1Of(r.tid, &c1) && c1 && r.cycles >= c1) Out(" since %.0f", static_cast<double>(r.cycles - c1) / 1e6);
     };
     for (int pass = 0; pass < 2; ++pass)
         for (int i = 0; i < threads; ++i) {
@@ -2220,28 +2628,122 @@ void WriteHang(int stage, double openS, uint64_t frame, uint64_t rt0, uint64_t p
     OutFlush();
     if (g_file != INVALID_HANDLE_VALUE && stage != 3) FlushFileBuffers(g_file);
     g_records.fetch_add(1, std::memory_order_relaxed);
+    if (startup) {
+        g_startupEnd = startupOnly ? FilePos() : -1;
+        g_startupRecords = fileAt == 0 ? 1 : g_startupRecords + 1;
+        g_startupBox = otherBox || (stage == 2 && g_startupBox);
+    }
     UnlockWriter();
-    char line[300];
+    char line[1000];
+    MessageBoxNote shown;
+    if (stage == 3 && g_exitBoxId) {
+        snprintf(line, sizeof line, "[crash] the game closed (exit code %llu) with the message box noted above ([box]): every thread's "
+                 "stack is in OblivionPerfFix-crash.txt", static_cast<unsigned long long>(frame));
+        LogCrashTry(line);
+        return;
+    }
+    if (stage != 3 && Boxes(&shown, 1) && !shown.closeQpc) {
+        char box[900];
+        MessageBoxSentence(shown, false, Qpc(), box, sizeof box);
+        snprintf(line, sizeof line, "[hang] %s", box);
+        LogCrashTry(line, false);
+    }
     if (stage == 3)
         snprintf(line, sizeof line, "[crash] the game ended with exit code %llu and no fatal-type exception seen: every thread's stack is "
                  "in OblivionPerfFix-crash.txt", static_cast<unsigned long long>(frame));
+    else if (startup)
+        snprintf(line, sizeof line, "[hang] start-up: frame %llu of this session has not finished for %.0f s (a hang or a very slow start): every "
+                 "thread's stack and the last events are in OblivionPerfFix-crash.txt%s%s",
+                 static_cast<unsigned long long>(frame), openS, stage == 2 ? " (second look)" : "",
+                 openS < kSlowStartS && !g_startupBox ? "; if it was only slow (the frame ends in under 30 s, no message box), that report is removed" : "");
     else
         snprintf(line, sizeof line, "[hang] the game thread has not finished a frame for %.0f s: every thread's stack and the last events "
                  "are in OblivionPerfFix-crash.txt%s", openS, stage == 2 ? " (second look)" : "");
-    LogCrashTry(line);
+    LogCrashTry(line, stage == 3);  // a hang: the game may go on, and this line is on disk either way
 }
 
-void HangEnded(double openS)
+// The frame of the hang records ended. A slow start's records are taken out of the file if nothing else is in it (true), else the
+// file gets a line that says so. Not a slow start: kSlowStartS or longer, or a message box was open: one of the game (or just
+// answered), or one of Windows, a driver or another mod that a look found.
+bool HangEnded(double openS, uint64_t frame, bool startup)
 {
+    MessageBoxNote box;
+    const bool slow = startup && openS < kSlowStartS && !g_startupBox && !Boxes(&box, 1);
+    bool removed = false;
     if (LockWriter()) {
-        Out("# the frame that had not finished ended after %.1f s (the game went on)\n\n", openS);
-        OutFlush();
-        if (g_file != INVALID_HANDLE_VALUE) FlushFileBuffers(g_file);
+        const int64_t at = FilePos();
+        removed = slow && at > 0 && at == g_startupEnd && EmptyFile();
+        if (removed) {
+            g_records.fetch_sub(static_cast<uint64_t>(g_startupRecords), std::memory_order_relaxed);
+            g_recordNo -= g_startupRecords;  // the next record is this session's first again
+        } else {
+            Out("# the frame that had not finished ended after %.1f s (the game went on%s)\n\n", openS, slow ? ": a slow start, not a hang" : "");
+            OutFlush();
+            if (g_file != INVALID_HANDLE_VALUE) FlushFileBuffers(g_file);
+        }
+        g_startupEnd = -1;
         UnlockWriter();
     }
     char line[200];
-    snprintf(line, sizeof line, "[hang] the frame ended after %.1f s; the game went on", openS);
-    LogCrashTry(line);
+    if (removed)
+        snprintf(line, sizeof line, "[hang] start-up: frame %llu of this session took %.1f s: a slow start, not a hang (its report was removed)",
+                 static_cast<unsigned long long>(frame), openS);
+    else
+        snprintf(line, sizeof line, "[hang] the frame ended after %.1f s; the game went on%s", openS, slow ? " (a slow start, not a hang)" : "");
+    LogCrashTry(line, false);  // the game goes on: no crash mode for the log
+    return removed;
+}
+
+// One step of the hang watch: the first look at usualMs, the second at twice that, and what follows when the frame ends. The self-test
+// takes the same steps with a made-up time. Returns HangAdvance's answer.
+struct HangWatch {
+    HangClock clock;
+    uint64_t seq = ~0ull, rt0 = 0, pacing0 = 0;  // the open frame, and the other counters when it began
+    uint64_t frame = 0;                          // the frame of the last record
+    int records = 0;                             // frames with a record so far (kMaxHangRecords); a removed one does not count
+    bool episode = false, startup = false;
+};
+// The frame that had reached a look ended
+void HangOver(HangWatch& w)
+{
+    CrashEvent(kEvHang, 0, static_cast<uint64_t>(w.clock.endedMs / 1000.0));
+    if (w.episode && HangEnded(w.clock.endedMs / 1000.0, w.frame, w.startup)) --w.records;
+    w.episode = false;
+}
+int HangStep(HangWatch& w, uint64_t frames, double nowMs, double usualMs, bool paused)
+{
+    if (frames != w.seq) {
+        w.seq = frames;
+        w.rt0 = g_rtFrames.load(std::memory_order_relaxed);
+        w.pacing0 = g_pacingFrames.load(std::memory_order_relaxed);
+    }
+    const int st = HangAdvance(w.clock, frames, nowMs, usualMs, 2 * usualMs, paused);
+    if (st == 1) {
+        CrashEvent(kEvHang, 1, static_cast<uint64_t>(w.clock.openMs / 1000.0));
+        // while a crash record stands, the frame most probably waits for the crash's handling: no hang record behind it (here and at 2)
+        w.episode = w.records < kMaxHangRecords && !g_crashWritten.load();
+        w.startup = StartupFrame(g_clockKind, frames);
+        w.frame = frames;
+        if (w.episode) { ++w.records; WriteHang(1, w.clock.openMs / 1000.0, frames, w.rt0, w.pacing0); }
+    } else if (st == 2 && !g_crashWritten.load() && (w.episode || w.records < kMaxHangRecords)) {
+        // no record from the first look, because a crash record stood then (its exception was handled since): this look writes the first
+        const int look = w.episode ? 2 : 1;
+        if (look == 1) { w.episode = true; ++w.records; }
+        CrashEvent(kEvHang, static_cast<uint64_t>(look), static_cast<uint64_t>(w.clock.openMs / 1000.0));
+        WriteHang(look, w.clock.openMs / 1000.0, frames, w.rt0, w.pacing0);
+    } else if (st < 0) {
+        HangOver(w);
+    }
+    return st;
+}
+
+// The watch is off (the game was asked to quit, a debugger), but the open frame has a record (w.episode): no further look, only its end is
+// noted. Without this a slow start that the player closes would keep its report and never be said to have ended.
+void HangRest(HangWatch& w, uint64_t frames, double nowMs)
+{
+    if (HangAdvance(w.clock, frames, nowMs, 0, 0) >= 0) return;  // its first look is behind it: only the time goes on
+    HangOver(w);
+    w.clock = HangClock{};
 }
 
 DWORD WINAPI Watchdog(void*)
@@ -2249,10 +2751,10 @@ DWORD WINAPI Watchdog(void*)
     t_own = 1;  // our own faults (guarded reads) are never slots
     WarmCrt();
     g_watchdogTid.store(GetCurrentThreadId());
-    HangClock clock{};
-    uint64_t seq = ~0ull, rt0 = 0, pacing0 = 0, epStart = 0, pumpLast = 0;
-    int records = 0, pumpRun = 0;
-    bool episode = false, pumpArmed = false;
+    HangWatch watch;
+    uint64_t pumpLast = 0;
+    int pumpRun = 0;
+    bool pumpArmed = false;
     for (;;) {
         WaitForSingleObject(g_wake, kTickMs);
         // a TerminateProcess request: the exit rules (ExitDecision)
@@ -2260,9 +2762,11 @@ DWORD WINAPI Watchdog(void*)
             ExitDecision(g_reqCode.load(), g_reqTid.load());
             SetEvent(g_reqDone);
         }
+        MessageBoxRecordTick();  // has the engine's dialog been closed?
         if (g_crashOn.load(std::memory_order_relaxed)) LateCheck();
         if (!g_hangOn.load(std::memory_order_relaxed) || g_quit.load(std::memory_order_relaxed) || IsDebuggerPresent()) {
-            clock = HangClock{};
+            if (watch.episode) HangRest(watch, FrameCount(), QSec(static_cast<int64_t>(Qpc())) * 1000.0);
+            else watch.clock = HangClock{};
             continue;
         }
         const uint64_t frames = FrameCount();
@@ -2275,28 +2779,10 @@ DWORD WINAPI Watchdog(void*)
             pumpArmed = pumpRun >= 20 && QSec(static_cast<int64_t>(Qpc() - g_startQpc)) >= 120;
             if (!pumpArmed) continue;
         }
-        if (frames != seq) {
-            seq = frames;
-            rt0 = g_rtFrames.load(std::memory_order_relaxed);
-            pacing0 = g_pacingFrames.load(std::memory_order_relaxed);
-        }
         const uint64_t now = Qpc();
-        const double ms = static_cast<double>(g_hangMs.load(std::memory_order_relaxed));
-        const int st = HangAdvance(clock, frames, QSec(static_cast<int64_t>(now)) * 1000.0, ms, 2 * ms, InModalLoop(g_gtTid.load() ? g_gtTid.load() : g_mainTid));
-        if (st == 1) {
-            epStart = now - static_cast<uint64_t>(clock.openMs / 1000.0 * static_cast<double>(g_freq));
-            CrashEvent(kEvHang, 1, static_cast<uint64_t>(clock.openMs / 1000.0));
-            episode = records < kMaxHangRecords;
-            if (episode) { ++records; WriteHang(1, clock.openMs / 1000.0, frames, rt0, pacing0); }
-        } else if (st == 2 && episode) {
-            CrashEvent(kEvHang, 2, static_cast<uint64_t>(clock.openMs / 1000.0));
-            WriteHang(2, clock.openMs / 1000.0, frames, rt0, pacing0);
-        } else if (st < 0) {
-            const double open = QSec(static_cast<int64_t>(now - epStart));
-            CrashEvent(kEvHang, 0, static_cast<uint64_t>(open));
-            if (episode) HangEnded(open);
-            episode = false;
-        }
+        HangStep(watch, frames, QSec(static_cast<int64_t>(now)) * 1000.0, static_cast<double>(g_hangMs.load(std::memory_order_relaxed)),
+                 InModalLoop(g_gtTid.load() ? g_gtTid.load() : g_mainTid));
+        HangOwnTime(watch.clock, QSec(static_cast<int64_t>(Qpc() - now)) * 1000.0);
     }
 }
 
@@ -2324,9 +2810,10 @@ void ReadPdb()
     }
 }
 
-void FunctionRange(const char* name, uint64_t* begin, uint64_t* end)
+void FunctionRange(const char* name, uint64_t* begin, uint64_t* end, HMODULE module)  // module nullptr: ntdll
 {
-    const uint64_t a = reinterpret_cast<uint64_t>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), name));
+    if (!module) module = GetModuleHandleW(L"ntdll.dll");
+    const uint64_t a = reinterpret_cast<uint64_t>(GetProcAddress(module, name));
     *begin = *end = 0;
     if (!a) return;
     DWORD64 image = 0;
@@ -2425,7 +2912,7 @@ bool InstallCrashReport(const wchar_t* dir, bool beforeGameCode)
 {
     if (g_crashOn.load()) return true;
     if (!StartCommon(dir)) {
-        Log("[crash] CrashReport not installed: the report file %ls could not be made or set up (error %lu)", g_path, GetLastError());
+        Log("[crash] CrashReport not installed: the report file could not be made or set up (error %lu)", GetLastError());
         return false;
     }
     g_mainTid = beforeGameCode ? GetCurrentThreadId() : 0;
@@ -2508,6 +2995,7 @@ bool InstallCrashReport(const wchar_t* dir, bool beforeGameCode)
             CloseHandle(h);
             g_iniCrc = ~crc;
             g_iniSize = size;
+            g_customIniOverrides = CustomIniOverrides();
         }
     }
     const bool term = RedirectImport("KERNEL32.dll", "TerminateProcess", reinterpret_cast<void*>(&TerminateHook),
@@ -2518,6 +3006,7 @@ bool InstallCrashReport(const wchar_t* dir, bool beforeGameCode)
     Log("[crash] CrashReport installed: a crash writes where it happened to OblivionPerfFix-crash.txt next to this DLL (the game's end "
         "%s; the late check %s; the game's own exit %s)", term ? "through its TerminateProcess import" : "NOT seen (its TerminateProcess import was not redirected)",
         dog ? "runs" : "is OFF (no watchdog thread)", quit ? "seen" : "not seen");
+    InstallMessageBoxRecord();
     return true;
 }
 
@@ -2554,6 +3043,7 @@ bool InstallHangReport(int seconds, bool pacingFrames)
                       "after 2 minutes)";
     }
     SetHangReportSeconds(seconds);
+    FindBoxFunctions();
     g_gpuGo = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_gpuDone = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (g_gpuGo && g_gpuDone) {
@@ -2608,6 +3098,17 @@ void CrashReportLogSystem()
 
 void CrashReportNoteTestKey(const char* key) { g_testKey = key; }
 
+void CrashReportSetSettingsNote(const char* line)
+{
+    if (!line || g_settingsNoteOn.load()) return;
+    strncpy_s(g_settingsNote, line, _TRUNCATE);
+    g_settingsNoteOn.store(true, std::memory_order_release);
+}
+
+void CrashReportThreadName(DWORD tid, char* out, size_t cap) { ThreadName(tid, out, cap); }
+
+bool CrashReportRedirectImport(const char* dll, const char* fn, void* hook, void** real) { return RedirectImport(dll, fn, hook, real); }
+
 void NoteInstallResult(const char* name, int result)
 {
     const int i = g_nInstalls.fetch_add(1);
@@ -2620,22 +3121,57 @@ void SetHangReportSeconds(int seconds)
     g_hangMs.store(s * 1000, std::memory_order_relaxed);
 }
 
+namespace {
+// The process ends (ExitProcess: every other thread is gone, no stacks to take) with a message box of the game: the box, where
+// it was opened, the modules and the last minute
+void WriteBoxExit(const MessageBoxNote& box)
+{
+    g_nFnSeen = 0;
+    char where[128];
+    snprintf(where, sizeof where, "where the message was opened (thread %lu%s%s%s)", box.tid, box.thread[0] ? " " : "", box.thread, ThreadLabel(box.tid));
+    char what[160];
+    snprintf(what, sizeof what, "%s (ExitProcess) with the message above, no crash-type exception seen", BoxEnd());
+    Summary("closed", what, where, box.pc, box.depth, nullptr, false);
+    OutFlush();
+    KeepFile();
+    Header("the game closed with a message box (the other threads had ended)");
+    BoxPart();
+    PendingSlots(nullptr);
+    Modules();
+    Installs();
+    Tail();
+    Out("# end\n\n");
+    OutFlush();
+    g_records.fetch_add(1, std::memory_order_relaxed);
+    LogCrashTry("[crash] the game closed (ExitProcess) with the message box noted above ([box]): the report is in OblivionPerfFix-crash.txt");
+}
+}  // namespace
+
 void CrashReportProcessExit(bool otherThreadsEnded)
 {
-    if (!g_crashOn.load() || !otherThreadsEnded || g_quit.load()) return;
+    if (!g_crashOn.load() || !otherThreadsEnded) return;
     // ExitProcess has ended every other thread (the watchdog too, maybe inside a write): no locks from here. Only an exception
     // the late check saw still in dispatch counts (a handled one may be pending without that)
     const uint64_t now = Qpc();
+    // S-160: a message box answered just now (the old engine's fatal error box, then ExitProcess(0)) or still open
+    MessageBoxNote box;
+    const bool boxEnd = MessageBoxAtExit(GetCurrentThreadId(), g_quitAnyQpc.load(), now, &box);
     int i = -1;
-    for (int k = 0; k < kSlots; ++k) {
+    for (int k = 0; k < kSlots && !g_quit.load(); ++k) {
         const Slot& s = g_slots[k];
         const int st = s.state.load();
         if ((st == kPending || st == kTaken) && s.sawLive && QSec(static_cast<int64_t>(now - s.qpc)) <= kSlotMaxAgeS) i = k;
     }
-    if (i < 0) return;
+    if (i < 0 && !boxEnd) return;
     g_outNoLock = true;
     g_outLen = 0;
     t_own = 1;
+    g_exitBoxId = boxEnd ? box.id : 0;
+    if (i < 0) {
+        if (g_fileKept.load() && (box.named || g_crashWritten.load())) ExitLine(0, true, &box, true);
+        else WriteBoxExit(box);
+        return;
+    }
     WriteCrashLocked(g_slots[i], "the process exited (ExitProcess) while this exception was being handled", 0, true);
 }
 
@@ -2815,6 +3351,854 @@ bool InStack(const Slot* s, const void* fn)
 }
 }  // namespace
 
+// Fakes for the message box test: no real box is ever opened
+struct StBox {
+    static HANDLE& Wait() { static HANDLE h = nullptr; return h; }
+    static std::atomic<int>& Calls() { static std::atomic<int> n{0}; return n; }
+    static std::atomic<DWORD>& Owner() { static std::atomic<DWORD> n{0}; return n; }  // the fake dialog window's thread (0: gone)
+    static std::atomic<int>& Ended() { static std::atomic<int> n{-1}; return n; }
+    static int WINAPI RealW(HWND, LPCWSTR, LPCWSTR, UINT type) { ++Calls(); SetLastError(77); return static_cast<int>(type); }
+    static int WINAPI RealA(HWND, LPCSTR, LPCSTR, UINT) { ++Calls(); if (Wait()) WaitForSingleObject(Wait(), 20000); return 6; }
+    static HWND WINAPI RealDialog(HINSTANCE, LPCWSTR, HWND, DLGPROC, LPARAM)
+    {
+        ++Calls();
+        Owner().store(GetCurrentThreadId());
+        return reinterpret_cast<HWND>(static_cast<uintptr_t>(0x4242));
+    }
+    static DWORD WINAPI WindowThread(HWND, LPDWORD) { return Owner().load(); }
+    static BOOL WINAPI Terminate(HANDLE, UINT code) { Ended().store(static_cast<int>(code)); return TRUE; }
+    static DWORD WINAPI Run(void* hook)
+    {
+        reinterpret_cast<int(WINAPI*)(HWND, LPCSTR, LPCSTR, UINT)>(hook)(nullptr, "Self-test: the renderer\r\n\r\nhas a problem", "Error", 0);
+        return 0;
+    }
+};
+
+// S-160: message boxes in the records. Its own folder; the report file in use is put back afterwards.
+void StBoxes(const wchar_t* dir, const std::function<void(bool, const char*)>& check)
+{
+    wchar_t testDir[MAX_PATH], file[MAX_PATH + 40];
+    swprintf_s(testDir, L"%s\\crashreport-box", dir ? dir : L".");
+    CreateDirectoryW(testDir, nullptr);
+    swprintf_s(file, L"%s\\OblivionPerfFix-crash.txt", testDir);
+    static char buf[1 << 19];
+    const HANDLE savedFile = g_file;
+    const bool savedKept = g_fileKept.load(), savedCrash = g_crashWritten.load();
+    g_file = INVALID_HANDLE_VALUE;
+    auto fresh = [&] {  // a new report file, no crash or box so far
+        if (g_file != INVALID_HANDLE_VALUE) CloseHandle(g_file);
+        g_crashWritten.store(false);
+        g_exitBoxId = 0;
+        g_terminating.store(false);
+        StBox::Ended().store(-1);
+        buf[0] = 0;
+        return OpenReportFile(testDir);
+    };
+    void *w, *a, *d;
+    MessageBoxRecordTestHooks(&w, &a, &d);
+    MessageBoxRecordTestSetup(reinterpret_cast<void*>(&StBox::RealW), reinterpret_cast<void*>(&StBox::RealA), reinterpret_cast<void*>(&StBox::RealDialog),
+                              reinterpret_cast<void*>(&StBox::WindowThread));
+    const auto boxW = reinterpret_cast<int(WINAPI*)(HWND, LPCWSTR, LPCWSTR, UINT)>(w);
+    const auto dialog = reinterpret_cast<HWND(WINAPI*)(HINSTANCE, LPCWSTR, HWND, DLGPROC, LPARAM)>(d);
+    const TerminateFn savedTerminate = g_realTerminate;
+    g_realTerminate = &StBox::Terminate;
+    MessageBoxNote n[8];
+
+    // (a) passed on unchanged, noted, names blanked
+    {
+        wchar_t user[128] = L"";
+        GetEnvironmentVariableW(L"USERNAME", user, 128);
+        wchar_t text[1600];
+        swprintf_s(text, L"Cannot open C:\\Users\\Some Name\\Saved\\x.ini\r\nfor %s \x00e9", user);
+        SetLastError(5);
+        const int r = boxW(nullptr, text, L"Unreal", 11);
+        const DWORD err = GetLastError();
+        const int k = MessageBoxNotes(n, 8, Qpc(), 120);
+        char u8[256] = "";
+        WideCharToMultiByte(CP_UTF8, 0, user, -1, u8, sizeof u8, nullptr, nullptr);
+        Log("[crash] self-test: box noted as '%s' (title '%s'), %d calls", k ? n[0].text : "", k ? n[0].title : "", k ? n[0].depth : 0);
+        check(r == 11 && err == 77 && StBox::Calls().load() == 1 && k == 1 && n[0].closeQpc && n[0].tid == GetCurrentThreadId() && n[0].depth > 0 &&
+                  strcmp(n[0].title, "Unreal") == 0 && n[0].commitLimit > 0,
+              "message box: the game's call goes on as it was (result, last error), and thread, title, callers and memory are noted");
+        check(k == 1 && strncmp(n[0].text, "Cannot open C:\\Users\\<user>\\Saved\\x.ini for <user> \xC3\xA9", 200) == 0 && (!u8[0] || !strstr(n[0].text, u8)),
+              "message box: the text on one line, in UTF-8, with the Windows user name blanked");
+        for (int i = 0; i < 1500; ++i) text[i] = L'x';
+        text[1500] = 0;
+        boxW(nullptr, text, nullptr, 1);
+        boxW(nullptr, reinterpret_cast<const wchar_t*>(static_cast<uintptr_t>(0x10)), L"bad pointer", 1);
+        const int k2 = MessageBoxNotes(n, 8, Qpc(), 120);
+        check(k2 == 3 && !n[0].text[0] && strlen(n[1].text) < sizeof n[1].text && strlen(n[1].text) > 400 && strstr(n[1].text, "x..."),
+              "message box: a long text is cut, an unreadable one is left out");
+    }
+    // a two-word user name, also where no separator follows it; the same rule in the log and in the exception messages
+    {
+        wchar_t was[2][MAX_PATH] = {L"", L""};
+        GetEnvironmentVariableW(L"USERNAME", was[0], MAX_PATH);
+        GetEnvironmentVariableW(L"USERPROFILE", was[1], MAX_PATH);
+        SetEnvironmentVariableW(L"USERNAME", L"John");
+        SetEnvironmentVariableW(L"USERPROFILE", L"C:\\Users\\John Smith");
+        MessageBoxRecordTestSetup(reinterpret_cast<void*>(&StBox::RealW), reinterpret_cast<void*>(&StBox::RealA), reinterpret_cast<void*>(&StBox::RealDialog),
+                                  reinterpret_cast<void*>(&StBox::WindowThread));
+        static char s_line[1024];
+        const auto sink = +[](const char* line) { strcpy_s(s_line, line); };
+        struct { const char* in; const char* want; } const c[] = {
+            {"Cannot write to C:\\Users\\John Smith", "Cannot write to C:\\Users\\<user>"},
+            {"open \"C:\\Users\\John Smith\" failed", "open \"C:\\Users\\<user>\" failed"},
+            {"c:/users/john smith: no access", "c:/users/<user>: no access"},
+            {"'C:\\Users\\John Smith' and C:\\Users\\John Smith\\a b\\x.ini", "'C:\\Users\\<user>' and C:\\Users\\<user>\\a b\\x.ini"},
+            {"open Z:\\home\\deck\\.steam\\x.ini, /home/Jo Ann/y", "open Z:\\home\\<user>\\.steam\\x.ini, /home/<user>/y"},
+            {"/homework/a and home/b", "/homework/a and home/b"},
+            {"Z:\\run\\media\\deck\\SSD\\x.csv, /run/media/Jo Ann/y", "Z:\\run\\media\\<user>\\SSD\\x.csv, /run/media/<user>/y"},
+            {"/run/mediate/a, /run/media and /runs/media/b", "/run/mediate/a, /run/media and /runs/media/b"},
+            {"C:\\Users\\Other Person\\x.ini, C:\\Users\\Johnny and D:\\x", "C:\\Users\\<user>\\x.ini, C:\\Users\\<user> and D:\\x"},
+        };
+        bool box = true, log = true, message = true;
+        for (const auto& t : c) {
+            wchar_t w16[200];
+            MultiByteToWideChar(CP_UTF8, 0, t.in, -1, w16, 200);
+            boxW(nullptr, w16, L"t", 1);
+            box = MessageBoxNotes(n, 1, Qpc(), 120) == 1 && strcmp(n[0].text, t.want) == 0 && box;
+            LogSetSink(sink);
+            Log("%s", t.in);
+            LogSetSink(nullptr);
+            log = strcmp(s_line, t.want) == 0 && log;
+            char out[200];
+            BlankUser(t.in, out, sizeof out);
+            message = strcmp(out, t.want) == 0 && message;
+        }
+        SetEnvironmentVariableW(L"USERNAME", was[0][0] ? was[0] : nullptr);
+        SetEnvironmentVariableW(L"USERPROFILE", was[1][0] ? was[1] : nullptr);
+        ReadPrivateNames();
+        check(box, "message box: a user name of two words is blanked whole, also at the text's end, before a quote and before a colon");
+        check(log && message, "the log's lines and the exception messages: the same");
+        const std::wstring exe = L"C:\\Users\\John Smith\\Games\\Oblivion Remastered\\OblivionRemastered\\Binaries\\Win64\\x.exe";
+        check(InsideGameFolder(exe, L"c:\\users\\John Smith\\Games\\Oblivion Remastered\\OblivionRemastered\\Content\\Dev") == L"OblivionRemastered\\Content\\Dev" &&
+                  InsideGameFolder(exe, L"D:\\Other\\Data") == L"(not in the game's folder)" && InsideGameFolder(L"\\a\\x.exe", L"\\a\\b") == L"(the game's folder)",
+              "the log's start-up lines: a folder of the game without the folder the game is in");
+    }
+    // (b) a box that stays open on a worker thread: the hang record begins with it; more boxes never push it out
+    {
+        MessageBoxRecordTestSetup(reinterpret_cast<void*>(&StBox::RealW), reinterpret_cast<void*>(&StBox::RealA), reinterpret_cast<void*>(&StBox::RealDialog),
+                                  reinterpret_cast<void*>(&StBox::WindowThread));
+        const bool opened = fresh();
+        StBox::Wait() = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        const int before = StBox::Calls().load();
+        HANDLE th = CreateThread(nullptr, 0, &StBox::Run, a, 0, nullptr);
+        for (int i = 0; i < 400 && StBox::Calls().load() == before; ++i) Sleep(5);
+        for (int i = 0; i < 12; ++i) boxW(nullptr, L"another one", L"t", 1);
+        const int k = MessageBoxNotes(n, 8, Qpc(), 120);
+        const bool kept = k == 8 && !n[0].closeQpc && n[0].tid == GetThreadId(th) && strcmp(n[0].text, "Self-test: the renderer has a problem") == 0;
+        WriteHang(1, 10.0, 5, 0, 0);
+        ReadAll(file, buf, sizeof buf);
+        const char* const first = strstr(buf, "summary: paste this ----\n");
+        const char* const line = strstr(buf, "The game shows this message and waits for a click on it (it can be hidden behind the game window): "
+                                             "\"Self-test: the renderer has a problem\" (title \"Error\", open for ");
+        check(opened && kept, "message box: an open one is listed first and never replaced by later ones");
+        check(first && line == first + strlen("summary: paste this ----\n") && strstr(buf, "record: hang") && strstr(buf, "opened by:"),
+              "hang record: the open message box is the summary's first line, its callers and the memory follow");
+        // the game is ended (code 0) while it is open: named already, so one line only
+        MessageBoxRecordTestAge(60);  // the 12 above were answered by this thread, which ends the game: too long ago to be its reason
+        const uint64_t r0 = g_records.load();
+        TerminateHook(GetCurrentProcess(), 0);
+        ReadAll(file, buf, sizeof buf);
+        check(g_records.load() == r0 && StBox::Ended().load() == 0 && strstr(buf, "# The game closed while this message was open: \"Self-test: the renderer"),
+              "exit code 0 with an open box that a record names already: the end is one more line");
+        MessageBoxNotes(n, 1, Qpc(), 120);
+        const uint64_t id = n[0].id;
+        SetEvent(StBox::Wait());
+        WaitForSingleObject(th, 5000);
+        CloseHandle(th);
+        CloseHandle(StBox::Wait());
+        StBox::Wait() = nullptr;
+        const int k3 = MessageBoxNotes(n, 1, Qpc(), 1);
+        check(k3 == 1 && n[0].id == id && n[0].closeQpc, "message box: closed once the game's call returns");
+    }
+    // which box counts at the end: the one the ending thread has just answered goes before one still open elsewhere
+    {
+        MessageBoxRecordTestSetup(reinterpret_cast<void*>(&StBox::RealW), reinterpret_cast<void*>(&StBox::RealA), reinterpret_cast<void*>(&StBox::RealDialog),
+                                  reinterpret_cast<void*>(&StBox::WindowThread));
+        StBox::Wait() = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        const int before = StBox::Calls().load();
+        HANDLE th = CreateThread(nullptr, 0, &StBox::Run, a, 0, nullptr);
+        for (int i = 0; i < 400 && StBox::Calls().load() == before; ++i) Sleep(5);
+        boxW(nullptr, L"just answered", L"t", 1);
+        MessageBoxNote mine, other;
+        const bool m = MessageBoxAtExit(GetCurrentThreadId(), 0, Qpc(), &mine) && strcmp(mine.text, "just answered") == 0;
+        const bool o = MessageBoxAtExit(1, 0, Qpc(), &other) && !other.closeQpc && other.tid == GetThreadId(th);
+        SetEvent(StBox::Wait());
+        WaitForSingleObject(th, 5000);
+        CloseHandle(th);
+        CloseHandle(StBox::Wait());
+        StBox::Wait() = nullptr;
+        check(m && o, "message box: at the end the ending thread's own box counts first, then one that is still open");
+    }
+    // asked to quit after a box was answered: at once the box's doing, seconds later the player's own quit
+    {
+        MessageBoxRecordTestSetup(reinterpret_cast<void*>(&StBox::RealW), reinterpret_cast<void*>(&StBox::RealA), reinterpret_cast<void*>(&StBox::RealDialog),
+                                  reinterpret_cast<void*>(&StBox::WindowThread));
+        boxW(nullptr, L"harmless", L"t", 1);
+        MessageBoxNotes(n, 1, Qpc(), 120);
+        const uint64_t closed = n[0].closeQpc, second = static_cast<uint64_t>(g_freq);
+        MessageBoxNote b;
+        check(MessageBoxAtExit(1, closed + second, closed + 12 * second, &b) && !MessageBoxAtExit(1, closed + 10 * second, closed + 20 * second, &b) &&
+                  MessageBoxAtExit(1, 0, closed + 20 * second, &b) && !MessageBoxAtExit(1, 0, closed + 31 * second, &b),
+              "message box: a normal quit seconds after an answered box is not put down to it");
+        const uint64_t quitWas = g_quitAnyQpc.exchange(0);
+        const bool self = strcmp(BoxEnd(), "the game closed itself") == 0;
+        g_quitAnyQpc.store(closed | 1);
+        check(self && strstr(BoxEnd(), "asked to quit"), "message box: the record says when the game was asked to quit");
+        g_quitAnyQpc.store(quitWas);
+    }
+    // the summary's words: the stack that opened the message does not wait; a box of the game thread is not "our code"
+    {
+        fresh();
+        KeepFile();  // a report file without a record cannot be opened
+        const uint64_t ours[2] = {reinterpret_cast<uint64_t>(Game().base) + 0x1000, reinterpret_cast<uint64_t>(&StBoxes)};
+        g_exitBoxId = 1;
+        LockWriter();
+        Verdict(ours, 2, false);
+        g_exitBoxId = 0;
+        Verdict(ours, 2, false);
+        OutFlush();
+        UnlockWriter();
+        ReadAll(file, buf, sizeof buf);
+        Log("[crash] self-test: %s", buf);
+        const char* const opened = strstr(buf, "verdict: OblivionPerfFix code on the stack that opened the message (");
+        check(opened && strstr(opened, "the thread waits elsewhere"),
+              "verdict: our code on the stack that opened the message; a hang's words are as before");
+
+        const DWORD gtWas = g_gtTid.load();
+        StBox::Wait() = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        const int before = StBox::Calls().load();
+        HANDLE th = CreateThread(nullptr, 0, &StBox::Run, a, 0, nullptr);
+        for (int i = 0; i < 400 && StBox::Calls().load() == before; ++i) Sleep(5);
+        Sleep(20);  // the fake box waits now
+        fresh();
+        g_gtTid.store(GetThreadId(th));
+        WriteHang(1, 10.0, 5, 0, 0);
+        g_gtTid.store(gtWas);
+        ReadAll(file, buf, sizeof buf);
+        SetEvent(StBox::Wait());
+        WaitForSingleObject(th, 5000);
+        CloseHandle(th);
+        CloseHandle(StBox::Wait());
+        StBox::Wait() = nullptr;
+        check(strstr(buf, "; game thread in a message box opened by "), "hang record: a game thread in a box is said to be in that box, not in our code");
+    }
+    // (c) a new box answered, then TerminateProcess(self, 0): a record "The game closed after this message"
+    {
+        MessageBoxRecordTestSetup(reinterpret_cast<void*>(&StBox::RealW), reinterpret_cast<void*>(&StBox::RealA), reinterpret_cast<void*>(&StBox::RealDialog),
+                                  reinterpret_cast<void*>(&StBox::WindowThread));
+        fresh();
+        const uint64_t r0 = g_records.load();
+        TerminateHook(GetCurrentProcess(), 0);
+        const bool quiet = g_records.load() == r0 && !g_fileKept.load() && StBox::Ended().load() == 0;
+        check(quiet, "exit code 0 without a message box: nothing is written, as before");
+        fresh();
+        struct { const wchar_t* text; int32_t num, max; const wchar_t* title; int32_t tnum, tmax; } o{
+            L"Out of video memory (made-up text of this test)", 48, 64, L"Fatal error", 12, 16};
+        dialog(nullptr, L"x", nullptr, nullptr, reinterpret_cast<LPARAM>(&o));
+        MessageBoxNotes(n, 1, Qpc(), 120);
+        const bool open = !n[0].closeQpc && strcmp(n[0].title, "Fatal error") == 0;
+        StBox::Owner().store(0);  // answered: the engine destroys the window
+        MessageBoxRecordTick();
+        MessageBoxNotes(n, 1, Qpc(), 120);
+        check(open && n[0].closeQpc, "message box: the engine's own dialog is open until its window is gone");
+        TerminateHook(GetCurrentProcess(), 0);
+        ReadAll(file, buf, sizeof buf);
+        const char* const first = strstr(buf, "summary: paste this ----\n");
+        const char* const line = strstr(buf, "The game closed after this message: \"Out of video memory (made-up text of this test)\" (title \"Fatal error\")\n");
+        check(g_records.load() == r0 + 1 && StBox::Ended().load() == 0 && first && line == first + strlen("summary: paste this ----\n") &&
+                  strstr(buf, "the game closed itself (exit code 0)") && strstr(buf, "also when video memory is free") && strstr(buf, "# the game ended"),
+              "exit code 0 after an answered box: a record whose first line says \"The game closed after this message\"");
+        // another thread ends the game (code 0) while a box is open that no record names yet: a full record
+        fresh();
+        dialog(nullptr, L"x", nullptr, nullptr, reinterpret_cast<LPARAM>(&o));
+        const uint64_t r1 = g_records.load();
+        struct E { static DWORD WINAPI Run(void*) { TerminateHook(GetCurrentProcess(), 0); return 0; } };
+        HANDLE th = CreateThread(nullptr, 0, &E::Run, nullptr, 0, nullptr);
+        WaitForSingleObject(th, 20000);
+        CloseHandle(th);
+        ReadAll(file, buf, sizeof buf);
+        check(g_records.load() == r1 + 1 && StBox::Ended().load() == 0 && strstr(buf, "The game closed while this message was open: \"Out of video memory"),
+              "exit code 0 with an open box that no record names yet: a record says so");
+        StBox::Owner().store(0);
+        MessageBoxRecordTick();
+        // answered long before the end: the normal exit writes nothing
+        fresh();
+        MessageBoxRecordTestAge(60);
+        const uint64_t r2 = g_records.load();
+        TerminateHook(GetCurrentProcess(), 0);
+        check(g_records.load() == r2 && !g_fileKept.load(), "exit code 0 a minute after an answered box: nothing is written");
+        // a hang record, then a new box that it can't name, answered; then the end with code 0: the box still gets its record (#125)
+        fresh();
+        WriteHang(1, 10.0, 5, 0, 0);
+        const uint64_t r3 = g_records.load();
+        boxW(nullptr, L"Self-test: after the hang", L"t", 1);
+        TerminateHook(GetCurrentProcess(), 0);
+        ReadAll(file, buf, sizeof buf);
+        const char* const hang = strstr(buf, "\nrecord: hang");
+        const char* const behind = hang ? strstr(hang, "summary: paste this ----\n") : nullptr;
+        const char* const named = strstr(buf, "The game closed after this message: \"Self-test: after the hang\"");
+        check(g_records.load() == r3 + 1 && StBox::Ended().load() == 0 && behind && named == behind + strlen("summary: paste this ----\n"),
+              "exit code 0 after a box that was answered after a hang record: a record of its own behind it, which starts with the message");
+    }
+    // (d) the old engine's way: MessageBoxA, then ExitProcess(0), at process detach (no lock, no other thread)
+    {
+        MessageBoxRecordTestSetup(reinterpret_cast<void*>(&StBox::RealW), reinterpret_cast<void*>(&StBox::RealA), reinterpret_cast<void*>(&StBox::RealDialog),
+                                  reinterpret_cast<void*>(&StBox::WindowThread));
+        fresh();
+        CrashReportProcessExit(true);
+        g_outNoLock = false;
+        t_own = 0;
+        const bool quiet = !g_fileKept.load();
+        StBox::Run(a);
+        const uint64_t r0 = g_records.load();
+        CrashReportProcessExit(true);
+        g_outNoLock = false;
+        t_own = 0;
+        ReadAll(file, buf, sizeof buf);
+        check(quiet && g_records.load() == r0 + 1 && strstr(buf, "The game closed after this message: \"Self-test: the renderer has a problem\"") &&
+                  strstr(buf, "the game closed itself (ExitProcess)") && strstr(buf, "# end"),
+              "ExitProcess after an answered box: a record too; without a box none");
+    }
+    CloseHandle(g_file);
+    g_file = savedFile;
+    g_fileKept.store(savedKept);
+    g_crashWritten.store(savedCrash);
+    g_exitBoxId = 0;
+    g_terminating.store(false);
+    g_realTerminate = savedTerminate;
+    MessageBoxRecordTestSetup(nullptr, nullptr, nullptr, nullptr);
+}
+
+namespace {
+// S-160 (GitHub issue 125): the hang record's question to a made-up device (known, not known, stuck), the threads in one lock, the
+// boxes that are not the game's own. The caller (selftest_gamedevice.h) has replaced D3D12CreateDevice by a counter meanwhile.
+struct StDevice {
+    void** vt;
+    static HANDLE& Block() { static HANDLE h = nullptr; return h; }
+    static std::atomic<int>& Asked() { static std::atomic<int> n{0}; return n; }
+    __declspec(noinline) static HRESULT STDMETHODCALLTYPE Reason(void*)
+    {
+        ++Asked();
+        if (Block()) WaitForSingleObject(Block(), 60000);
+        return S_OK;
+    }
+    static void Other() { __debugbreak(); }  // the healthy device is asked nothing else
+};
+SRWLOCK g_stLock = SRWLOCK_INIT;
+__declspec(noinline) DWORD WINAPI StLockWait(void*)
+{
+    AcquireSRWLockShared(&g_stLock);
+    ReleaseSRWLockShared(&g_stLock);
+    return 0;
+}
+
+void StHangDevice(const wchar_t* file, const std::function<void(bool, const char*)>& check)
+{
+    constexpr size_t kBuf = 8u << 20;
+    char* const buf = static_cast<char*>(VirtualAlloc(nullptr, kBuf, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!buf) { check(false, "hang record: memory for the test"); return; }
+    auto record = [&](int stage, uint64_t frame = 200, bool ended = false) {  // the last record alone
+        WriteHang(stage, 10.0 * stage, frame, 0, 0);
+        if (ended) HangEnded(14.0, frame, StartupFrame(g_clockKind, frame));
+        const size_t n = ReadAll(file, buf, kBuf);
+        const char* last = buf;
+        for (const char* p = buf; (p = strstr(p, "OblivionPerfFix summary: paste this")) != nullptr; ++p) last = p;
+        return n ? last : "";
+    };
+    const HANDLE go = g_gpuGo, done = g_gpuDone;
+    g_gpuGo = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_gpuDone = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    CloseHandle(CreateThread(nullptr, 1024 * 1024, &GpuHelper, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr));
+    void* vt[44];
+    for (void*& v : vt) v = reinterpret_cast<void*>(&StDevice::Other);
+    vt[37] = reinterpret_cast<void*>(&StDevice::Reason);  // d3d12.h: GetDeviceRemovedReason
+    StDevice dev{vt};
+
+    GameDeviceTestSet(nullptr, false);
+    check(strstr(record(1), "GPU: not asked (the game's graphics device is not known: ") && StDevice::Asked() == 0,
+          "hang record: the game's device not known: \"not asked\", in plain words");
+    GameDeviceTestSet(&dev, false);
+    const char* r = record(1);
+    check(strstr(r, "GPU:\n") && strstr(r, "the game's D3D12 device is not removed") && StDevice::Asked() == 1,
+          "hang record: the game's own device asked once, its answer in the record");
+    double lo = 0.0;
+    const char* const busy = strstr(r, "busiest threads in ");
+    const char* const cpu = strstr(r, "; cpu = million cycles in the ");
+    check(busy && sscanf_s(busy, "busiest threads in %lf", &lo) == 1 && lo >= 0.2 && lo < 60.0 && cpu, "hang record: the measured time is printed");
+
+    // a question that never comes back: our helper stands in "the driver" (this module, for the test)
+    StDevice::Block() = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    static char self[48];
+    const Mod* const m = ModOf(reinterpret_cast<uint64_t>(&StDevice::Reason));
+    strcpy_s(self, m ? m->name : "?");
+    g_stDriver = self;
+    check(strstr(record(1), "GPU: the device did not answer within 3 s (our question waits inside the graphics driver, at ") != nullptr,
+          "hang record: our own question stuck in the graphics driver is called that");
+    g_stDriver = nullptr;
+    r = record(2);
+    check(strstr(r, "GPU: the device has not answered our earlier question, asked ") && strstr(r, " s ago (our question still waits, at ") && StDevice::Asked() == 2,
+          "hang record: the second look does not ask again while the first question waits");
+    const char* const at = strstr(r, "(our question still waits, at ");
+    check(at && _strnicmp(at + 30, "ntdll", 5) != 0 && _strnicmp(at + 30, "KERNELBASE", 10) != 0,
+          "hang record: ... and names the caller, not Windows' wait function");
+    {
+        const uint64_t pc[3] = {reinterpret_cast<uint64_t>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtWaitForSingleObject")),
+                                reinterpret_cast<uint64_t>(GetProcAddress(GetModuleHandleW(L"KERNELBASE.dll"), "WaitForSingleObjectEx")),
+                                reinterpret_cast<uint64_t>(&StLockWait)};
+        char f[96], place[100], text[320];
+        FrameShort(pc[2], f, sizeof f);
+        snprintf(place, sizeof place, "at %s:", f);
+        GpuWaitText(pc, 3, text, sizeof text);
+        const bool caller = strstr(text, place) != nullptr;
+        GpuWaitText(pc, 2, text, sizeof text);
+        const bool top = strstr(text, "at ntdll.dll+") != nullptr;
+        GpuWaitText(pc, 0, text, sizeof text);
+        check(caller && top && strstr(text, "our question still waits: "),
+              "hang record: the question's place: first frame outside ntdll / KernelBase, else the top, else none");
+    }
+    SetEvent(StDevice::Block());
+    for (int i = 0; i < 400 && g_gpuBusy.load(); ++i) Sleep(5);
+    CloseHandle(StDevice::Block());
+    StDevice::Block() = nullptr;
+    r = record(1);
+    const char* const answered = strstr(r, "GPU: our earlier question, asked ");
+    double took = -1.0;
+    const char* const after = answered ? strstr(answered, "it was answered after ") : nullptr;
+    check(strstr(r, "the game's D3D12 device is not removed") && StDevice::Asked() == 3, "hang record: asked again once the old question was answered");
+    check(after && sscanf_s(after, "it was answered after %lf s", &took) == 1 && took >= 3.0 && took < 600.0,
+          "hang record: a question answered too late: the next look says after how long");
+    check(!strstr(record(1), "our earlier question") && StDevice::Asked() == 4, "hang record: ... once, not again");
+    check(GraphicsDriver("nvwgf2umx.dll") && GraphicsDriver("nvldumdx.dll") && GraphicsDriver("amdxc64.dll") && GraphicsDriver("igd12um64xel.dll") &&
+              !GraphicsDriver("D3D12Core.dll") && !GraphicsDriver("ntdll.dll") && !GraphicsDriver(self),
+          "hang record: the graphics drivers' modules known by name");
+    GameDeviceTestSet(nullptr, false);
+
+    // five threads behind one lock
+    AcquireSRWLockExclusive(&g_stLock);
+    HANDLE th[5];
+    for (HANDLE& h : th) h = CreateThread(nullptr, 0, &StLockWait, nullptr, 0, nullptr);
+    Sleep(200);
+    r = record(1);
+    const char* const crowd = strstr(r, "5 threads wait for a lock at one place, ");
+    check(crowd && crowd > strstr(r, "\nwhat: ") && crowd < strstr(r, "\nbusiest threads in ") && strstr(crowd, " and 1 more"),
+          "hang record: many threads at one lock: how many and where, right after what happened");
+    // Wine / Proton gives no cycle counts: the game thread's place and the outcome stay (one of the five stands in for the game thread)
+    const DWORD gtWas = g_gtTid.exchange(GetThreadId(th[0]));
+    r = record(1);
+    const char* const both = strstr(r, "\nbusiest threads in ");
+    check(both && strstr(both, "; game thread in ") && strstr(both, " million cycles in ") && strstr(both, "\noutcome: still stuck"),
+          "hang record: busiest threads, the game thread's place and work, the outcome");
+    auto since = [](const char* rec) {  // "since <a number>" at a thread, or the words that explain it
+        for (const char* p = rec; (p = strstr(p, " since ")) != nullptr; ++p)
+            if (p[7] >= '0' && p[7] <= '9') return true;
+        return strstr(rec, ", since = ") != nullptr;
+    };
+    const bool sinceFirst = since(r);
+    check(!sinceFirst && since(record(2)), "hang record: the second look says each thread's work since the first");
+    g_stNoCycles = true;
+    r = record(1);
+    const char* const gtLine = strstr(r, "\ngame thread in ");
+    const char* const endLine = strstr(r, "\noutcome: still stuck");
+    check(gtLine && endLine && gtLine < endLine && endLine < strstr(r, "---- end of summary ----") && !strstr(r, "busiest threads in ") &&
+              !strstr(r, "sleeping or waiting") && !strstr(r, "million cycles"),
+          "hang record: without cycle counts (Proton) the game thread's place and the outcome are still there, no word about its work");
+    r = record(2);
+    check(strstr(r, "\nrecord: hang, second look") && !since(r), "hang record: ... and the second look has no \"since 0\"");
+    g_stNoCycles = false;
+    // S-162: the start-up's record has its own name (this file holds other records: it is kept, with a line at its end)
+    const int clockWas = g_clockKind;
+    g_clockKind = 1;
+    r = record(1, 2, true);
+    check(strstr(r, "\nwhat: hang at start-up, or a very slow start: frame 2 of this session has not finished for ") && strstr(r, "\nrecord: hang (") &&
+              strstr(r, "(the game went on: a slow start, not a hang)"),
+          "hang record: at start-up it is called a hang or a very slow start, and a slow start once the frame ended");
+    r = record(1, 60, true);
+    check(strstr(r, "\nwhat: hang: the game's main thread has not finished a frame for ") && strstr(r, "(the game went on)"),
+          "hang record: a later frame's record as before");
+    g_clockKind = clockWas;
+    g_gtTid.store(gtWas);
+    ReleaseSRWLockExclusive(&g_stLock);
+    WaitForMultipleObjects(5, th, TRUE, 5000);
+    for (HANDLE h : th) CloseHandle(h);
+    check(!strstr(record(1), "threads wait for a lock at one place"), "hang record: no such line for threads that only wait for work");
+
+    // a thread in a box that is not one of the game's own calls (a made-up stack; no window)
+    LoadLibraryW(L"user32.dll");
+    FindBoxFunctions();
+    static Row row;
+    row = Row{};
+    row.tid = 4711;
+    strcpy_s(row.name, "SomeThread");
+    row.depth = 2;
+    row.pc[0] = g_nBoxFns ? g_boxFns[0].begin + 8 : 0;
+    row.pc[1] = reinterpret_cast<uint64_t>(&StLockWait) + 4;
+    char text[600] = "";
+    const int len = UnknownBoxLines(&row, 1, text, sizeof text);
+    MessageBoxNote known;
+    known.tid = 4711;
+    check(g_nBoxFns >= 8 && len > 0 && strstr(text, "thread 4711 SomeThread waits for a click on a message box") && UnknownBoxFrame(row, nullptr, 0) == 1 &&
+              UnknownBoxFrame(row, &known, 1) == -1,
+          "hang record: a thread in another program part's message box is named; one the box note knows is not named twice");
+    row.pc[0] = row.pc[1];
+    check(UnknownBoxLines(&row, 1, text, sizeof text) == 0, "hang record: no box line without a box");
+    g_gpuGo = go;
+    g_gpuDone = done;
+    VirtualFree(buf, 0, MEM_RELEASE);
+}
+
+// S-162: a slow start's record is taken out of the file again. The watchdog's own steps (HangStep) with a made-up time. Its own folder;
+// the report file in use is put back afterwards.
+void StSlowStart(const wchar_t* dir, const std::function<void(bool, const char*)>& check)
+{
+    wchar_t testDir[MAX_PATH], file[MAX_PATH + 40];
+    swprintf_s(testDir, L"%s\\crashreport-start", dir ? dir : L".");
+    CreateDirectoryW(testDir, nullptr);
+    swprintf_s(file, L"%s\\OblivionPerfFix-crash.txt", testDir);
+    constexpr size_t kBuf = 1u << 20;
+    char* const buf = static_cast<char*>(VirtualAlloc(nullptr, kBuf, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!buf) { check(false, "hang record at start-up: memory for the test"); return; }
+    const HANDLE savedFile = g_file;
+    const bool savedKept = g_fileKept.load(), savedCrash = g_crashWritten.exchange(false);
+    const int savedClock = g_clockKind;
+    g_file = INVALID_HANDLE_VALUE;
+    auto fresh = [&] {
+        if (g_file != INVALID_HANDLE_VALUE) CloseHandle(g_file);
+        OpenReportFile(testDir);
+    };
+    auto fileSize = [] {
+        LARGE_INTEGER n{};
+        return GetFileSizeEx(g_file, &n) ? n.QuadPart : -1;
+    };
+    auto looks = [&] {  // hang records in the file (one marked for deletion cannot be opened: 0)
+        if (!ReadAll(file, buf, kBuf)) return 0;
+        int n = 0;
+        for (const char* p = buf; (p = strstr(p, "\nrecord: hang")) != nullptr; ++p) ++n;
+        return n;
+    };
+    struct Run { int first = -1, second = -1, open = 0; };
+    double t = 0;
+    // one frame open for that many ticks of 0.5 s (open: the looks in the file by then)
+    auto hold = [&](HangWatch& w, uint64_t frame, double usualMs, int ticks) {
+        Run r;
+        for (int i = 0; i <= ticks; ++i, t += 500.0) {
+            const int st = HangStep(w, frame, t, usualMs, false);
+            if (st == 1) r.first = i;
+            if (st == 2) r.second = i;
+        }
+        r.open = looks();
+        return r;
+    };
+    auto next = [&](HangWatch& w, uint64_t frame, double usualMs) { const int st = HangStep(w, frame, t, usualMs, false); t += 500.0; return st; };
+    const uint64_t r0 = g_records.load();
+    const int no0 = g_recordNo;
+
+    // 14 s at frame 2, then the next frame; four times in one session, more than kMaxHangRecords
+    g_clockKind = 1;
+    fresh();
+    HangWatch w;
+    int good = 0;
+    for (int k = 0; k < 4; ++k) {
+        next(w, 1 + 2 * k, 10000);
+        const Run r = hold(w, 2 + 2 * k, 10000, 28);
+        const bool there = r.first == 20 && r.second == -1 && r.open == 1 && g_fileKept.load() && g_records.load() == r0 + 1;
+        const bool gone = next(w, 3 + 2 * k, 10000) == -1 && fileSize() == 0 && !g_fileKept.load() && w.records == 0 && g_records.load() == r0;
+        good += there && gone && w.clock.endedMs == 14500.0;
+    }
+    check(good == 4, "hang record: a start-up frame of 14 s is recorded at 10 s, and the record is removed when the frame ends");
+    // one that does not end: both looks stay as long as it is open
+    const Run stuck = hold(w, 20, 10000, 45);
+    check(stuck.first == 20 && stuck.second == 40 && stuck.open == 2 && g_records.load() == r0 + 2,
+          "hang record: a start-up frame that does not end has its looks at 10 s and at 20 s");
+    next(w, 21, 10000);
+    check(fileSize() == 0 && g_records.load() == r0 && g_recordNo == no0, "hang record: ... and if it ends in under 30 s after all, both are removed");
+    // after the first 60 frames, in the file that was emptied before: kept
+    const Run menu = hold(w, 60, 10000, 28);
+    next(w, 61, 10000);
+    const int menuLooks = looks();
+    check(menu.first == 20 && menuLooks == 1 && w.records == 1 && strstr(buf, "ended after 14.5 s (the game went on)") && strncmp(buf, "----", 4) == 0,
+          "hang record: from frame 60 on the record stays, at the start of the emptied file");
+    CloseHandle(g_file);
+    g_file = INVALID_HANDLE_VALUE;
+    check(GetFileAttributesW(file) != INVALID_FILE_ATTRIBUTES, "hang record: ... also after the game's end");
+
+    // something else in the file, before or after the start-up's record: nothing is removed
+    int kept = 0;
+    for (int before = 0; before < 2; ++before) {
+        fresh();
+        HangWatch o;
+        auto other = [&] {
+            if (!LockWriter()) return;
+            KeepFile();
+            Out("# another line\n");
+            OutFlush();
+            UnlockWriter();
+        };
+        if (before) other();
+        hold(o, 2, 10000, 28);
+        if (!before) other();
+        next(o, 3, 10000);
+        const int n = looks();
+        kept += n == 1 && g_fileKept.load() && strstr(buf, "# another line") && strstr(buf, "(the game went on: a slow start, not a hang)") && o.records == 1;
+    }
+    check(kept == 2, "hang record: a slow start's record stays when the file holds something else, with a line that it was no hang");
+
+    // 35 s, then the game goes on: a player calls that a freeze
+    {
+        fresh();
+        HangWatch freeze;
+        next(freeze, 1, 10000);
+        hold(freeze, 2, 10000, 70);
+        next(freeze, 3, 10000);
+        const int n = looks();
+        check(n == 2 && g_fileKept.load() && freeze.records == 1 && strstr(buf, "ended after 35.5 s (the game went on)\n"),
+              "hang record: a start-up frame of over 30 s keeps its report, not called a slow start");
+    }
+    // asked to quit (HangRest): the open frame is followed to its end, without another look
+    {
+        fresh();
+        HangWatch closing;
+        auto rest = [&](uint64_t frame) { HangRest(closing, frame, t); t += 500.0; };
+        next(closing, 1, 10000);
+        hold(closing, 2, 10000, 28);
+        rest(2);
+        rest(2);
+        const bool stays = looks() == 1 && closing.episode;
+        rest(3);
+        check(stays && fileSize() == 0 && !g_fileKept.load() && !closing.episode && closing.records == 0 && !closing.clock.started,
+              "hang record: a slow start whose frame ends only after the game was asked to quit is removed too");
+        next(closing, 4, 10000);
+        hold(closing, 5, 10000, 28);
+        for (int i = 0; i < 40; ++i) rest(5);
+        const int one = looks();
+        rest(6);
+        looks();
+        check(one == 1 && closing.records == 1 && strstr(buf, "ended after 34.5 s (the game went on)\n"),
+              "hang record: ... no second look after the request, and a frame of over 30 s keeps its report with the time it took");
+    }
+    // a crash record stands: no hang record behind it, neither the first look nor the second
+    {
+        fresh();
+        HangWatch held;
+        next(held, 1, 10000);
+        const uint64_t n0 = g_records.load();
+        g_crashWritten.store(true);
+        const Run during = hold(held, 2, 10000, 45);
+        next(held, 3, 10000);
+        const bool none = during.first == 20 && during.second == 40 && fileSize() == 0 && held.records == 0 && g_records.load() == n0;
+        g_crashWritten.store(false);
+        const Run after = hold(held, 4, 10000, 28);
+        g_crashWritten.store(true);
+        const Run later = hold(held, 4, 10000, 15);
+        g_crashWritten.store(false);
+        check(none && after.open == 1 && later.second >= 0 && later.open == 1 && g_records.load() == n0 + 1,
+              "hang record: none while a crash record stands, so the file's last summary is the crash");
+    }
+    // the crash record stood only at the first look (its exception was handled): the second look writes the first record
+    {
+        fresh();
+        HangWatch late;
+        next(late, 1, 10000);
+        const uint64_t n0 = g_records.load();
+        g_crashWritten.store(true);
+        const Run stood = hold(late, 2, 10000, 28);
+        const bool none = stood.first == 20 && stood.open == 0 && late.records == 0 && g_records.load() == n0;
+        g_crashWritten.store(false);
+        const Run settled = hold(late, 2, 10000, 15);
+        const bool one = settled.second >= 0 && settled.open == 1 && late.records == 1 && g_records.load() == n0 + 1 &&
+                         strstr(buf, "has not finished a frame for 20.0 s") && !strstr(buf, "second look");
+        const bool over = next(late, 3, 10000) == -2 && fileSize() == 0 && late.records == 0 && g_records.load() == n0;
+        check(none && one && over, "hang record: a crash record that stood only at the first look: the second look writes the first record");
+        late.records = kMaxHangRecords;
+        const Run full = hold(late, 4, 10000, 45);
+        check(full.first == 20 && full.second == 40 && full.open == 0 && late.records == kMaxHangRecords && g_records.load() == n0,
+              "hang record: ... but not over the number of records a session may have");
+    }
+    // a box of Windows, a driver or another mod in that frame (a made-up one: a thread in StLockWait counts as standing in it)
+    {
+        fresh();
+        const BoxFn boxWas = g_boxFns[0];
+        const int boxesWere = g_nBoxFns;
+        DWORD64 image = 0;
+        if (PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(&StLockWait), &image, nullptr))
+            g_boxFns[0] = BoxFn{image + fe->BeginAddress, image + fe->EndAddress};
+        if (!g_nBoxFns) g_nBoxFns = 1;
+        AcquireSRWLockExclusive(&g_stLock);
+        HANDLE th = CreateThread(nullptr, 0, &StLockWait, nullptr, 0, nullptr);
+        Sleep(50);
+        HangWatch foreign;
+        next(foreign, 1, 10000);
+        hold(foreign, 2, 10000, 20);
+        ReleaseSRWLockExclusive(&g_stLock);  // answered
+        WaitForSingleObject(th, 5000);
+        CloseHandle(th);
+        g_boxFns[0] = boxWas;
+        g_nBoxFns = boxesWere;
+        hold(foreign, 2, 10000, 7);
+        next(foreign, 3, 10000);
+        const int n = looks();
+        check(n == 1 && g_fileKept.load() && foreign.records == 1 && strstr(buf, "waits for a click on a message box or dialog") &&
+                  strstr(buf, "ended after 14.5 s (the game went on)\n"),
+              "hang record: a start-up frame with another program part's message box keeps its report, not called a slow start");
+        fresh();
+        hold(foreign, 4, 10000, 28);
+        next(foreign, 5, 10000);
+        check(fileSize() == 0 && foreign.records == 1, "hang record: ... and the next slow frame without such a box is removed again");
+    }
+    // a message box answered in that frame: the report names it and stays
+    {
+        fresh();
+        void *hookW, *hookA, *hookDialog;
+        MessageBoxRecordTestHooks(&hookW, &hookA, &hookDialog);
+        MessageBoxRecordTestSetup(reinterpret_cast<void*>(&StBox::RealW), reinterpret_cast<void*>(&StBox::RealA), reinterpret_cast<void*>(&StBox::RealDialog),
+                                  reinterpret_cast<void*>(&StBox::WindowThread));
+        HangWatch asked;
+        next(asked, 1, 10000);
+        hold(asked, 2, 10000, 10);
+        reinterpret_cast<int(WINAPI*)(HWND, LPCWSTR, LPCWSTR, UINT)>(hookW)(nullptr, L"Self-test: a question at start-up", L"t", 1);
+        hold(asked, 2, 10000, 17);
+        next(asked, 3, 10000);
+        const int n = looks();
+        check(n == 1 && g_fileKept.load() && asked.records == 1 && strstr(buf, "Self-test: a question at start-up") &&
+                  strstr(buf, "ended after 14.5 s (the game went on)\n"),
+              "hang record: a start-up frame with a message box keeps its report, not called a slow start");
+        MessageBoxRecordTestSetup(nullptr, nullptr, nullptr, nullptr);
+        StBox::Calls().store(0);  // StBoxes counts from 0
+    }
+    // a crash that ends the game after a hang record gets its own record behind it; without a crash only the exit line
+    {
+        for (Slot& o : g_slots) if (o.state.load() == kPending) o.state.store(kDropped);
+        fresh();
+        HangWatch before;
+        next(before, 1, 10000);
+        hold(before, 2, 10000, 28);
+        const uint64_t n0 = g_records.load();
+        ExitDecision(3, 4242);
+        const bool lineOnly = looks() == 1 && g_records.load() == n0 && strstr(buf, "# the game ended (TerminateProcess, exit code 3)");
+        Slot& crash = g_slots[kSlots - 1];
+        crash.tid = 4242;
+        crash.qpc = Qpc();
+        crash.code = 0xC0000005;
+        crash.addr = reinterpret_cast<uint64_t>(&StLockWait) + 1;  // a place no other test used
+        crash.depth = crash.nScan = 0;
+        crash.regMemOk = 0;
+        crash.msg[0] = 0;
+        crash.nParams = 0;
+        crash.sawLive = crash.byLate = crash.lateNoted = false;
+        crash.erAddr = crash.ctxAddr = 0;
+        crash.state.store(kPending);
+        ExitDecision(3, 4242);
+        const bool behind = looks() == 1 && g_records.load() == n0 + 1 && crash.state.load() == kWritten && g_crashWritten.load() &&
+                            strstr(buf, "why written: the game ended after this exception (exit code 3)");
+        crash.state.store(kDropped);
+        g_crashWritten.store(false);
+        check(lineOnly && behind, "crash record: exit rules: a crash after a hang record gets its own record, no crash only the exit line");
+    }
+
+    // the message pump's clock does not count frames; HangReportSeconds is the limit at start-up too; a frame under it leaves nothing
+    fresh();
+    g_clockKind = 3;
+    HangWatch p;
+    hold(p, 2, 10000, 28);
+    next(p, 3, 10000);
+    const bool pump = looks() == 1;
+    fresh();
+    g_clockKind = 1;
+    HangWatch q;
+    const Run quick = hold(q, 2, 10000, 19), own = hold(q, 3, 60000, 100);
+    check(pump && quick.first == -1 && own.first == -1 && fileSize() == 0 && !g_fileKept.load(),
+          "hang record: the message pump's counts are no start-up frames; a frame under HangReportSeconds leaves nothing");
+    // slowly started, then the PC slept: the time in the end line is not the sleep's
+    hold(q, 4, 10000, 24);
+    t += 3600000.0;
+    next(q, 5, 10000);
+    check(q.clock.endedMs == 13000.0, "hang clock: a PC sleep of an hour counts one second in the frame's time");
+
+    CloseHandle(g_file);
+    g_file = INVALID_HANDLE_VALUE;
+    check(GetFileAttributesW(file) == INVALID_FILE_ATTRIBUTES, "hang record: a session with nothing but a slow start leaves no report file");
+    g_file = savedFile;
+    g_fileKept.store(savedKept);
+    g_crashWritten.store(savedCrash);
+    g_clockKind = savedClock;
+    VirtualFree(buf, 0, MEM_RELEASE);
+}
+
+// The late check's look back at its own records, called by hand on made-up ones: of a thread that has ended and of one that goes on.
+// Before the watchdog runs and while no report file is open; its own folder.
+void StLateCheck(const wchar_t* dir, const std::function<void(bool, const char*)>& check)
+{
+    wchar_t testDir[MAX_PATH], file[MAX_PATH + 40];
+    swprintf_s(testDir, L"%s\\crashreport-late", dir ? dir : L".");
+    CreateDirectoryW(testDir, nullptr);
+    swprintf_s(file, L"%s\\OblivionPerfFix-crash.txt", testDir);
+    static char buf[1 << 13];
+    OpenReportFile(testDir);
+    KeepFile();
+    HANDLE ended = CreateThread(nullptr, 0, &StLockWait, nullptr, 0, nullptr);
+    WaitForSingleObject(ended, 5000);  // its handle stays open: no other thread gets its id
+    AcquireSRWLockExclusive(&g_stLock);
+    HANDLE alive = CreateThread(nullptr, 0, &StLockWait, nullptr, 0, nullptr);
+    Sleep(50);
+    Slot& a = g_slots[0];
+    Slot& b = g_slots[1];
+    auto record = [](Slot& s, HANDLE th) {
+        s.tid = GetThreadId(th);
+        s.qpc = Qpc();
+        s.erAddr = s.ctxAddr = 0;
+        s.sawLive = s.byLate = true;
+        s.lateNoted = s.lateGone = false;
+        s.state.store(kWritten);
+        g_crashWritten.store(true);
+    };
+    auto stands = [] { LateCheck(); return g_crashWritten.load(); };  // one look; does a crash record still stand?
+    record(a, ended);
+    const bool first = stands();
+    g_terminating.store(true);
+    const bool closing = stands();
+    g_terminating.store(false);
+    const bool quiet = !a.lateNoted;
+    const bool after = stands();
+    const size_t n = ReadAll(file, buf, sizeof buf);
+    const char* line = n ? strstr(buf, "has ended and the game still runs") : nullptr;
+    check(first && closing && quiet && !after && a.lateNoted && line && !strstr(line + 1, "has ended and the game still runs"),
+          "crash record: its thread is gone: settled at the second look in a row, not while the game is being ended, one line");
+    // two records at once: the first one settled leaves the flag to the other, in both ways of settling
+    record(a, ended);
+    const bool alone = stands();
+    record(b, ended);
+    const bool other = stands(), aGone = a.lateNoted && !b.lateNoted, none = !stands();
+    check(alone && other && aGone && none && b.lateNoted, "crash record: two at once: a thread that is gone does not settle the other record");
+    record(a, alive);
+    record(b, ended);
+    const bool still = stands(), aHandled = a.lateNoted && !b.lateNoted, last = !stands();
+    ReadAll(file, buf, sizeof buf);
+    check(still && aHandled && last && b.lateNoted && strstr(buf, "was handled after"),
+          "crash record: ... nor does an exception whose thread goes on");
+    // every slot holds a settled record: a later exception still gets one (our bug, 2.0.2 and before: after 16 of them none did)
+    for (Slot& s : g_slots) record(s, ended);
+    const bool open = stands() && !TakeSlot(GetCurrentThreadId());
+    const bool settled = !stands();
+    Slot* const again = TakeSlot(GetCurrentThreadId());
+    check(open && settled && again, "crash record: settled records give their slots back, open ones do not");
+    ReleaseSRWLockExclusive(&g_stLock);
+    WaitForSingleObject(alive, 5000);
+    CloseHandle(alive);
+    CloseHandle(ended);
+    for (Slot& s : g_slots) {
+        s.tid = 0;
+        s.sawLive = s.byLate = s.lateNoted = s.lateGone = false;
+        s.state.store(kFree);
+    }
+    g_crashWritten.store(false);
+    EmptyFile();  // the test leaves no report
+    CloseHandle(g_file);
+    g_file = INVALID_HANDLE_VALUE;
+}
+}  // namespace
+
 int CrashReportSelfTest(const wchar_t* dir)
 {
     int fail = 0;
@@ -2842,7 +4226,15 @@ int CrashReportSelfTest(const wchar_t* dir)
         int fired = 0;
         for (int i = 1; i <= 400; ++i) fired += HangAdvance(n, 1 + i, i * 500.0, 10000, 20000) != 0;  // frames keep ending
         bad += fired != 0;
-        check(bad == 0, "hang clock: 10 s / 20 s stages, ended, a 1 h gap counts 1 s, ending frames never fire");
+        HangClock o{};
+        HangAdvance(o, 1, 0, 1000, 2000);
+        HangAdvance(o, 1, 500, 1000, 2000);
+        HangOwnTime(o, 300);
+        bad += o.openMs != 500 || o.lastMs != 800;  // no look yet: only the time of day moves on
+        bad += HangAdvance(o, 1, 1300, 1000, 2000) != 1;
+        HangOwnTime(o, 3000);
+        bad += o.openMs != 4000 || HangAdvance(o, 2, 4800, 1000, 2000) != -1 || o.endedMs != 4500;
+        check(bad == 0, "hang clock: 10 s / 20 s stages, ended, a 1 h gap counts 1 s, ending frames never fire, a record's own time counts");
     }
     // the ring: wrap-around, order, no torn entry with 8 writers
     {
@@ -2938,6 +4330,7 @@ int CrashReportSelfTest(const wchar_t* dir)
         g_file = INVALID_HANDLE_VALUE;
         const bool gone = GetFileAttributesW(file) == INVALID_FILE_ATTRIBUTES;
         check(hidden && gone, "report file: marked for deletion at start; no record -> no file at the end");
+        StLateCheck(testDir, check);
         if (!OpenReportFile(testDir)) { check(false, "report file again"); return fail; }
     }
     g_mainTid = GetCurrentThreadId();
@@ -2947,6 +4340,17 @@ int CrashReportSelfTest(const wchar_t* dir)
     StartWatchdog();
     g_lateCheckMs = 400;
     g_liveCheckMs = 150;
+    // the late check's records of that (ended) thread have their last line, so nothing more is written to the file behind the next test's back
+    auto lateDone = [](DWORD tid) {
+        for (int i = 0; i < 100; ++i, Sleep(50)) {
+            if (!LockWriter()) continue;
+            bool open = false;
+            for (const Slot& s : g_slots) open |= s.tid == tid && s.state.load() == kWritten && s.byLate && !s.lateNoted;
+            UnlockWriter();
+            if (!open) return true;
+        }
+        return false;
+    };
     // (1) a handled AV in a test thread: slot filled (code, our module, the test function in the walk), then dropped
     {
         StArg a{CreateEventW(nullptr, TRUE, FALSE, nullptr), {0}, 0};
@@ -3002,6 +4406,13 @@ int CrashReportSelfTest(const wchar_t* dir)
                                     "from, other DLLs, installs, ini CRC, clock, the summary block");
         check(rec && owned && g_records.load() == 1 && g_fileKept.load(),
               "crash record: an exception still in dispatch after the late-check time is written, naming the key whose code is on the stack");
+        const DWORD tid = GetThreadId(th);
+        const bool noted = lateDone(tid);
+        ReadAll(file, buf, sizeof buf);
+        char ended[100];
+        snprintf(ended, sizeof ended, "# the thread of the record above (%lu) has ended and the game still runs", tid);
+        check(noted && strstr(buf, ended) && !g_crashWritten.load() && g_records.load() == 1,
+              "crash record: its thread has ended and the game runs on: a line says so, and a later crash gets a record of its own");
         CloseHandle(th);
         CloseHandle(a.ev);
     }
@@ -3221,7 +4632,10 @@ int CrashReportSelfTest(const wchar_t* dir)
         g_quitAnyQpc.store(0);
         CloseHandle(th);
         CloseHandle(a.ev);
+        StHangDevice(file, check);  // S-160
+        StSlowStart(testDir, check);  // S-162
     }
+    StBoxes(testDir, check);  // S-160
     // (7b) a written report is kept, and rotated to .1 at the next start
     {
         CloseHandle(g_file);

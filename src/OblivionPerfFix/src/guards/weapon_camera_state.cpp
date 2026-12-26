@@ -1,4 +1,4 @@
-// WeaponCameraStateFix (S-078, worker horsecamfix 2026-11-24; default off until it has been played): after a save load
+// WeaponCameraStateFix (S-078, worker horsecamfix 2026-11-24; on by default): after a save load
 // the third-person camera on horseback could sit far too close to the horse, and reloading or remounting did not help.
 // Cause from a full dump of a play session of 2026-11-23 (findings tags horsecam, horsecamfix):
 //  - the player camera manager (BP_AltarPlayerCameraManager_C) lives for the whole game session, through every save
@@ -24,6 +24,8 @@
 // or when the reset did not leave the state (then not again until the camera has left it). Everything is found by its
 // reflected name (classes, properties, the UFunction, the gameplay tags; UObject::ProcessEvent and the FName
 // constructor by their patterns); a name or property not found -> one log line, nothing done. No code is patched.
+// Known gap (S-078, open in 2.1.0): seen once more on 2026-12-26 with the fix on, after loading a save made on horseback;
+// the fix did nothing, getting off and on again helped that time. The camera's state then was not logged.
 #include "common.h"
 
 #include <atomic>

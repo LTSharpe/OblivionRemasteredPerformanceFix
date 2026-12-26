@@ -39,8 +39,13 @@ $script:GameLaunchMethod = if ($script:GameInstall.LaunchMethod) { $script:GameI
 if ($env:OBLIVION_OBSE_BED) { $script:GameLaunchMethod = 'Obse' }   # lab: through obse64_loader.exe (Enable-BenchObse)
 $script:GameDir = $script:GameInstall.GameDir
 $script:GameExe = $script:GameInstall.Exe
-$script:GameWin64 = Join-Path $script:GameDir 'OblivionRemastered\Binaries\Win64'
+# The folder with the game's exe and the DLLs: Binaries\Win64 (Steam, GOG) or Binaries\WinGDK (Xbox / PC Game Pass); the variable keeps its old name.
+$script:GameWin64 = if ($script:GameInstall.Win64) { $script:GameInstall.Win64 } else { Join-Path $script:GameDir 'OblivionRemastered\Binaries\Win64' }
+if ($script:GameInstall.ProcessName) { $script:GameProcessName = $script:GameInstall.ProcessName }   # ...-Win64-Shipping or ...-WinGDK-Shipping
+$script:GameIsGamePass = ($script:GameInstall.Layout -eq 'WinGDK')
 $script:GameSaved = (Get-OblivionSavedDir).Path
+# The game's config folder under Saved: Config\Windows (Steam), Config\WinGDK (Xbox / PC Game Pass; the Windows one if only that exists)
+$script:GameConfigName = if ($script:GameIsGamePass -and ((Test-Path -LiteralPath (Join-Path $script:GameSaved 'Config\WinGDK')) -or -not (Test-Path -LiteralPath (Join-Path $script:GameSaved 'Config\Windows')))) { 'WinGDK' } else { 'Windows' }
 $script:SteamAppId = 2623190
 $script:SteamProcesses = @('steam', 'steamwebhelper')
 $script:GameProcesses = @('OblivionRemastered', $script:GameProcessName)    # launcher stub and the game
@@ -205,7 +210,20 @@ function Get-BenchEvents([long]$Position) {
 
 # ---------------------------------------------------------------- game process
 
-function Get-Game { Get-Process $script:GameProcessName -ErrorAction SilentlyContinue | Select-Object -First 1 }
+<# The game's process. After a crash the game's dump writer can leave a second process of the same name (a snapshot fork of the
+   16 GB process: no threads, "stuck terminating", 2026-12-20); that one is skipped, and of the rest the one with a main window
+   and then the most threads comes first. With a single process this is the same answer as before. #>
+function Get-Game {
+    $all = @(Get-Process $script:GameProcessName -ErrorAction SilentlyContinue)
+    if ($all.Count -le 1) { return $all | Select-Object -First 1 }
+    $rank = foreach ($p in $all) {
+        $n = 0; try { $n = $p.Threads.Count } catch { }
+        [pscustomobject]@{ P = $p; Threads = $n; Window = [int]($p.MainWindowHandle -ne [IntPtr]::Zero) }
+    }
+    $alive = @($rank | Where-Object { $_.Threads -gt 0 })
+    if (-not $alive) { $alive = @($rank) }   # nothing with threads: the old answer (the first)
+    ($alive | Sort-Object @{ Expression = 'Window'; Descending = $true }, @{ Expression = 'Threads'; Descending = $true } | Select-Object -First 1).P
+}
 
 # ---------------------------------------------------------------- staying out of the PC user's way
 # You may be working on this PC while runs go on (docs\benchmark.md, "Staying out of the way"): no window, no focus
@@ -254,6 +272,7 @@ function Start-OblivionLaunch([string[]]$GameArgs = @()) {
         return
     }
     if (-not (Test-Path -LiteralPath $script:GameExe)) { throw "Game executable not found: $($script:GameExe)" }
+    if ($script:GameIsGamePass) { Write-Warning 'Xbox / PC Game Pass: starting the game exe directly (not through the Xbox app). If it does not start or closes at once, the benchmark cannot run on this install.' }
     Start-Process -FilePath $script:GameExe -ArgumentList $GameArgs -WorkingDirectory $script:GameWin64 | Out-Null
 }
 
@@ -781,7 +800,8 @@ function Start-Game {
             $details = if ($script:GameLaunchMethod -eq 'Steam') {
                 $why = Get-SteamLaunchProblem (Get-Date).AddHours(-12)
                 " (is Steam running? Did it show an error? The benchmark keeps Steam minimised; Steam\logs\console_log.txt and webhelper_js.txt have the reason)$(if ($why) { ". Last known Steam problem: $why" })"
-            } else { " (started directly from $($script:GameExe))" }
+            } elseif ($script:GameIsGamePass) { " (Xbox / PC Game Pass: started directly from $($script:GameExe), not through the Xbox app; this install may refuse to start that way, and then the benchmark cannot run on it)" }
+            else { " (started directly from $($script:GameExe))" }
             throw "The game process did not appear within $TimeoutSec s$details"
         }
         if ($script:BenchDeadline) { Assert-GameOk }
@@ -839,7 +859,7 @@ function Stop-Game {
 
 <# Other sessions measure on the same game instance. A lock file plus a scan for running capture
    tools keeps the benchmark from restarting the game under them. #>
-function Get-GameBusyReason {
+function Get-GameBusyReason([switch]$ForClose) {
     if (Test-Path $script:BenchLockFile) {
         $text = (Get-Content $script:BenchLockFile -Raw)
         $stale = $false
@@ -847,10 +867,31 @@ function Get-GameBusyReason {
         if (-not $stale) { return "lock file $($script:BenchLockFile): $($text.Trim())" }
     }
     $mine = $PID
+    # The runner's own frame capture (PresentMon session OblvBench) is never "another capture": it is this chain's own
+    # (2026-12-21: a left-over one made -Close throw and ended the calling chain with the game still running).
+    # For -Close a PresentMon of any other session (a worker's own) is no reason to refuse either: closing is always
+    # allowed; only a live benchmark / profiler of someone else still is.
     $busy = Get-CimInstance Win32_Process -Filter "Name='powershell.exe' or Name='pwsh.exe' or Name like 'PresentMon%'" |
-        Where-Object { $_.ProcessId -ne $mine -and $_.CommandLine -match 'Profile-Oblivion|Run-ABTest|Sample-Stacks|Count-Calls|Trace-Vtable|Snap-Callers|Log-Args|Compare-Settings|Run-Benchmark|PresentMon' -and $_.CommandLine -notmatch 'Get-CimInstance' }
+        Where-Object { $_.ProcessId -ne $mine -and $_.CommandLine -match 'Profile-Oblivion|Run-ABTest|Sample-Stacks|Count-Calls|Trace-Vtable|Snap-Callers|Log-Args|Compare-Settings|Run-Benchmark|PresentMon' -and $_.CommandLine -notmatch 'Get-CimInstance' } |
+        Where-Object { $_.CommandLine -notmatch '--session_name\s+"?OblvBench\b' } |
+        Where-Object { -not ($ForClose -and $_.Name -like 'PresentMon*') }
     if ($busy) { return "another capture is running: " + (($busy | ForEach-Object { "pid $($_.ProcessId) $($_.Name)" }) -join ', ') }
     $null
+}
+
+<# Ends the runner's own PresentMon session (session name OblvBench, started by Start-FrameCapture) and its process, found
+   by that session name in the command line: never any other PresentMon (a worker's own capture has its own session).
+   $PresentMonExe: the PresentMon binary (for --terminate_existing_session). Returns the number of processes it ended. #>
+function Stop-BenchPresentMon([string]$PresentMonExe) {
+    if ($PresentMonExe -and (Test-Path -LiteralPath $PresentMonExe)) {
+        try { Start-Process $PresentMonExe -WindowStyle Hidden -Wait -ArgumentList '--terminate_existing_session', '--session_name', 'OblvBench' } catch {}
+    }
+    $n = 0
+    foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name like 'PresentMon%'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match '--session_name\s+"?OblvBench\b' })) {
+        $proc = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
+        if ($proc -and -not $proc.WaitForExit(5000)) { try { $proc.Kill(); $n++ } catch {} } elseif ($proc) { $n++ }
+    }
+    $n
 }
 
 function Lock-Game([string]$Purpose) {

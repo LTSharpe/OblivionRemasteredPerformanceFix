@@ -28,8 +28,8 @@
 // AGS library linked into the exe), return a wrapper that calls the real function and, on success, patches the new device's
 // vtable (the D3D12 runtime's device, heap and resource vtables are shared by every object of their class; the originals are
 // kept per vtable). The delay slot's first call goes through the stock delay-load helper unchanged. Fallback: once the
-// monitor thread knows the game's adapter, D3D12CreateDevice on it returns the game's device (the late route; the report then
-// says how late it attached).
+// monitor thread knows the game's own device (GameDevice(), from its renderer), that one (the late route; the report then says
+// how late it attached).
 //
 // The report (memory_monitor.cpp's DRED part calls GpuMemoryRecordReport with the page-fault VA, so it goes wherever the
 // [gpucrash] report goes: the log, and OblivionPerfFix-crash.txt through CrashReport): every recorded range that ever held
@@ -632,7 +632,7 @@ int TopInterface(ID3D12Device* device, void** vt)
 const char* RouteName(int r)
 {
     return r == 1 ? "attached through the exe's D3D12CreateDevice import" : r == 2 ? "attached through GetProcAddress(\"D3D12CreateDevice\")"
-         : r == 3 ? "attached late (the game's adapter, monitor thread)" : r == 4 ? "attached by the self-test" : "not attached";
+         : r == 3 ? "attached late (the game's own device, monitor thread)" : r == 4 ? "attached by the self-test" : "not attached";
 }
 
 // patches a device's vtable (once per vtable)
@@ -1238,7 +1238,7 @@ bool InstallGpuMemoryRecord(const wchar_t* iniPath)
     Log("[gpumem] GpuMemoryRecord on: %s; table of %u entries (%.1f MB), the first %u kept for the session",
         routes == 2 ? "both device-creation routes set (the d3d12.dll import #101 and GetProcAddress)"
         : routes   ? "one device-creation route set"
-                   : "no device-creation route found: it attaches late (the game's adapter)",
+                   : "no device-creation route found: it attaches late (the game's own device)",
         kEntries, static_cast<double>(kTableBytes) / 1048576.0, kEarly);
     (void)iniPath;
     return true;
@@ -1251,17 +1251,7 @@ void GpuMemoryRecordTick()
     if (ticks % 30 == 1) SnapshotSystem();
     if (!g_installed) return;
     if (!g_attached.load(std::memory_order_acquire) && ticks % 5 == 0) {
-        if (IDXGIAdapter3* adapter = GameAdapter()) {
-            HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
-            auto create = d3d12 ? reinterpret_cast<PFN_D3D12_CREATE_DEVICE>(GetProcAddress(d3d12, "D3D12CreateDevice")) : nullptr;
-            ID3D12Device* d = nullptr;
-            if (create && SUCCEEDED(create(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d))) && d) {
-                const ULONG refs = d->AddRef();
-                d->Release();
-                if (refs > 2) Attach(d, 3);  // the game's device (else a new one: not used)
-                d->Release();
-            }
-        }
+        if (ID3D12Device* const d = GameDevice()) Attach(d, 3);  // the game's own, from its renderer: none is made
     }
     if (ticks % 60 == 0) {
         static uint64_t lastTicks = 0, lastCalls = 0, lastMade = 0, lastFreed = 0, lastPlaced = 0;

@@ -135,6 +135,10 @@ static void MapSpreadRun(const GameModule& game)
     if (countfail) printf("    map marker count: steps %X failed\n", countfail);
     Check(countfail == 0, "map marker count: known and enabled markers of the map's world and its cities; interiors show the main world; the title "
                           "screen, an endless list and a bad pointer give no number or no fault");
+    const int partsfail = MapShownPartsTestLogic();
+    if (partsfail) printf("    MapShownListParts: first failed check: number %d\n", partsfail);
+    Check(partsfail == 0, "MapShownListParts: markers of the map on screen that are not ready come in parts, nearest first and each once; readers, the "
+                          "cursor, a clear, a size pass, a closed map and the key switched off are each handled");
     const int coldfail = MapColdTestLogic();
     Check(coldfail == 0, "mapcold (S-051): MapIconAhead makes / compares / hands out / lets go its spares, MapHiddenListLater sets aside and "
                       "builds the hidden map's list in time, MapPlayerTurnReuse keeps the icons when only the player turned");

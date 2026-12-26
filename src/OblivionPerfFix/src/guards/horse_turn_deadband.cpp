@@ -119,7 +119,6 @@ struct State {
     bool installed = false;
     std::atomic<int> bandDeg{0};
     std::atomic<const uint8_t*> pool{nullptr};
-    int poolTries = 0;
     // the gamepad gate: the CommonInputSubsystem object (the monitor thread finds and re-checks it)
     uint8_t* objArray = nullptr;
     std::atomic<const uint8_t*> input{nullptr};
@@ -596,15 +595,7 @@ void HorseTurnDeadBandTick()
 {
     if (!s.installed) return;
     const bool want = s.bandDeg.load() > 0;
-    if (want && !s.pool.load() && s.poolTries < 120) {
-        ++s.poolTries;
-        if (const uint8_t* p = FindFNamePool(Game())) {
-            s.pool.store(p, std::memory_order_release);
-            Log("[horseturn] the name pool found: the player's horse is told from its controller's class");
-        } else if (s.poolTries == 120) {
-            Log("[horseturn] the name pool not found: the horse keeps the game's turning");
-        }
-    }
+    if (want && TakeGameNames(s.pool)) Log("[horseturn] the name pool found: the player's horse is told from its controller's class");
     const uint8_t* const pool = s.pool.load();
     if (!want || !pool) return;
     if (!s.objArray) {
@@ -645,6 +636,13 @@ void LogHorseTurnDeadBandStats()
         "band short, %llu full steps with the stick's direction not known (the game's value)",
         static_cast<unsigned long long>(c), static_cast<unsigned long long>(s.notPad.load()), static_cast<unsigned long long>(h),
         static_cast<unsigned long long>(s.partial.load()), static_cast<unsigned long long>(s.unknown.load()));
+}
+
+bool HorseTurnTestTick()  // self-test: true = one round without the name table has taken it
+{
+    const uint8_t* const kept = s.pool.exchange(nullptr);
+    HorseTurnDeadBandTick();
+    return s.pool.exchange(kept) != nullptr;
 }
 
 bool HorseTurnInstalledInfo(void*** slot, void** hook)

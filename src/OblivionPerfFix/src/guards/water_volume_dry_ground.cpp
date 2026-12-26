@@ -743,13 +743,16 @@ void SetWaterVolumeDryGroundBandBody(bool needNoBody)
         Log("[drywater] sea-level band: %s", needNoBody ? "only where no water body is around" : "also beside water bodies");
 }
 
-// Monitor thread, about once a second: finds the FName pool (once), logs the counts when they have grown by a tenth or more.
+// Monitor thread, every second: the game's name table, once it is there. Until then the hooks pass the game's answers on.
+void WaterVolumeDryGroundNames()
+{
+    if (g.numSlots) TakeGameNames(g_pool);
+}
+
+// Monitor thread, stats interval: logs the counts when they have grown by a tenth or more.
 void WaterVolumeDryGroundTick()
 {
     if (!g.numSlots) return;
-    if (!g_pool.load(std::memory_order_acquire)) {
-        if (const uint8_t* p = FindFNamePool(Game())) g_pool.store(p, std::memory_order_release);
-    }
     constexpr bool kEveryChange = false;
     const uint64_t n = g_dry.load(std::memory_order_relaxed);
     if (n != g_dryLogged && (kEveryChange || !(g_dryLogged && n < g_dryLogged + g_dryLogged / 10 + 600))) {
@@ -792,6 +795,14 @@ bool WaterVolumeDryGroundState(WaterVolumeDryGroundInfo* out, uint64_t* dry, uin
     if (dry) *dry = g_dry.load();
     if (dryLow) *dryLow = g_dryLow.load();
     return true;
+}
+
+// Self-test only: the round starts without the name table; true = one round has taken it.
+bool WaterVolumeDryGroundTestTick()
+{
+    const uint8_t* const kept = g_pool.exchange(nullptr);
+    WaterVolumeDryGroundNames();
+    return g_pool.exchange(kept) != nullptr;
 }
 
 // Self-test only: the hook with a fake game function, weak getter and name pool; nullptr restores nothing (tests end there).

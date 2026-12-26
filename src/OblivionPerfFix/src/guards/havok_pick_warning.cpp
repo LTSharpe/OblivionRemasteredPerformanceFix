@@ -102,7 +102,8 @@ uint64_t Hook(const char* boxText, const char* boxCaption, uint64_t a3)
 
 // True if `slot` is the exe's import-table entry for user32's MessageBoxA: the import directory names it (that holds for a
 // mapped copy too, where the imports are not resolved), and the value is either still the file's (the RVA of the name
-// entry: the self-test's mapped copy, or a slot the loader has not filled in yet) or the function user32 exports.
+// entry: the self-test's mapped copy, or a slot the loader has not filled in yet) or the function user32 exports, directly or
+// behind CrashReport's wrapper (message_box_record.cpp redirects this import too, and installs first).
 bool ImportIsMessageBoxA(const GameModule& game, const uint8_t* slot)
 {
     if (slot < game.base || slot + sizeof(void*) > game.base + game.sizeOfImage) return false;
@@ -135,7 +136,8 @@ bool ImportIsMessageBoxA(const GameModule& game, const uint8_t* slot)
     const uint64_t value = *reinterpret_cast<const uint64_t*>(slot);
     if (value == nameRva) return true;
     const HMODULE user32 = GetModuleHandleW(L"user32.dll");
-    return user32 && value == reinterpret_cast<uint64_t>(GetProcAddress(user32, "MessageBoxA"));
+    return user32 && MessageBoxRecordBehind(reinterpret_cast<const void*>(value)) ==
+                         reinterpret_cast<const void*>(GetProcAddress(user32, "MessageBoxA"));
 }
 
 bool StartsWith(const GameModule& game, const uint8_t* s, const char* prefix)

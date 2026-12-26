@@ -4,6 +4,9 @@
 // changed answer), then the real functions on this PC (same answer kept, and how long each costs), and whether a successful
 // SetupDiGetClassDevsExW clears a stale "no more items" last error (the stock EDID loop's precondition).
 #pragma once
+#include <initguid.h>  // defines the names of the next header here
+#include <devguid.h>   // GUID_DEVCLASS_MONITOR
+#undef INITGUID
 
 #include <cfgmgr32.h>
 #include <setupapi.h>
@@ -279,10 +282,9 @@ inline void Run()
         using DestroyFn = BOOL(WINAPI*)(void*);
         const auto cd = reinterpret_cast<ClassDevsFn>(GetProcAddress(setup, "SetupDiGetClassDevsExW"));
         const auto ds = reinterpret_cast<DestroyFn>(GetProcAddress(setup, "SetupDiDestroyDeviceInfoList"));
-        static const GUID kMonitorClass = {0x4d36e96e, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
         if (cd && ds) {
             SetLastError(ERROR_NO_MORE_ITEMS);
-            void* const di = cd(&kMonitorClass, nullptr, nullptr, 0x2 /* DIGCF_PRESENT */, nullptr, nullptr, nullptr);
+            void* const di = cd(&GUID_DEVCLASS_MONITOR, nullptr, nullptr, 0x2 /* DIGCF_PRESENT */, nullptr, nullptr, nullptr);
             const DWORD after = GetLastError();
             if (di && di != INVALID_HANDLE_VALUE) ds(di);
             printf("    SetupDiGetClassDevsExW success with a stale ERROR_NO_MORE_ITEMS before: last error after = %lu\n", after);

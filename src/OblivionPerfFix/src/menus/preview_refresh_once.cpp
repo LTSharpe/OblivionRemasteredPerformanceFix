@@ -20,7 +20,7 @@
 // Evidence: findings "mapzero2" (e) and "mapplay" (the 12 clothing Blueprints' OnAttachedToPhenotype, the native refresh).
 //
 // The hook: the virtual call in RefreshAppearance's exec thunk (Blueprint calls only; the game's own native refreshes do not pass
-// it). (1) is held; a further refresh of the same character with the same flags replaces the held one; (3) runs in place and the
+// it), taken over by menu_figure.cpp, which hands each call to this file's rule first. (1) is held; a further refresh of the same character with the same flags replaces the held one; (3) runs in place and the
 // held one is dropped. Anything else runs the held one first: another character, other flags, the end of the activation.
 //
 // Held only when (3) is certain to follow: inside the activation, called from EnableInventoryCamera under DisplayPlayerPreview,
@@ -56,12 +56,6 @@ uint64_t NpcPacingNowUs();  // npc_pacing.cpp
 
 namespace {
 
-// the exec thunk: rbx = Stack, rdi = this; the flags byte read from the script, then mov rcx,rdi; mov rax,[rdi]; call [rax+slot]
-constexpr char kExec[] =
-    "48 89 5C 24 10 57 48 83 EC 20 48 8B DA C6 44 24 30 00 48 8B F9 E8 ?? ?? ?? ?? 48 83 7B 20 00 48 8B CB 74 10 48 8B 53 18 "
-    "4C 8D 44 24 30 E8 ?? ?? ?? ?? EB 1C 4C 8B 83 88 00 00 00 48 8D 54 24 30 49 8B 40 18 48 89 83 88 00 00 00 E8 ?? ?? ?? ?? "
-    "48 8B 43 20 33 C9 0F B6 54 24 30 48 85 C0 0F 95 C1 48 03 C8 48 89 4B 20 48 8B CF 48 8B 07 FF 90 ?? ?? 00 00 48 8B 5C 24 38";
-constexpr size_t kExecCall = 0x6E;
 // the menu shell's NativeOnActivated: calls its parent's, then looks the player controller up twice
 constexpr char kActivated[] =
     "40 53 48 83 EC 20 48 8B D9 E8 ?? ?? ?? ?? 48 8B 03 48 8B CB FF 90 88 01 00 00 48 85 C0 0F 84 ?? ?? 00 00 48 8B 03 48 8B CB "
@@ -93,7 +87,7 @@ struct NameId {
     bool operator==(const NameId& o) const { return index == o.index && number == o.number; }
 };
 using FNameFn = NameId* (*)(NameId* out, const wchar_t* name, int findType);
-using RefreshFn = void (*)(void* self, uint8_t flags);
+using RefreshFn = void (*)(void* self, uint8_t flags);  // self-test's
 using ActivatedFn = void (*)(void* shell);
 using OwnerFn = uint8_t* (*)();
 using ServiceFn = uint8_t* (*)(uint8_t* owner);
@@ -110,7 +104,7 @@ constexpr FnId kFns[kNumFns] = {
 struct State {
     bool installed = false, searched = false;
     RefreshFn (*pick)(void* self) = nullptr;  // self-test: the fake refresh; else the object's vtable
-    uint32_t slot = 0, effect = 0;
+    uint32_t effect = 0;
     ActivatedFn activated = nullptr;
     FNameFn fname = nullptr;
     NameId fn[kNumFns], nPlayer;
@@ -209,7 +203,7 @@ bool EffectRuns(const void* self)
 void Refresh(void* self, uint8_t flags)
 {
     if (g.pick) return g.pick(self)(self, flags);
-    (*reinterpret_cast<RefreshFn**>(self))[g.slot / 8](self, flags);
+    RunFigureRefresh(self, flags);  // menu_figure.cpp: MenuFigureKeepCloth, the cloth window, the character's own function
 }
 void Flush()
 {
@@ -285,6 +279,24 @@ int ItemMode(const uint8_t* self)
     uint8_t v = 0;
     return g.itemOff >= 0 && Rd(self + g.itemOff, &v) ? (v & g.itemMask) != 0 : -1;
 }
+// A refresh moved later rewrites the hidden state of the worn shield's actor. The figure's script writes that state without a refresh after it (OnItemDisplayed >
+// ChangeEquippedShieldVisibility, the last of the four), so a waiting refresh must have run before: it does when a weapon, quiver or torch is worn
+// too, whose part of the same script asks for a refresh first. True: no shield, or one of those.
+bool ShieldSafe(const uint8_t* self)
+{
+    static NameId names[4];
+    static constexpr const wchar_t* kNames[4] = {L"NewEquippedShield", L"NewEquippedWeapon", L"NewEquippedQuiver", L"NewEquippedTorch"};
+    bool other = false;
+    for (int i = 0; i < 4; ++i) {
+        if (!names[i].index && g.fname) g.fname(&names[i], kNames[i], 0);
+        int32_t off = 0, index = -1, serial = 0;
+        void* actor = nullptr;
+        if (!PropOf(Ptr(self, kObjClass), names[i], &off) || !Rd(self + off, &actor)) return false;
+        if (i == 0 && !actor) return true;
+        other = other || (i && actor && WeakOf(actor, &index, &serial));
+    }
+    return other;
+}
 // the waiting refresh now (at the frame's end, or before anything that could tell); its time in us
 uint64_t RunLater(bool early)
 {
@@ -318,9 +330,10 @@ bool HoldLater(void* self, uint8_t flags, const uint8_t* show)
     return true;
 }
 
-// in place of the thunk's virtual call (stack = the calling script's FFrame)
-void RefreshHook(void* self, uint8_t flags, const uint8_t* stack)
+// in place of the thunk's virtual call (stack = the calling script's FFrame; the call itself is menu_figure.cpp's)
+void RefreshHook(void* self, uint32_t flagBits, const uint8_t* stack)
 {
+    const uint8_t flags = static_cast<uint8_t>(flagBits);
     if (!NpcPacingOnGameThread()) return Refresh(self, flags);
     if (g.later) RunLater(true);  // MenuPreviewRefreshLater: the game's order
     if (g.depth != 1) return Refresh(self, flags);
@@ -377,36 +390,12 @@ bool Fail(const char* why)
     return false;
 }
 
-// The code slot of a native table entry {const char* name, function} whose function matches the pattern (exactly one).
-uint8_t* NativeFn(const GameModule& game, const char* name, const Pattern& start)
-{
-    const size_t len = strlen(name) + 1;
-    uint8_t* found = nullptr;
-    for (uint8_t* p = game.rdata.begin + 1; p + len <= game.rdata.end; ++p) {
-        if (*p != static_cast<uint8_t>(name[0]) || p[-1] != 0 || memcmp(p, name, len) != 0) continue;
-        for (uint8_t* s = game.rdata.begin; s + 16 <= game.rdata.end; s += 8) {
-            uint8_t* v[2];
-            memcpy(v, s, 16);
-            if (v[0] != p || !game.text.Contains(v[1]) || !MatchesAt(v[1], start)) continue;
-            if (found && found != v[1]) return nullptr;
-            found = v[1];
-        }
-    }
-    return found;
-}
-
 }  // namespace
 
 // The sites by pattern (nothing patched). nullptr = found; else what is missing.
 const char* PreviewRefreshOnceFind(const GameModule& game, PreviewRefreshOnceSites* out)
 {
-    uint8_t* const exec = NativeFn(game, "RefreshAppearance", ParsePattern(kExec));
-    if (!exec) return "RefreshAppearance's native function";
-    out->call = exec + kExecCall;
-    uint32_t slot = 0;
-    memcpy(&slot, out->call + 2, 4);
-    if (out->call[0] != 0xFF || out->call[1] != 0x90 || slot < 0x400 || slot > 0x2000 || (slot & 7)) return "RefreshAppearance's virtual call";
-    out->slot = slot;
+    if (const char* why = FigureRefreshFind(game, &out->call, &out->slot)) return why;
     const auto hits = FindAll(game.text, ParsePattern(kActivated));
     if (hits.size() != 1) return "the menu shell's activation";
     out->activated = hits[0];
@@ -433,15 +422,6 @@ bool PreviewRefreshLaterFind(const GameModule& game, uint8_t** owner, uint8_t** 
     return game.text.Contains(*owner) && game.text.Contains(*service);
 }
 
-// The thunk's call site: call stub; nop. The stub hands the script frame (rbx in the thunk) over as the third argument.
-size_t PreviewRefreshOnceStub(uint8_t* stub, void* hook)
-{
-    const uint8_t code[9] = {0x49, 0x89, 0xD8, 0xFF, 0x25, 0, 0, 0, 0};  // mov r8, rbx; jmp [rip+0]
-    memcpy(stub, code, sizeof code);
-    memcpy(stub + sizeof code, &hook, 8);
-    return sizeof code + 8;
-}
-
 bool InstallPreviewRefreshOnce(bool beforeGameCode, bool pacingHooked)
 {
     if (g.installed) return true;
@@ -457,17 +437,7 @@ bool InstallPreviewRefreshOnce(bool beforeGameCode, bool pacingHooked)
     }
     g.fname = reinterpret_cast<FNameFn>(FindFNameCtor());
     if (!g.fname) return Fail("FName's constructor not found");
-    uint8_t* const stub = AllocNearGame(32);
-    if (!stub) return Fail("no free memory near the game's code");
-    PreviewRefreshOnceStub(stub, reinterpret_cast<void*>(&RefreshHook));
-    const int64_t rel = stub - (s.call + 5);
-    DWORD old;
-    if (rel != static_cast<int32_t>(rel) || !VirtualProtect(stub, 32, PAGE_EXECUTE_READ, &old)) {
-        FreeOwnCode(stub);
-        return Fail("the stub is out of reach");
-    }
-    FlushInstructionCache(GetCurrentProcess(), stub, 32);
-    g.slot = s.slot;
+    if (!InstallFigureRefreshSite(beforeGameCode, "MenuPreviewRefreshOnce")) return Fail("the refresh call");
     g.effect = s.effect;
     g.objArray = FindObjectArrayFromDtor();  // MenuPreviewRefreshLater: without it nothing waits
     uint8_t *owner = nullptr, *service = nullptr;
@@ -475,19 +445,9 @@ bool InstallPreviewRefreshOnce(bool beforeGameCode, bool pacingHooked)
         g.owner = reinterpret_cast<OwnerFn>(owner), g.service = reinterpret_cast<ServiceFn>(service);
     else Log("[prevonce] the menus' picture request not found by its byte pattern: MenuPreviewRefreshLater moves nothing");
     g.activated = reinterpret_cast<ActivatedFn>(s.activated);
-    uint8_t bytes[6] = {0xE8, 0, 0, 0, 0, 0x90}, was[6];
-    const int32_t r32 = static_cast<int32_t>(rel);
-    memcpy(bytes + 1, &r32, 4);
-    memcpy(was, s.call, 6);
-    if (!WriteCode(s.call, std::span<const uint8_t>(bytes, 6))) {
-        FreeOwnCode(stub);
-        return Fail("could not patch the call");
-    }
-    if (!WritePointer(s.activatedSlot, reinterpret_cast<void*>(&ActivatedHook))) {
-        WriteCode(s.call, std::span<const uint8_t>(was, 6));
-        FreeOwnCode(stub);
-        return Fail("could not write the activation's slot");
-    }
+    // (the call taken over stays so if this fails: without this key's rule it runs the refresh as it is)
+    if (!WritePointer(s.activatedSlot, reinterpret_cast<void*>(&ActivatedHook))) return Fail("could not write the activation's slot");
+    SetFigureRefreshOuter(&RefreshHook);
     g.installed = true;
     Log("[prevonce] installed: RefreshAppearance's refresh call exe+0x%llX (vtable +0x%X), the menu shell's activation exe+0x%llX, the character's running effect +0x%X",
         static_cast<unsigned long long>(s.call - game.base), s.slot, static_cast<unsigned long long>(s.activated - game.base), s.effect);
@@ -510,6 +470,25 @@ void SetPreviewRefreshLater(int mode)
     if (!g.installed || g_laterMode.exchange(mode) == mode) return;
     Log("[prevonce] MenuPreviewRefreshLater=%d: %s", mode,
         mode ? "a menu character the opened page does not show is refreshed at the end of that frame" : "the menu character's last refresh where the game has it");
+}
+
+// TabPageAhead (menu_figure.cpp): the menu's figure as a page shows it
+int PreviewRefreshShown(const void* self)
+{
+    if (!NamesReady() || !Is(Ptr(self, kObjClass), g.nPlayer)) return -1;
+    return ItemMode(static_cast<const uint8_t*>(self)) == 0;
+}
+bool PreviewRefreshPageShow(void* self, const uint8_t* stack)
+{
+    if (g.depth || g.held || g.later || PreviewRefreshShown(self) != 1) return false;
+    const uint8_t* const show = Above(stack, kShow);
+    return show && Above(show, kDisplay) && BoxStock(Ptr(show, kFrameObject)) && ShieldSafe(static_cast<const uint8_t*>(self));
+}
+bool PreviewRefreshShieldSafe(const void* self) { return ShieldSafe(static_cast<const uint8_t*>(self)); }
+void PreviewRefreshNamesFrom(void* fname)
+{
+    if (!g.fname) g.fname = reinterpret_cast<FNameFn>(fname);
+    if (!g.objArray) g.objArray = FindObjectArrayFromDtor();
 }
 
 // GT, the engine tick's end (NpcCreationPacing's cap hook: the frame is handed to the renderer), and as a fallback the next frame's first pairing run;

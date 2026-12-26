@@ -9,6 +9,792 @@ Downloads, checksums and build attestations: https://github.com/LTSharpe/Oblivio
 Bug fixes say whose bug it was: **game bug** = also happens without OblivionPerfFix (in the game, its engine or a
 driver library); **our bug** = caused by an earlier version of OblivionPerfFix.
 
+## 2.1.0
+2026-12-26. For Oblivion Remastered, Steam build 19115871 (also Xbox / PC Game Pass; a few fixes switch themselves off there).
+
+**In short:** 2.0.2 could crash at start-up when the game itself begins late, for example through `obse64_loader.exe` on a
+slow disk; that was my bug and is fixed (#128, thanks to MikalaiKryvusha). Water: the dark copy of your bow in a lake with
+hazy hills is much weaker, and with hardware ray tracing trees keep their leaves in ray traced water and clouds take the
+sun off what you see in it. These three are on. Having the whole reflection ray traced (`WaterReflectionRayTraced`) is a
+setting and off: it removes nearly all of the dark traces, but changes the look and costs the graphics card about 1 to
+2.5 ms per rendered frame in views with water. With it, the bigger trees, rocks and buildings up to about 1 km away are
+in the water too. As trees have their leaves back for ray tracing, some dense forests get 6 to 8 % darker. Also new:
+less work for the graphics card for the same picture (or the same a few frames later), shorter stops when you open and
+close the menu, the settings and chests, a shorter stop after long loading screens, and fixes for bugs of the game,
+most of them found and fixed by luisAzcuaga.
+With Chameleon on, the bow, quiver and arrows no longer stay visible after a fast travel (#107, a fix by luisAzcuaga, pull
+request #127), and I repaired two mistakes of my own there since 2.0.1.
+Also on: the right brightness after you close the player menu (`MenuCloseExposureFix`, after an idea by luisAzcuaga; not
+tried with DLSS, XeSS, HDR, conversations or trading). I have played with it with FSR upscaling and AMD's frame
+generation on, but did not measure the brightness there.
+Also on: a loading screen whose icon keeps turning during most of the loading (`LoadingScreenKeepsMoving`), tested on one
+PC with an AMD card only. It stays out while NVIDIA Smooth Motion's library (`NvPresent64.dll`) is loaded. It cannot see
+AMD Fluid Motion Frames or Lossless Scaling, and I have not tried them: set `LoadingScreenKeepsMoving=0` if you use one,
+or if loading screens flicker, hang or take longer.
+Most numbers below come from one PC (RX 9070 XT, 4K); other PCs can differ. Each entry names its key and says whether it
+is on.
+Two gaps stay open: a sneak shot with a bow can still count 1x at the start of a session, and after loading a save made on
+horseback the camera can still stay too close to the horse.
+
+**Thank you** to everyone whose work is in 2.1.0. Code: luisAzcuaga (13 pull requests: #79, #91, #93, #95, #97, #102, #104,
+#106, #109, #113, #114, #117, #127), BindiJr (#120, #121, #122) and MikalaiKryvusha (#129). Findings and reports that led to
+fixes: luisAzcuaga, BindiJr (#124), MikalaiKryvusha (#125, #128), viktor2097 (kernel0010 on Nexus), nantr0nic (#89),
+CraigularB (#118), Mofkos (#119) and avimmer (#126). Each entry below says who did what.
+
+What the water settings do, from left to right: the game without the mod, 2.1.0 as installed, and 2.1.0 with the optional
+`WaterReflectionRayTraced=1`. Same places, time of day and weather, one PC, hardware ray tracing on; the clouds can differ a little.
+
+![Lake and bridge reflections in three columns: stock game, mod 2.1 as installed, mod 2.1 with WaterReflectionRayTraced=1](https://raw.githubusercontent.com/LTSharpe/OblivionRemasteredPerformanceFix/v2.1.0/docs/images/water-2.1.0.jpg)
+
+### Still open in 2.1.0
+- **A sneak shot with a bow can still count 1x at the start of a session** (`BowSneakAttackFix`, on by default). The 1x is a
+  **game bug**, but this gap is in my fix: it learns your multiplier from the first arrow hit the new engine reports after
+  each start of the game, and until then an arrow the old engine reports keeps its 1x. If both engines report that arrow,
+  my fix keeps the 1x hit and leaves out the right one that follows, so this one shot does less damage than without the
+  mod. `BowSneakAttackFix=0` switches the fix off; the game's 1x hits and double hits are then back.
+- **After loading a save made on horseback, the camera can still stay too close to the horse** (`WeaponCameraStateFix`, on by
+  default; **game bug**). My fix acts only while your character's weapon counts as put away. I have seen the view stay too
+  close once more with the fix on: it did nothing, and I do not know yet which state the camera was in. Getting off the horse
+  and on again brought it right. `WeaponCameraStateFix=0` switches the fix off.
+
+### If something got worse
+Put these lines into `OblivionPerfFixCustom.ini`, next to `OblivionPerfFix.ini`, and start the game again. They switch off
+everything 2.1.0 switched on, except two fixes for crashes of the game (`NoMonitorCrashFix`, `CrimeBlockOverflowFix`). If that helps, take lines out
+again until you find the one it was, and please tell me which.
+
+```ini
+; Everything 2.1.0 switched on, off again (except the crash guards)
+[Fixes]
+LandscapeRtRefitSkip=0
+DeepWaterBedSkip=0
+FgCopySkip=0
+NaniteReadbackTrim=0
+RtDeadInstanceTrim=0
+LightShaftZeroSkip=0
+LoadPeakHandBackInScreen=0
+SettingsPagesSpread=0
+SlateCloseFast=0
+OldRowsSlim=0
+PauseOpenPageFirst=0
+CharPageAhead=0
+TabPageAhead=0
+SaveInflateParallel=0
+QuestMenuGamepadAFix=0
+HudWeaponIconFix=0
+QualityCustomFix=0
+WaterReflectionFogFix=0
+RayTracedLeavesFix=0
+RayHitCloudShade=0
+ActiveEffectShaderAfterLoadFix=0
+ListRowStaleHighlightFix=0
+InventoryEffectsBoxFix=0
+GamepadListHoverFix=0
+BowZoomReturnFix=0
+GhostRemainsFix=0
+DialogueWeaponShadowFix=0
+SwitchLookApplyFix=0
+WaterFarTrees=0
+RayHitSunReach=0
+MenuCloseExposureFix=0
+LoadingScreenKeepsMoving=0
+```
+
+I have not tried the menu settings (`PauseOpenPageFirst`, `CharPageAhead`, `TabPageAhead`, `SettingsPagesSpread`,
+`SlateCloseFast`, `OldRowsSlim`) together with UI mods. They check for the game's own menu and are meant to leave a mod's pages alone; if a
+menu misbehaves with a UI mod, set these six to 0 first.
+
+### Game bug fixes
+- **No crash at start-up when Windows lists no monitor** (`NoMonitorCrashFix`, on by default; **game bug**, also without
+  the mod, #124, found and reported by BindiJr, who traced it to the exact instruction, thank you). When the game started
+  in a window while Windows listed no monitor, for example with the display asleep or switched off, it crashed during its
+  start: it reads the entry of the monitor the window is on to fit the window, without checking that there is one. The
+  Graphics page's resolution list made the same read in windowed mode. Both reads now check first (the first one was tried
+  in the game with the monitor list made empty; the second only in the mod's self-test, not in the game); with no monitor
+  listed the window keeps its size and the windowed resolutions go up to the primary display's size. While the window's
+  monitor is in the list, the game's own instructions run unchanged. Installed when the game starts, then live.
+- **A much weaker dark copy of your bow in a lake's reflection** (`WaterReflectionFogFix`, on by default; **game
+  bug**, also without the mod, #123). On a lake with hazy hills behind it, the water showed a dark band next to the
+  bow in first person and a dark, leafy smear beside a tree on the shore. Where something near you hides the hills'
+  reflection from the game, it works that part out with ray tracing, and that picture had no distance haze. Now it
+  has. Measured at Lake Rumare (4K, FSR Performance), the dark band beside the bow is nearly gone: about 50 % darker
+  than the water beside it before, 5 to 17 % now; in fog 19 % before, nothing now. The bow string's thin line and most
+  of a tree's trace stay. Water near the shore that reflects hills above your picture gets the haze too. Only water
+  changes, and only outdoors: in caves, sewers and houses it stays as the game makes it. No frame time difference I
+  could measure. The idea of haze on reflection rays is Epic's (Unreal Engine's development version of October 2025,
+  after 5.7). `WaterReflectionFogFix=0`: as before. Installed when the game starts, then live. What is left of the
+  traces goes with `WaterReflectionRayTraced`, off by default, an **optional tweak**; it needs
+  `WaterReflectionFogFix=1` when the game starts, and hardware ray tracing. With it the water's whole reflection comes
+  from ray tracing instead of from your picture and ray tracing mixed. Hardly any trace is left, but the look of water
+  changes a little. Its haze starts some way behind the water: after 0.4 of the distance the game's near mist reaches
+  (40 m, less in fog weather), a middle value I chose by comparing pictures. In my test at one lake in the morning
+  mirrored trees had 94 % of the light they should have (81 % with the whole distance left out), under clouds 106 %
+  (101 %); a bridge and a swamp pond came nearer to right too, a river did not. A dark pond under trees can come out paler than it should,
+  and a test at places drawn by lot gave no answer yet (too few of them could be judged). Some trees are mirrored without their
+  leaves unless `RayTracedLeavesFix` (next entry) is on, and small things more than about 300 m away from you are
+  missing in the water (the game's ray tracing knows only the bare land out there; `WaterFarTrees`, below, puts the
+  bigger trees, rocks and buildings back, up to about 1 km away). It cost about 1 to 2.5 ms of graphics card time per
+  rendered frame in standing views with water, the far trees included (one PC: RX 9070 XT, 4K; with frame generation
+  on, half of that per shown frame). Tested at four lakes, a river and the Waterfront with hardware ray tracing at
+  High, not at its other levels. Indoors the water stays the game's: ray tracing does not know the haze in there, and
+  the water would be too dark.
+- **Trees keep their leaves in ray traced water** (`RayTracedLeavesFix`, on by default; **game bug**, also without the
+  mod). For ray tracing the game uses a simplified copy of every tree, and on about two dozen kinds (sugar maples, pines,
+  birches, willows and others) most or all leaves were lost when these copies were made. Where water is ray traced, such
+  trees were mirrored as bare trunks. Now the copy gets leaves again while the tree is loaded, made from the coarse
+  version of the same tree that the game draws in the distance. There is no list of trees, so trees of mods with the same
+  fault can be repaired too (I tried none). The shape of the trees you see does not change, but their light does, with
+  every water setting: ray traced light no longer passes through these crowns, so dense forests of these trees get darker.
+  In a test in the game a pine forest was about 6 to 8 % darker as a whole, depending on the ray tracing lighting mode;
+  its shaded trees about 9 % on average, in some spots up to about 25 %. Only with hardware ray tracing; in water it shows
+  most with `WaterReflectionRayTraced=1`. In the same test there was no clear difference in graphics card time at four
+  places, where two starts of the game differ by up to about 0.25 ms per rendered frame anyway; an earlier test with five
+  kinds of trees gave 0.1 to 0.3 ms at Lake Rumare (RX 9070 XT, 4K, FSR Performance). Repairing such a tree takes 1 to 3
+  ms each time it loads; other meshes are let go early. The page format of Nanite is Epic's (Unreal Engine 5.3), and so is
+  the idea of shrinking groups of leaves to keep a crown's density (5.6). `RayTracedLeavesFix=0`: as before, nothing is
+  installed. A change needs a restart.
+- **Clouds take the sun off what you see in ray traced water** (`RayHitCloudShade`, on by default; **game bug**, also
+  without the mod, and in Unreal Engine itself). Under clouds the trees and hills in the water had sunlit leaves while the
+  real ones above them stood in the clouds' shadow: the shadow was never put on things that a ray hits. Now the sun there
+  is dimmed by what the clouds' own shadow map says about the land in front of you. It is one number for the whole
+  picture. Under broken clouds, as long as about a quarter of the land in front of you has sun, the reflection stays as in
+  the game; a mirrored tree in a small sunny gap can be too dark, and turning around can make reflections brighter or
+  darker within about a second. In my tests at one lake the mirrored trees lost their sunlit leaves on a cloudy evening,
+  as the real ones have none; under broken clouds the light on them was closer to the real trees (0.14 of the sun's light
+  too dark instead of 0.45 too bright), and two directions of view were at most a tenth of the sun's light apart. The
+  graphics card took about 0.15 ms more per frame, a small cost, from one test. In clear weather nothing changes, and
+  by design nothing changes indoors. It also counts for other ray traced reflections (armour, wet stone). Only with
+  hardware ray tracing at High or Ultra. The way of doing it, one factor on the sun's colour in the light list for
+  rays, is Epic's (Unreal Engine 5.6 does it for the air). `RayHitCloudShade=0`: as before. Set it before the game
+  starts, then live.
+- **Far trees, rocks and buildings in ray traced water** (`WaterFarTrees`, on by default; acts only with
+  `WaterReflectionRayTraced=1`). The game's ray tracing knows only the bare land beyond about 300 m from you, so ray traced
+  water showed a bare far shore. Now the bigger trees, rocks and buildings up to about 1 km from you are in the water
+  too, with the sun's shadow, and nothing is added to the world or your saves. Things smaller than about 5 m, measured
+  at their longest (a tree's height counts), are always left out. Where there are very many (more than about 12,000)
+  the limit rises, in my logs to between 6 and 20 m depending on the place, so smaller trees and rocks can still be
+  missing there. Needs a restart if you switch the water to ray traced while playing; with the game's own water at the
+  start nothing is installed. About 0.3 ms of graphics card time per rendered frame (one PC: RX 9070 XT, 4K, one
+  lake). Known: after a loading screen most are there at once, a few may still come in the first seconds; the trees
+  come back in portions over 5 to 10 seconds after ray tracing is switched off and on in play; and a dark arch can
+  show in the water around the Imperial City.
+- **Mirrored hills no longer glow at a low sun** (`RayHitSunReach`, on by default; acts only with
+  `WaterReflectionRayTraced=1`; **game bug**, seen in ray traced water). From a reflection the game looks only 1 km towards
+  the sun, so a hill farther away gave no shade. Now it looks up to 5 km in the morning and evening. No cost I could
+  measure. Manes, fur and thatched roofs may shade themselves a little more in a mirror; I have not been able to check that.
+  Installed as the setting above.
+
+- **The HUD's weapon slot shows your weapon after a load, not the fist** (`HudWeaponIconFix`, on by default; **game bug**,
+  also without the mod, #101, pull request #102 by luisAzcuaga, who found and fixed it and made the measurements below,
+  thank you). After loading a save with a weapon equipped, the weapon slot at the bottom right could show the fist until
+  the weapon was unequipped and equipped again. While a save loads the old engine takes the weapon off and puts it on
+  again and sends the HUD a message for each (the fist's icon, then the weapon's); the two handlers ran in the other order
+  (in their trace the weapon's about 30 ms after it was sent, the fist's about 1.3 s after it was sent), so the fist was
+  applied last. Now a message that is older than one the HUD already applied is dropped; every other message is applied as
+  the game does. Their measurement in Cheydinhal with a bow equipped, the icon read from the HUD after each quickload:
+  without the mod and with 2.0.1 the fist on 7 of 7 loads; with the fix the bow on 4 of 4, and the fist again on the one
+  load made with `HudWeaponIconFix=0` set live. My own test did not show the fist after a load (the bow every time, also
+  with the key at 0; in a second test four loads at key 0, with the bow sheathed and drawn), so these numbers are theirs.
+  Installed when the game starts, then live.
+
+- **A worn enchantment's or a spell's flash no longer stays on you after a load** (`ActiveEffectShaderAfterLoadFix`, on by
+  default; **game bug**, also without the mod, #105, pull request #106 by luisAzcuaga, who found and fixed it and made the
+  measurements below, thank you). With a ring of Fire Shield on, loading a save left the Fire Shield look on the body, on
+  the arms in first person and on the weapon until the ring was taken off and put on again (in play the ring only flashes
+  when it is put on). It is `EffectShaderAfterLoadFix`'s case for a shader that belongs to an active effect: the save
+  keeps the shader's elapsed time but not that its remove was sent, the load starts the look again, and the game's update
+  only ends it while the flash is still playing. Now a flash that had played out before the save is not started again
+  (their measurement: the overlay on 7 of 7 of the player's meshes after a load, 0 of 7 with the fix; my own test also saw
+  the overlay on the hand and the bow after a load without the fix and none with it; in a second test with pictures, a
+  ring worn for 14 s and a named save, the fire overlay was there 2 s and still partly 15 s after the load without the
+  fix, none with it, and putting the ring on again gave the normal flash). A flash saved while playing, a newly applied
+  effect and persistent looks (Chameleon) are the game's. Same hook as `EffectShaderAfterLoadFix`, installed when either
+  key is on, each switched live.
+
+- **The right brightness after a menu closes** (`MenuCloseExposureFix`, on by default; **game bug**, also without the
+  mod, #40, pull request #79 by luisAzcuaga, who found the cause and made the first fix, thank you). After you closed
+  the inventory, the map or another page of the player menu, the game view could be too dark or too bright and settle
+  over a second or more. The menu's background is a small scene of its own with its own light, and the engine, which
+  sets the picture's brightness the way eyes get used to light, went on from there when the view returned to the world.
+  The pull request told the engine to set the brightness anew at that moment. That was right on the dark road, but too
+  dark for most of a second in a chapel and too bright at first in a town at night. So now nothing is set anew: the
+  brightness setting the world had when the menu opened is kept and put back on the first frame after it. In two test
+  runs on one PC (the inventory, 3 closes with and 3 without in each place in each run): without the fix the exposure of
+  the menu's room stayed for the first frames of the world (chapel 0.29 instead of 0.16), and 0.4 s after the close the
+  view was 9 to 10 % too bright in a chapel (up to 23 % in single pictures), 20 % too dark on an open road at night (8 %
+  still after two seconds) and 7 to 9 % too dark in a town at night (about 3 % after two seconds); at 5 pictures a
+  second the chapel was 55 % too dark (one close in each run). With the fix it was on average within 2.4 % of the view
+  before the menu 0.4 s after the close and within 1.2 % from 0.5 s on. At noon it was the same with and without, and
+  the picture in the open menu was unchanged. Neither run met the limit I had set for the first pictures after the
+  menu's fade (in the second, one close in a town was up to 6.5 % off for 0.07 s). For a moment after a menu closes (a
+  few tenths of a second at most) the picture can still be grainy and a few percent too bright or too dark while the
+  game rebuilds its lighting; the game does that without the mod too. The waiting page does not use the menu's room, and
+  after a fast travel nothing is put back. A third run on the road at night tried more cases: no bright flash with a
+  torch lit inside the menu, no more than 10 % off at a 30 fps cap (1.4 s without the fix), little difference at the
+  map page and pause menu, and a quick close or reopen looked right with the fix in the one close that counted for
+  each (too few to count). It failed my limit for a menu opened while the picture was still adjusting: the picture
+  then goes on from where it was before the menu, and was more than 10 % off the settled view for 1.3 s with the fix
+  against 1.0 s without. Not tried: conversations, trading, chests, cutscenes, mods with a menu room of their own, a
+  light spell or night-eye switched on inside the menu, DLSS, XeSS and HDR. I have played with it with FSR
+  upscaling and AMD's frame generation on, but did not measure the brightness there. `MenuCloseExposureFix=0`: as before.
+  Installed when the game starts if on, then live.
+
+- **Persuasion: the line said when you leave the minigame ends by itself** (`PersuasionReturnLineFix`, off by default;
+  **game bug**, #94, pull request #95 by luisAzcuaga, who found and fixed it and made the measurements below, thank you):
+  after a round of the persuasion minigame, the character's line when you leave the persuasion screen ("Are you serious?",
+  "I like you" ...) stayed on screen with the "Skip" prompt until you pressed Skip, however long you waited; every other
+  line of a conversation ends by itself and gives the topic list back. The old engine's dialogue menu advances a line only
+  while its topic list is hidden; the routine that starts this line is the only one of four that does not hide it. It now
+  does what the other three do. In their measurement with one persuasion round and no input afterwards: the line was still
+  there after 29 s without the mod and after 40 s with 2.0.1; with the fix it ends with its voice (about 2 s on screen for
+  this short line, three rounds) and the topics are back. I only opened and closed the persuasion screen, without a round,
+  so I have not seen this fix at work myself; these numbers are theirs. That is why it stays off: tell me if you try it.
+  `PersuasionReturnLineFix=0`: as before. Installed when the game starts, then live.
+
+- **The inventory's small "Effects" box shows again after the inventory was closed with the pointer on an item**
+  (`InventoryEffectsBoxFix`, on by default; **game bug**, #90, pull request #91 by luisAzcuaga, who found and fixed it and
+  made the measurements below, thank you): with the item details hidden, pointing at a potion or an ingredient shows a
+  small "Effects" box. When the inventory was closed with the pointer on an item, the box did not appear the next time,
+  for any item, until the pointer left the list, the list was scrolled or the tab was changed. The game keeps a "the
+  pointer is on the list" flag from before, and setting it to the value it already has told the new menu nothing; now
+  entering the list always tells it. Their measurement with the real pointer, inventory closed on an item: box missing 12
+  of 12 times without the mod and 30 of 30 with 2.0.1; shown 12 of 12 with the fix, missing again 4 of 4 with the key
+  switched off in the same game. My own test read the box's flag in the game and agreed: not set without the fix, set with
+  it. `InventoryEffectsBoxFix=0`: as before. Live.
+
+- **First person: no shadows of your sheathed weapons after a conversation** (`DialogueWeaponShadowFix`, on by default;
+  **game bug**, #92, pull request #93 by luisAzcuaga, who found and fixed it and made the measurements below, thank you):
+  after talking to someone in first person, the shadows of the bow, the quiver with its arrows or a sword appeared on the
+  ground next to you, with no body between them (in first person the game draws no shadow of you), and stayed until you
+  went to third person and back. The game switches every weapon's shadow off when a conversation starts and on again when
+  it ends, also for the first-person weapons that had none. Now a conversation's end switches on only the shadows its
+  start switched off. Their measurement in first person with a bow and a quiver sheathed, one conversation: 8 of 8 weapon
+  meshes cast a shadow afterwards without the mod and with 2.0.1, 0 of 8 with the fix; started in third person, 8 of 8
+  cast one afterwards with the fix, as before. My own test, which called the game's start and end of the shadow switching
+  directly (no real conversation), found the same 8 meshes switched on without the fix and none with it.
+  `DialogueWeaponShadowFix=0`: as before. Installed when the game starts, then live.
+
+- **The bow's zoom eases back out after a finished zoom-in too** (`BowZoomReturnFix`, on by default; **game bug**, also
+  without the mod, #103, pull request #104 by luisAzcuaga, who found and fixed it and made the measurements below, thank
+  you). With a bow drawn, holding Block zooms in (Marksman 50 and up). Released while still zooming, the view eased back;
+  released after the zoom had settled, it jumped back in one frame. Once a camera transition has finished, the game's
+  camera update puts its current setting's field of view back to the normal value every frame, also when the target
+  setting has its own (the zoom) and the value is not shown; the transition back then starts from the normal value and has
+  nothing to blend. Now that store is left out in the case in which the game does not show it either, so the way back
+  starts from what is on screen (their measurement: 50 to 75 over 0.60 s, before: one frame). The zoom-in and its amount
+  are unchanged. The fix is in the camera, not in the bow: the close-ups of a conversation and of the persuasion minigame
+  use the same value, so the way out of them can ease where the game jumps (my own test showed this: at the end of a
+  first-person conversation the view went from about 86 to 75 degrees in one step with the fix off and over about 0.36 s
+  with it on, to the same end value. My own test of the bow zoom itself, with a bow drawn and Marksman 60, Block held for
+  3 s: the view went from 50 to 75 degrees in one frame at the release with the fix off and eased over about 0.6 s with it
+  on (twice); a hold of 0.8 s, released while still zooming, eased at both settings). Start-up install, then live.
+
+- **Quests menu with a gamepad: the A button works in both views** (`QuestMenuGamepadAFix`, on by default; **game bug**,
+  #96, pull request #97 by luisAzcuaga, who found and fixed it and made the measurements below, thank you):
+  in the Quests menu A is "Activate Quest" in the quest list and "Skip to Current Step" in a quest's page, but only one of
+  the two worked at a time, and which one changed from one visit of the menu to the next (Enter and F on the keyboard
+  always worked). The game adds the Quests menu's buttons with the same priority as the menus' common buttons, both lists
+  want A, and the engine gives it to whichever it reads first. Now the quest list adds its buttons after the common ones
+  (A activates) and a quest's page before them (A skips to the current step). Their measurement with a gamepad's buttons
+  fed through XInput: the player's key table after 5 visits of the list and 3 of a page had the right action every time, A
+  activated a quest in the list and skipped to the current step in a page; the menu's other buttons and the map, magic and
+  inventory pages are unchanged. My own test read the same key table in the game (one press of A in a quest's page skipped
+  to the current step with the fix, not without it) but did not try every way of reaching the page.
+  `QuestMenuGamepadAFix=0`: as before. Installed when the game starts, then live.
+
+- **With a gamepad, a menu list no longer jumps to the row under the hidden mouse cursor** (`GamepadListHoverFix`, on by
+  default; **game bug**, also with every fix of the mod switched off, #108, pull request #109 by luisAzcuaga, who found
+  and fixed it and made the measurements below, thank you). Seen in the Alchemy menu's ingredient Filters: going up to the
+  button above the list lit that button and the fifth row as well, and Down then went on from that row. The menus' lists
+  follow the mouse (the row under the cursor becomes the current one); with a gamepad the cursor is hidden and rests on
+  the centre of whatever has the focus, so a list that gets the focus as a whole took the row in its middle for one the
+  player pointed at. Now the list's hover handler leaves that move out while the gamepad is the input method in use (asked
+  the way the game's own buttons ask it). With mouse and keyboard the handler runs as before; stick and D-pad navigation
+  are the game's. My own test (a virtual gamepad, the Alchemy menu's Filters) showed the jump: going up to the button
+  above the list lit the button and the fifth row with the fix off, and Down stayed on that row; with it on only the
+  button was lit and Down went to the first row, then the second. Start-up install, then live.
+
+- **A list no longer shows leftover lit rows when it is opened again** (`ListRowStaleHighlightFix`, on by default; **game
+  bug**, in the list widgets of the engine, Unreal, also with every fix of the mod switched off, #112, pull request #113
+  by luisAzcuaga, who found and fixed it and made the measurements below, thank you). Seen with a gamepad in the Alchemy
+  menu's ingredient Filters: close the panel on a row further down, open it again, and besides the first row other rows
+  were lit, each until the selection had passed over it. A list reuses the widgets that draw its rows; when it is emptied,
+  the engine puts the current row's widget away without telling it that it no longer is the current row, so it kept its
+  highlight for whichever entry it drew next. Now a row that is put away while it is the current one gets that message
+  first (the engine's own, the one it gets when you move off it). This happens whenever a list puts its rows away: when it
+  is closed or opened again, and also each time the inventory refreshes its list (equip, drop, take); the current row is
+  lit again right after (in my test one row was lit after equipping and dropping). Other rows are put away as before.
+  My own test (a virtual gamepad, the Alchemy menu's Filters opened, Down four times, closed and opened again) showed
+  the leftover rows: two lit rows with the fix off, one with it on. Start-up install, then live.
+
+- **A dead ghost's puddle is where its remains are** (`GhostRemainsFix`, on by default; **game bug**, also without the
+  mod, #116, pull request #117 by luisAzcuaga, thank you). After a ghost died from a hit that pushed it (an arrow, say),
+  its green ectoplasm puddle was drawn about a metre beside the rising mist, and the "Search" prompt was at the mist:
+  aiming at the puddle did nothing. Opening and closing the inventory put the puddle right. The game starts the remains
+  effect at the moment of death, while the body is still being pushed back and dropping to the ground; the mist is made
+  all the time and follows the body, the puddle is a single particle that gets its place once. Now the effect is started
+  again, with the engine's own restart, when the body has come to rest away from where the effect was made (a second time
+  if it then slides on by more than about a third of a metre). In my test the puddle then formed where the remains came to
+  rest: with the fix off it was 45 to 89 units away (7 of 7 kills), with it on within about 5 units (12 of 12, this
+  version and a test version with one more, earlier restart). The restart can be seen: the mist begins again at that
+  moment, a pale old puddle goes and a small bright one grows over about a second and a half. Remains met again after
+  loading a save (the corpse is thrown up and moves again after a load; one load tested) are put right by the same
+  restart. Start-up install, then live.
+
+- **Chameleon: the bow and arrows no longer stay fully visible after a fast travel** (`SwitchLookApplyFix`, on by default;
+  **game bug**, also without the mod, #107, pull request #127 by luisAzcuaga, who found and fixed it and made the
+  measurements below, thank you). A Chameleon or Invisibility effect fades in over 0.2 s, and the game swaps the materials
+  for the effect's in only one step of that fade: the one that passes its middle. Two things can skip that step, and then
+  the swap is never made. One is a frame longer than the rest of the fade, as on the arrival of a fast travel: the bow and
+  the arrows in the quiver kept their own look until the ring was taken off and on. The other needs no long frame and
+  depends on the frame rate: when Invisibility is cast while Chameleon is on, the fade on your body can start past its
+  middle. Seen at 60 fps: your weapons then show Invisibility while your body keeps the Chameleon look. With 1, a fade-in
+  that ended without the swap gets it once, by the game's own two calls, if the effect is still on. So your body changes
+  its look in the second case too: it shows Invisibility, as your weapons do. Nothing is called when the game made the
+  swap. In their test (60 fps limit, Chameleon ring, bow and arrows) every fast travel left pieces without the look with
+  the fix off (4 of 4), and none did with its final version (6 of 6). I added the check that a character's effect is still
+  on after that. In my test (Chameleon ring on, bow and arrows put on again with a forced frame of a quarter second),
+  all 8 of their material slots missed the look with the fix off and none did with it on. It has been tried on the
+  player only. Needs `SwitchLookRestoreFix` on when the game starts, then live.
+
+- **A save with very many recorded crimes can be saved and loaded again** (`CrimeBlockOverflowFix`, on by default; **game
+  bug**, issue #89, reported by nantr0nic, whose crash dump showed it, thank you). Each hit in a fight can count as a
+  crime, and the save stores the length of its crime list in 16 bits. With about 1,700 crimes or more the length wrapped
+  around: the game wrote past the end of its memory while saving, kept only a piece of the list in the file, and read past
+  the end of that piece when the save was loaded, usually a crash. With 1 such a list is written without the unused filler
+  bytes the game counts in, which makes room for about 1,900 crimes; beyond that the oldest crimes of the longest lists
+  are left out of the save (the running game keeps them). A save that is already damaged should load, with the crimes that
+  are really in it; the others are not in the file. Saves with a normal crime list are written and read by the game
+  exactly as before. `CrimeBlockOverflowFix=0`: as before. My own test: 1,876 made-up crimes
+  were saved whole (61,924 bytes of crimes, where the game's own sum is 69,428), the save loaded with 1,876 crimes and the
+  world ran on; a made-up cut-off crime block (it claims 1,876 crimes, holds 138; the test build hands it to the reader in
+  place of the save's own) loaded the 138 that are whole; with the fix off, the same made-up block crashed the game in the
+  reader named in the crash dump of the report (exe+0x6711AE2, called from exe+0x6955A25). A real overrun at saving in the
+  unfixed game was not made.
+
+- **The Graphics page no longer sets your quality settings to Low and back** (`QualityCustomFix`, on by default; **game
+  bug**, also without the mod). With "Quality Level" on Custom, the game set all ten quality settings to Low when it made
+  the Graphics page (your first look at it after opening the settings menu), and the rows below put your values back. The
+  row has five choices, numbered 0 to 4, but the game's own table gives Custom the number 5, which does not exist and
+  counts as Low. On a PC your settings were normally right again afterwards; on a Steam Deck, by the game's code, a
+  setting on Lowest stayed at Low (I have no Deck to try it on). In a loaded game it also made your character's clothes
+  anew, about half of that click's time. Now the row gets the right number, nothing is set to Low, and Lowest stays Lowest
+  if the other settings are a mixture (if they are all equal it does not: "Not covered" in docs/how-it-works.md). A test
+  on my PC (one start of the game without and one with the fix, five clicks on Graphics in a loaded game each): the
+  longest frame of the click went from 108-118 to 50-60 ms, with the same rows and settings afterwards. With
+  `SettingsPagesSpread=1` as well, no frame after these clicks reached 18 ms. In the main menu the fix alone saves next to
+  nothing. If the settings menu opens on Graphics, that frame stays long (in a loaded game 180 ms before, 118 with the
+  fix, 93 with both; one opening each). With a real preset (Low to Ultra) nothing changes. `QualityCustomFix=0`: as
+  before. Installed when the game starts, then live.
+
+### Fixes of our own bugs
+- **Esc no longer throws the prepared map markers away** (`MapIconAhead`; **our bug**, since 2.0.2). The markers made behind the
+  loading screen were let go whenever the settings page was built, and Esc always builds it. If you pressed Esc after a load and then
+  went to the map, all markers were made in one frame (176 ms for 362 markers in one test). Now they go only when a setting they
+  could depend on is changed, and are then made again in quiet frames. In a test with 362 markers, Esc and then the first
+  map opening found 359 of them ready, and the longest gap between two pictures was 39 ms (one opening).
+- **A crash at start-up when the game itself begins late** (`CloudEmptyLayerFix`; **our bug**, in 2.0.2; #128, found, traced to
+  the exact call and first repaired by MikalaiKryvusha (pull request #129), thank you). Started through `obse64_loader.exe`
+  together with other mod loaders on a slow disk, the game can begin seconds after this fix is ready. One second after it was
+  ready, the fix already looked up names inside the game, which was not possible yet, and the game crashed, at almost every
+  start for one player. Now it waits until the game has made its table of names, which it can see
+  without calling the game. I made the crash happen on purpose by holding the game back for 8 seconds: without the repair
+  it crashed, with it it started. The clouds' repair itself is unchanged. All parts of the fix that need these names now
+  wait on the same check. Two of them gave up after 5 seconds (**our bug**; `MapIconKeep` since 2.0.1, `MenuLoadKeep`
+  since 1.7.0): when the game began later than that, they did nothing for the whole session. Now they wait as long as it
+  takes. In an ordinary start nothing changes.
+- **Chameleon and Invisibility together: two mistakes in my own fix repaired** (`SwitchLookRestoreFix`, on by default;
+  **our bug**, since 2.0.1; found while testing pull request #127 by luisAzcuaga, whose counts showed pieces left
+  over, thank you).
+  First, sleeves and gloves could keep the effect's look. The game makes the first-person clothes anew whenever a ring or a
+  weapon is put on or taken off, and my fix remembered what a piece wore before the effect by the very object it was on, so
+  it forgot. With a Chameleon ring on, Invisibility cast over it and the ring taken off after Invisibility had ended, 16
+  material slots of the shirt and the gloves kept the look in my tests: 8 on the first-person pieces and 8 on their
+  third-person copies. Now a piece is remembered by its place on the character, which stays when the game makes it anew.
+  A fast travel with the ring on is covered too: the first-person pieces' own materials go with the old map there, and the
+  fix then goes back to the material files they were made from. I have tried this in the game with one fast travel; a door
+  to another map is handled by the same code, which I have only tried on a made-up character.
+  Second, bow and arrows lost the ring's look: when Invisibility ends while the Chameleon ring is still on, the game itself
+  gives them the ring's look back, and my fix took that for a leftover and put their own materials there (8 of 8 slots in
+  my tests, 0 of 8 with the fix off). Now it asks the character's list of effects first, and an effect that is still on
+  keeps its look until it ends. Pieces that already kept the look before the fix was on stay as they are until the next
+  load. The game without the mod leaves nearly every piece with the look after such an overlap.
+- **The dry ground under water volumes was not repaired in the first minute** (`WaterVolumeDryGroundFix`; **our bug**, since 2.0.1).
+  The fix got the game's names only together with the statistics in the log, which come every 60 seconds. With `StatsIntervalSeconds=0`
+  it did nothing for the whole session. Now it gets them within a second of their being there. I found this by reading the code.
+- **A possible crash when a menu opens** (`GpuMenuShot`, on; **our bug**, also in 2.0.2). If the first set-up of this fix on the graphics card failed
+  half-way, for example with no graphics memory left, the next menu could crash the game. Now a failed set-up is cleared away and tried again
+  at the next menu. I found this by reading the code; I have never seen it happen, and nobody has reported it.
+- **`MenuLoadKeep` and `MenuLoadKeepMB` can now be changed** (**our bug**, since 1.7.0). The published versions never read these two
+  settings from the ini, so `MenuLoadKeep=0` did not switch the fix off and another size limit did nothing. Both always worked with
+  the values they ship with (1 and 64), so nothing changes if you left them alone. My check of the ini now finds this kind of mistake.
+- **The settings file is no longer read hundreds of times a second** (**our bug**, since the first version; it grew with every
+  new setting; found by viktor2097 (kernel0010 on Nexus), who described it in the release notes of his version of this fix, thank you; the
+  repair here is my own). So that you can change settings while the game runs, the fix asks for each of them once a second, and Windows
+  opens and reads the whole of `OblivionPerfFix.ini` again for every single one. In my own test builds, which have more
+  settings than the download, that took 70 to 200 thousandths of a second every second. Now the file, and your
+  `OblivionPerfFixCustom.ini`, is read once a second in one go, and the settings are looked at again only when something in
+  it has changed. Changes still take effect within about a second. While a file is being saved or can't be read, or when
+  `OblivionPerfFix.ini` is empty or gone, your settings now stay as they are; before, a file caught half-way through saving could switch
+  settings to their defaults for a moment. If `OblivionPerfFix.ini` was saved in a form only Windows can read (UTF-16) and then can't
+  be used any more, changes in `OblivionPerfFixCustom.ini` wait until it can, and the log says so.
+- **A slow loading screen could become an endless one** (`HangReport`; **our bug**, since 1.7.0; #125, found with the files and the
+  careful analysis of MikalaiKryvusha, thank you). When one frame takes longer than 10 seconds, the hang report asks whether the
+  graphics card has stopped working. For that it asked Windows for the graphics device, and Windows normally hands over the one the
+  game uses. On the reporter's PC (NVIDIA) it made a second one. The report then removed that second device while 18 threads were
+  compiling shaders. For that it had to wait for a lock inside the graphics driver, which one failed compile had very likely left
+  taken, and the other 17 threads got stuck in line behind it. The hang report now asks only the device the game itself uses, with
+  one short question to Windows, and never makes one. If the game's device is not known the report says "not asked". Two checks at
+  the start of the game used the same way (`LoadStagingRam`, and the one that finds out whether the graphics card uses the PC's
+  RAM, `SharedMemoryGpu`); they were not seen to do harm, and they now take the game's own device too. If Windows gave a second
+  device on your PC, `LoadStagingRam` had switched itself off there and is now on. The driver error in #125 that opened the "Out
+  of video memory" message is not fixed by this: that message can still appear, and a load can still wait for the shader that
+  failed.
+- **`CreateAhead` could switch itself off for a whole session** (**our bug**, since 1.6.0). Before it builds a character
+  ahead, the fix checks the spawn settings of the first character the game makes. One of the places it checked is an unused
+  gap between two settings, which the game never fills in and which holds whatever was in memory there before. If that was
+  not zero, the fix took it for a setting it must not copy and built nothing ahead until the game was restarted (its log
+  then says "nothing is built ahead"); characters arrived as without the key. None of the logs I checked (my own and one
+  tester's) shows it, so I cannot say how often it happens. The gap is no longer looked at. Found first by
+  viktor2097 (kernel0010 on Nexus), who described it in the release notes of his version of this fix, thank you; the check
+  and the repair here are my own.
+- **`CreateAhead` could cause a small stutter itself** (**our bug**, since 1.6.0). It built a character ahead in any frame with
+  4 ms to spare, whatever that kind of character costs. Most take 3 to 4 ms, but a goblin shaman takes about 9, so one built in such
+  a frame made that frame 25 ms long. Now the fix remembers how long each kind took and builds one only when it fits; until then the
+  next one that fits goes first. With `CreateAheadDueMs`, one costly build no longer holds the cheap ones back. The
+  characters are the same. Checked against my play logs and played with on my PC.
+
+### Performance
+- **Less work for the graphics card, for the same picture or the same a few frames later: three new keys** (measured
+  on one PC: RX 9070 XT, 4K, FSR Performance; all live).
+  - `LandscapeRtRefitSkip`, on by default: the ground near you is rebuilt for ray tracing only when something about it changed, no longer in every
+    frame. 0.60 to 0.75 ms less per rendered frame in three heavy views with the camera standing still; less while you move (not measured). The switch for it is Epic's (Unreal 5.6); the check that keeps the pieces' borders right is my own.
+  - `EngineAsyncComputeOff`, off by default: with hardware ray traced lighting the engine's few jobs for the graphics card's second queue stay in the
+    main one. 0.2 to 0.4 ms less per rendered frame on that one AMD card; other cards may gain nothing or lose a little,
+    and so may TSR, which uses that queue itself. That is why it stays off.
+  - `SkyCaptureSpread`, off by default: the small sky picture behind the light in the shade is drawn one side per frame instead of six. The average
+    stays, the regular peaks shrink by 0.5 to 0.95 ms; shade follows a change of the sky about 10 frames later. In a thunderstorm a flash could light the shade from one side for a moment; I did not try that, so it stays off.
+- **The bottom of deep water is no longer drawn** (`DeepWaterBedSkip`, on by default; live). The game drew, lit, shadowed
+  and ray traced the bottom of lakes and rivers in full, also where the water is too deep to see it. Now a black sheet
+  lies under the water at least 6.4 m deep, where less than 0.2 % of the light gets through, and what is below it is
+  skipped. Measured with a test sheet of the same kind (one PC: RX 9070 XT, 4K, FSR Performance, camera standing still):
+  1.0 ms less per frame at Lake Rumare, 0.8 ms at a pond in the woods in rain, same picture. With the key itself, over and
+  into deep water at Lake Rumare: 0.7 to 3.7 ms less per rendered frame. Only with the camera above the water, only for
+  the game's own lake and river water; other water, also from mods, stays as it is.
+- **Two small savings for the graphics card** (set them before you start the game, then live). One short test at Lake
+  Rumare with the camera standing still (one PC: RX 9070 XT, 4K, FSR Performance): about 0.35 ms less per rendered frame
+  with both.
+  - `FgCopySkip`, on by default: AMD's FSR 3 frame generation copies and clears whole pictures that nobody reads in the mode it runs in here. Two
+    copies and one clear per generated frame are left out, about 0.2 ms. Same picture. Only with FSR frame generation.
+  - `NaniteReadbackTrim`, on by default: the graphics card's list of missing pieces of trees, rocks and houses is copied back only as far as it is
+    used, no longer in full (0.75 instead of 3 MB per frame), about 0.1 ms. After a sudden jump to another place some pieces can
+    arrive a few frames later. The rule for the size is Epic's (Unreal Engine 5.5).
+- **Less stutter when characters with cloth appear in the distance** (`ClothBuildFar`, off by default; a waste in the
+  **game**, also without the mod). Some creatures (goblin shamans and warlords) wear cloth of the older kind. The game
+  sets that cloth up in full in the frame in which it makes the character, about 13 ms for one shaman, also more than 100
+  m away, where the cloth does not move yet. With `1` the cloth of a character made more than 60 m from you waits and is
+  set up by the game's own code, one piece per frame: when there is room between 60 and 30 m, nearer than 30 m in any
+  case, and at once when it is seen at a level of detail whose cloth moves. In a test with goblins close by (four of each,
+  with and without the key) the frame that makes a shaman took 5.9 ms instead of 17.4 and a warlord 6.6 instead of 10.1;
+  the cloth followed in later frames, one piece each, 7.4 ms at most. A spare character that `CreateAhead` builds keeps
+  its cloth when the frame has room for both. I have not yet seen the case it is made for, goblins made far away whose
+  cloth is set up as you walk up to them, so it stays off. Needs `NpcCreationPacing`. Live if `UnfreezeClothSkip`,
+  `UnfreezeClothCarry` or this key was on when the game started.
+- **Three more places where the graphics card works for nothing** (the picture is the same but for one small thing,
+  named below; set them before you start the game, then live). The numbers are graphics card time per rendered frame
+  from one test with the camera standing still (one PC: RX 9070 XT, 4K).
+  - `WaterRaySortGroups`, off by default: before ray traced reflections are lit, the graphics card sorts their rays with 64 times as many work groups as it
+    needs; now it starts as many as there are rays for. No sure gain in my test: the difference was too small to tell from chance.
+  - `RtDeadInstanceTrim`, on by default: plants beyond the ray tracing distance no longer take a place at the end of their group's list. 0.46 ms
+    less at Lake Rumare, 0.15 ms in a forest in rain. `2` changes nothing and writes into the log how many places there are and how many could go.
+  - `LightShaftZeroSkip`, on by default: the glow and the fog streaks of a sun that has none (in rain, or far outside the picture) are no longer worked
+    out. 0.14 ms less in a forest in rain, no sure difference at Lake Rumare. When the streaks come back, the fog around fine edges can differ by a trace
+    for a few seconds. `2` changes nothing and writes the lights' values into the log.
+
+- **Chests, bodies and traders open faster with a full bag** (`OldRowsSlim`, on by default; a waste in the **game**, also
+  without the mod). Behind the new menu the old engine still makes its own list from 2006, eleven parts for every thing in
+  the chest and in your bag, and nobody sees it. With this key it makes one part per thing, the only one it ever asks for.
+  In a test on my PC (4K, frame generation on, 174 things in chest and bag, 18 openings without and 12 with the key) the
+  longest gap between two pictures when opening went from 34 to 26 ms in the middle and from 41 to 29 at worst. With about
+  370 things, and the shorter list put in place by hand, it went from 73 to 41. Lists, order, taking and giving were the
+  same. At a trader the lists were the same too, and buying and selling one thing worked. With a
+  gamepad I took a thing from a chest and only moved through a trader's lists. I have not checked the mark on stolen things. Only the game's own menu file is shortened, in
+  memory; a UI mod's version of it is used as it is. Live from the next opening.
+- **Closing a menu without long searches** (`SlateCloseFast`, on by default; a waste in the **game**, also without the
+  mod). Closing the settings after a look at every tab took frames of 55 to 73 ms on my PC. In samples of such frames half
+  of the time or more went into searching long lists, once for every small panel that goes. With this key each panel's
+  place in its lists is known, a second list is searched from its new end, and the messages to the rendering side go out a
+  few per frame (Epic lets those go together since Unreal Engine 5.5). It helps every menu; for the settings use it
+  together with `SettingsPagesSpread=1`. In my test with both keys on (one PC, middle values), the frame that closes the
+  settings in a loaded game took 12 ms instead of 62 after a look at every tab and 12 instead of 36 after one tab, and in
+  the main menu 7 instead of 68 and 37; the lists were the same as in the game. I have not measured what each key does
+  alone. Needs `NpcCreationPacing`. Installed when the game starts if on, then live.
+- **Tabs of the settings menu open faster** (`SettingsPagesSpread`, on by default; a waste in the **game**, also without
+  the mod). The first time you open a tab, the game makes every row of its page in the frame of your click (from about 25
+  ms on small pages to about 120 ms on Graphics in a loaded game). With this key only the rows you see come with the
+  click, the rows below them follow over the next few frames, and the other pages are filled in spare time while you look
+  at the first one. Same rows, same values, made by the game's own functions. The key lists of Keyboard & Mouse and
+  Controller come in parts too: the lines you see with the click, the rest right after it. A test on my PC (one start of
+  the game without and one with the key, two to four calm first clicks a tab), longest frame of the click: Keyboard &
+  Mouse 60-97 ms before, 23-26 with the key; Controller 29-33 before, 20 or less; Gameplay 31-36 before, under 18; Sound
+  and Interface up to 24 before, under 18. If a row changes a setting while an opened page is being made, the rest of the
+  page comes in that same frame, as in the game. **On Graphics with "Quality Level" on Custom that is always so, unless
+  `QualityCustomFix=1`:** the click then took 68-76 ms in a loaded game (108-118 without this key), and no frame reached
+  18 ms with both keys on. So use the two together. Opening the menu itself stays a slow frame. The rows of a closed page
+  are let go over the next frames instead of all in one; together with `SlateCloseFast=1` the closing frame took 12 ms
+  instead of 36 to 62 (see that key). Needs `NpcCreationPacing`. Installed when the game starts, then live.
+
+- **Less cloth work when a player menu opens** (`AppearanceRefreshCloth`, off by default; a performance improvement, not a
+  bug fix): each time a player menu opens, the game refreshes the character it shows 3 to 5 times, and each refresh builds
+  the cloth of what it wears (a robe, for example) again, for some pieces more than once. The copies thrown away within a
+  refresh are now built without their constraint rules, and the one that stays gets them added exactly as the game builds
+  it. Same cloth, same look. In my test the refreshes took 16 instead of 24 ms per opening with one character; with
+  another, whose pieces are built only once in each refresh, no time was saved. As it helps only some clothes, it stays
+  off. `AppearanceRefreshCloth=0`: as before.
+- **Optional tweak: unchanged clothes kept when a menu opens** (`MenuFigureKeepCloth`, off by default; a performance
+  improvement, not a bug fix): each time a player menu opens, the game builds the cloth movement of what your character
+  wears again, even if nothing has changed. With `1`, unchanged cloth is kept and started again as if newly built; changed
+  clothes are built as in the game. In a test with one character, dressing it again took 2 ms instead of 6 each time; how
+  much it saves depends on the clothes. I have not compared pictures of the cloth's first moments, so it is listed under
+  the optional tweaks. Needs `ClothRegisterLite=3`; a change from 0 at game start takes a restart.
+
+- **The loading screen keeps moving while the game loads** (`LoadingScreenKeepsMoving`, on by default; an improvement to
+  the game's own behaviour, not a bug fix; measured on one PC). While a loading screen is up the game loads in a few
+  long steps and draws no picture during them, so the turning loading icon freezes and jumps. With 1 the last picture of
+  the loading screen is drawn again with a later time while such a step runs, so the icon's rings keep turning through
+  most of it. In my test (one PC, frame generation off, 16 loading screens each way: loads, doors and fast travels) the
+  picture stood still for 1277 instead of 2750 ms per loading screen. In a later one with AMD's frame generation on in
+  the settings the longest stop during a loading screen was 628 instead of 1678 ms. That test showed no sure difference
+  in loading time (25 loads); in two earlier ones loads were about 0.2 seconds longer. In three loads the first picture
+  of the game after the screen came about 25 ms later (too few to be sure). It touches every loading screen. These
+  numbers are with the Steam version of the game (build 19115871); in another version (Game Pass, or after a game
+  update) the icon stands still for more of the longest step (2048 ms, longest stop 1609 ms in the same test). The icon
+  still stops at times, mostly while the drawing thread has long work of its own. Nothing of the game runs for these
+  pictures, no time passes in the world, and the game's own loading work is not changed. The letters of the loading text
+  still move only with the game's own pictures, and a frame-rate counter can still show the drop. No extra pictures with
+  HDR menu composition, while frame generation is on or has just changed (the game itself switches it off for most of a
+  loading screen), with DLSS frame generation, or while XeSS frame generation, OptiScaler, DLSS Enabler, dlssg_to_fsr3,
+  another add-on in front of DirectX or NVIDIA Smooth Motion's library (`NvPresent64.dll`) is loaded (the log then names
+  it: "[loadmove] stays out"). AMD Fluid Motion Frames and Lossless Scaling cannot be seen by the mod, and I did not try
+  them with this key: set it to 0 if you use one. I have tested it on one PC with an AMD card only. If loading screens
+  flicker, hang or take longer (I did not measure it with VSync or frame limiters), set it to 0. The way it presents
+  from the render thread's heartbeat follows Unreal Engine 5.3.2's own movie player (Epic Games). Takes a restart to
+  switch on, then live.
+- **A shorter pause when you pick a save on the Load page** (`SaveInflateParallel`, on by default; an improvement, not a
+  bug fix). The game unpacks the save and copies its biggest parts on one thread when you click it, to show the "load this
+  save?" box (and again, behind the loading screen, when you confirm). With 1 this is done on several threads at once,
+  with the game's own code, into the same places: the same data is loaded. In my test (a 6 MB save) the work of the click
+  that opens the box went from 26-32 ms to 10-13 ms, and the frame that opens it from 42-48 ms to 24-36 ms (under 28 ms in
+  some of the clicks; the other costs of that frame stay). Confirming with Yes was not measured faster. Damaged or unusual
+  files are read the game's way. Needs `SaveBytesBulkRead=1` for the copies. `SaveInflateParallel=0`: as before.
+
+- **No stop just after the loading screen from the mod's own clean-up** (`LoadPeakHandBackInScreen`, on by default; **our
+  bug**, in `LoadPeakKeepsBack` since 2.0.0). Near the video memory limit the mod gives the memory it keeps back behind a
+  loading screen. It took the screen for still there about a second after its picture had gone, so the last of that memory
+  was freed when the new place could already be seen: the game stood still for 47 to 117 ms in most of my long loads, and
+  for 30 to 44 ms in four loads in which that memory was kept. With 1 the giving back of the upload memory ends when the
+  picture fades to the game. It also begins with the first moment of the load; until now the moment was left to chance,
+  and right before the longest step of a load it made that step about 0.2 seconds longer. What is still empty at the fade
+  stays until the next loading screen (about 0.13 GB of upload memory, for the first five or six seconds). In a test on my
+  PC (12 long loads without, 13 with the key) the longest stop after the screen went from 110 to 63 ms, the middle one
+  from 64 to 49, and there was no sure difference in loading time; one of the four kinds of load took about 0.25 seconds
+  longer (only a few loads). With less than 1 GB left to the limit at the fade the giving back goes on and the stop stays
+  as it was: that was so in 5 of my 93 loading screens, the one with the longest stop (657 ms) among them, and is probably
+  the usual case on cards with 8 GB. The picture is the same. `LoadPeakHandBackInScreen=0`: as before. Needs
+  `LoadPeakKeepsBack=1`. Live.
+
+- **The mod's upload memory can stay when a load goes to another place** (`LoadPeakUploadPoolsStay`, off by default; **our
+  own behaviour**, a side effect of `LoadPeakKeepsBack`). Near the video memory limit the mod gives the memory it keeps
+  back behind a loading screen. It judged "near the limit" by the last minute, which in a load of a save from play, a door
+  or a fast travel to another world is the old place, already gone by then. In one load I looked at closely, the graphics
+  thread stood still for up to 1.4 of the 7.2 stalled seconds because of it: all blocks were given back at once, the game
+  made some of them again for the new place, and those went back as well while the new place faded in. With 1 the mod
+  waits in such a load until the old place is gone and keeps its upload blocks if at least 4 GB of the video memory
+  Windows allows is free then, which is what a new place can need. Blocks it kept go back later only if the limit is
+  reached before the picture fades in. Where Windows allows the game less than 12 GB (cards of 12 GB and less, or other
+  programs using video memory), and in a fast travel inside one world, `LoadPeakKeepsBack` works as before; in the fast
+  travel up to about a second later. Where the blocks stay, about 0.3 to 0.5 GB more video memory is in use at the end of
+  the load (estimated). I have no measurement that shows a gain, so it stays off. The picture is the same.
+  `LoadPeakUploadPoolsStay=0`: as before. Needs `LoadPeakKeepsBack=1`. Live.
+
+- **A smaller jump in video memory use when a loading screen comes up** (`CopyAllocatorShare`, off by default; a waste in
+  the **game**, also without the mod). The game sends several hundred small copies to the graphics card at that moment, each
+  with a block of about 1 MB of its own (AMD). In my loads during play the jump was 0.3 to 0.6 GB in about a third of
+  them. With 1 up to 16 copies share one block while 64 or more are in use. Nothing waits, and the picture is the same.
+  Loading a save from the pause menu, two loads each way on one PC (RX 9070 XT, 16 GB, 4K), video memory use jumped by 376
+  and 251 MB without the key. With it the use never went above that of the game just before the load (roughly 0.45 GB
+  lower at the highest), and the loading screen came no later. At a house door the jump was 222 and 225 MB without and 0
+  and 4 MB with it. What stays is the other high point, at the end of a load while the new place's data comes in: 0.7 to
+  0.8 GB above the level a few seconds later. It may help cards with little video memory; with memory to spare you will
+  notice nothing. Off, because I could only try it on one AMD card, not on NVIDIA or Intel. `CopyAllocatorShare=0`: as
+  before. Live.
+
+- **Esc opens System without building the Character page first** (`PauseOpenPageFirst`, on by default; new; a waste in the
+  game itself, also without the mod). Pressing Esc or the help key during the game built the whole Character page with the
+  skill list, which you never see, and then System or Help, all in one frame (about 75 ms at 4K on my PC). With 1 the menu
+  is told its page before it is built, with the game's own function and value. In a test on my PC the frame that opens the
+  menu went from 72 to 38 ms (median of ten openings each; one of the ten with the key still took 78 ms), and from 78 to
+  41 ms when the inventory was the last page. That is still a long frame. Part of the work moves: the first click on
+  Character after Esc took 39 ms instead of 14. Different: the highlight in the top bar starts on System instead of
+  sliding over from Character, a soft sound of the unseen page may be missing, and the first click on Character after Esc
+  builds that page then, so it takes longer. If a UI mod has changed the scripts or variables of the menu's frame, the
+  menu opens in the game's order; a mod that only changes its look or replaces one page gets the quick opening too (I have
+  not tried it with a UI mod). `PauseOpenPageFirst=0`: as before. Installed when the game starts, then live.
+
+- **The Character page and its skill rows made ahead** (`CharPageAhead`, on by default; new). The game makes this page new
+  each time you go to it, with a row for every skill. With 1 an empty page and empty rows are made before you need them,
+  behind loading screens and in quiet moments, and the game takes and fills them itself, so everything you see is current.
+  In my test the first click on Character took a frame of about 28 ms instead of 42, and about 24 together with
+  `MenuFigureKeepCloth` (off by default). A page made in the open menu costs one frame of about 17 to 21 ms there (an estimate). A UI mod's
+  page is made the game's way. `CharPageAhead=0`: as before. Installed when the game starts, then live.
+
+- **The Inventory and Magic pages made while the game waits** (`TabPageAhead`, on by default; new). The first time you go
+  to one of these pages in the open menu, the game makes the whole page in one frame. After a key press it waits 0.2
+  seconds first. With 1 the empty page is made in that wait, when a frame has room for it, and the game takes and fills it
+  itself, so everything you see is current. On my PC the longest gap between two pictures on the way to the inventory went
+  from about 51 to 41 ms, after a click as after a key press (4 or 5 changes each); for magic the gain was 0 to 3 ms. The
+  rest of that frame stays. Pages you pass over quickly (within 0.1 seconds) are not made. A UI mod's page is made the
+  game's way. The same key now also takes three smaller parts out of that frame. The key hints at the bottom are made
+  ahead one at a time in quiet moments of the open menu, only as many as the game asked for before. Between Character and
+  Inventory the figure, which stands there dressed already, is refreshed one frame later. The empty rows of the item list
+  are made ahead together with the page. In one test these parts did their work at every change, but none of them alone
+  gave a gain I can tell from chance. With UE4SS installed, hints and rows are left to the game, so that Lua mods see them
+  made at the usual moment. `TabPageAhead=0`: as before. Live (the figure's part needs a restart when the key was 0 at the
+  start of the game).
+
+- **Less work of this mod in the first menu of a session** (an improvement of `GpuMenuShot` and `GpuMenuShotBuffersAhead`, a cost of
+  this mod, both on; no new key). At the first menu the mod looked through the libraries loaded into the game for tools it does not work with (10.7 ms
+  in a play log of mine) and, after a loading screen out to the open world, made its two working buffers on the graphics card (2.7 ms). The list
+  is now read in the background, and read again only if a library was loaded or unloaded since, so the answer is the same;
+  the buffers are made in a quiet frame of play that has room for it, otherwise by the first menu as before (with VSync, or when the
+  graphics card is the limit, waiting counts as work, so there is often no such frame at 60 fps). The 13 ms are the sum of
+  the two logged times. In a play of mine the buffers were made in a quiet frame as meant; the menu's frame itself is not
+  measured.
+
+- **The old engine no longer asks Windows to show a window it never made** (`OldWindowNullShowSkip`, off by default; a
+  waste in the game itself). The old engine asked Windows about 55 times a second to show its 2006 game window, which the
+  remaster never creates; Windows answered "no such window" each time, and each request briefly locked Windows' window
+  manager, which every program and the game's own input code also use. With 1 the game gets the same answer without asking
+  Windows; every other window request is made as before, so nothing the game does or shows changes. Not shown to remove
+  the rare short stall a few seconds into the main menu (that comes from another holder of the same lock), and no change
+  in frame times was measured, so it stays off. Installed when the game starts if on, then live.
+
+- **Map markers in parts when they all have to be made** (`MapShownListParts`, off by default; new; a performance option,
+  not a bug fix). When no markers are kept or prepared, the game makes all markers of the world map in one frame. With 1
+  your own marker and those nearest to you come first and the rest over the next frames, so distant markers appear a
+  moment later. With the other map settings on, markers are nearly always kept or prepared, so there is seldom anything to
+  split; it stays off. `MapShownListParts=0`: as before.
+
+### Settings
+- **Your own settings survive updates: `OblivionPerfFixCustom.ini`** (a new feature, always available; with no
+  settings in it nothing changes). The file appears next to `OblivionPerfFix.ini` after the first game start, with every
+  line commented out; put only the keys you change into it, under the same section names. Its keys take priority, every
+  other key comes from `OblivionPerfFix.ini`. Updates can then replace `OblivionPerfFix.ini` and `version.dll` as they are;
+  the fix never writes to the file once it exists, and deleting it gives you the defaults. The log lists each setting the
+  file changes and warns about unknown keys (typos, or keys a new version removed). Idea: a suggestion from a player on
+  Nexus Mods, thank you. The benchmark tools set the file aside (as `OblivionPerfFixCustom.ini.benchmark-aside`) while they
+  measure at fixed settings and rename it back afterwards; runs at your own settings keep it.
+
+### Optional tweaks (off by default, may change the look)
+- **Shadows of far trees in ray traced water lie closer to the trunks** (`WaterFarLandFit`, off by default; a part of `WaterFarTrees`; without
+  ray traced water it does nothing; live). `WaterFarTrees` gives ray tracing the game's far land 1.5 m lower than it lies, so that this
+  coarse land does not hide the real ground near you. The far trees stand at the far land's own height, so in the water their
+  shadows lay beside them. `1`: ray tracing gets the far land a second time at its own height, only for what is seen in the water;
+  the shade still comes from the lower land. In my test at Lake Rumare, at noon in sunshine, the shadows of two trees 340 and
+  355 m away then started at the trunks, as on the real slope; the shore line, the morning light and the picture outside the
+  water stayed as they were, and the evening glints hardly changed (0.06 against 0.03 to 0.04 % of a hill). What it does not do:
+  the far land in the water stays smooth, without grass, so trees there can still look a little lost, and a single trunk can
+  still stand clear of the land. The visible ends of the trunks lie a little further from the grass of the near slope than
+  before, so without sunshine it may look no better, or worse. The price: up to about 2 % of the far land in the water can
+  turn from shade to light, at the edges of a hill's shade (worked out; my morning pictures showed no gain in light). About
+  0.06 ms of graphics card time per rendered frame (between 0.02 and 0.10; one place, one PC: RX 9070 XT, 4K, frame rate cap
+  off). `2`: the second land shades too (graphics card time not measured; looked at in one morning and one evening scene only).
+  `WaterFarLandFit=0`: as before.
+- **The sky's light on what ray traced water shows** (`WaterReflectionSkyLight`, off by default; a part of
+  `WaterReflectionRayTraced`; with the game's own water, and indoors, it does nothing; live). It acts only while the
+  game's hardware ray tracing is at High: at Ultra the game does the same for all its ray traced reflections, and at
+  the lower levels nothing changes. Under clouds pale boulders on a far green slope could stand in the water as sharp
+  dark shapes, because the sky light the game has stored for them is too little. `1`: the sky's light is worked out
+  where the ray hits. In my test at one lake two such boulders had 0.97 and 1.02 times the light of the grass around
+  them, instead of 0.84 and 0.85 (right: 0.95 and 1.06; the clouds' light moved a little during that test, so take it
+  as a hint). In the morning mirrored trees had 98 % of the light they should have, without it 94 %. The price: this
+  light knows no shade, so what lies under cover comes out too bright in the water; in my test the trees round a swamp
+  pond and the underside of a bridge's arches were clearly too pale. Graphics card time: not measured reliably yet.
+  Epic made this light a switch of its own in Unreal Engine 5.5.
+
+### Crash report and report tool
+- **The crash report now names the game's own message boxes** (`CrashReport`, on; #125, reported by MikalaiKryvusha, who
+  found out how the "Out of video memory" message ends the game, thank you). When the game gives up it can open a message box that
+  stays hidden behind the game window; a click on it closes the game without an error, and the report stayed empty. The text
+  of such a box now goes into `OblivionPerfFix.log` at once, with the free memory at that moment. If the game then stands
+  still or closes, `OblivionPerfFix-crash.txt` starts with it, for example "The game closed after this message: ...". The box
+  itself is not changed. The text of boxes opened by Windows, a driver or another mod is not recorded (for those see the next entry).
+- **The hang report says more precisely what waits** (`HangReport`, on; from the same files, #125). It gives the measured time over
+  which it counted each thread's work (it always said 0.25 s, on a busy PC it was over a second), says so when its own question
+  waits inside the graphics driver instead of suspecting the graphics card, and tells how many threads wait for a lock at the same
+  place in the code. If the game stands still while a message box of Windows, a driver or another mod is open, it names the
+  thread and the program part that opened the box. If the answer about the graphics card comes late, the second look says after
+  how many seconds. On Linux (Proton) the report's summary now also names the place where the main thread stands; that line was missing there.
+- **A slow start of the game is no longer reported as a hang** (`HangReport`, on; **our bug**, since 1.7.0; seen in the files of
+  #126, reported by avimmer, thank you). While the game loads its main menu, one single frame can take longer than 10 seconds on a slower PC (14 seconds
+  on a Steam Deck). The report called that a hang. Only the last two reports are kept, so two such starts could also push out the
+  report of a real crash. A report from the first 60 frames of a session is now called "hang at start-up, or a very slow start", and it
+  is removed again if the frame ends in under 30 seconds: a slow start leaves only lines in `OblivionPerfFix.log`. If the start takes
+  longer, never goes on, or a message box was open (the game's own, or one of Windows, a driver or another mod that the report
+  names), the report stays. It is also removed if you ask the game to close during such a start and the frame then
+  ends. After any hang report the log also goes back to
+  its normal way of writing; before, every later line of that session was written to the disk at once, often by the game's main
+  thread.
+- **A crash after a hang report is now recorded too** (`CrashReport`, on; **our bug**, since 1.7.0). If the game had stood still for
+  more than 10 seconds and crashed later in the same session, the file could end with one line, "the game ended", and say nothing
+  about the crash. The crash now gets its own report behind the first one. The same goes for a crash after an earlier error that the
+  game got over, if the part of the game that had the error has ended since. And while a crash is being
+  handled, no hang report is written behind it any more, so the summary you paste is the crash.
+- **One clear line when the game's own streaming settings are missing.** On one player's PC the game ran with the engine's
+  values instead of its own, probably because a mod brings its own `DefaultEngine.ini`. Parts of this fix
+  (`StreamInBudget`, `PipelinedBodyCreation`, `PipelinedSceneAdd`) can then do little or nothing. The log now says so once, in
+  plain words, and so does the report's summary; before, it was 20 technical lines.
+- **A Windows user name of two words is now blanked whole** (**our bug**, earlier versions). The log and the crash report
+  replace the name in a path such as `C:\Users\John Smith\...`, but stopped at the first blank, so "Smith" stayed.
+- **Names in Linux folders are blanked too** (**our bug**, earlier versions). In `/home/<name>/` and `/run/media/<name>/` the name stayed in
+  the log and the report. A few log lines also no longer show the folders the game is installed in.
+- **Crashes late in a long session are recorded again** (`CrashReport`, on; **our bug**). After 16 errors that the game had got over, the report had no
+  place left for another one, so a real crash after that was missing. Such errors now give their place back.
+- **A very long line in the settings file no longer spoils the crash report** (**our bug**, earlier versions). A line of 160 characters or more in `OblivionPerfFix.ini`
+  could bring stray characters into the report. It is now cut.
+- **The report says so when the game's crash folder was empty** (seen in #118, reported by CraigularB, thank you). The game sometimes leaves a crash folder
+  without any of the files the tool collects (`CrashContext.runtime-xml`, a `.log` file, `UEMinidump.dmp`); the zip's
+  `manifest.txt` still called that folder "INCLUDED". It now says that the folder held none of them, and so does the screen.
+- **Your own settings file goes into the report too**: `OblivionPerfFixCustom.ini`, if there is one, next to `OblivionPerfFix.ini`.
+
+### Other
+- **`LumenScanCull`: the summary of a block stops reading the block's groups once that block must be scanned anyway** (pull
+  request #120 by BindiJr, thank you). What the fix decides and what the game gets are unchanged; no setting changes.
+- **Safer pattern searches**: three fixes' searches for the game's code (`TransientHeapKeepMB`, `DfAtlasKeep`,
+  `GpuSceneKeepCapacity` and the keys that share its file) no longer read past the end of the game's code section, and `DfAtlasKeep` stays off if it
+  cannot make its jump executable (pull request #121 by BindiJr, thank you). No change on the current game version.
+- **Build:** the source builds again with Windows SDK 10.0.22621 and older, which do not declare
+  `D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST` (pull request #122 by BindiJr, thank you). No change to the fix itself.
+- **Self-test:** it makes its fake command chunk writable before it uses it (pull request #114 by luisAzcuaga, thank you). Its check of the log
+  file should no longer fail now and then on a busy PC.
+- **A switch whose place in the game's code another mod has taken is tried five times, no longer every second** (**our bug**, very rare: two log lines
+  a second for `InventoryEffectsBoxFix`, `NavmeshBuildNoBusyWait`, `BusyWaitFlagCheck` and `CreatureAnimPreload`).
+
+### Benchmark kit
+- **The benchmark finds the Xbox / PC Game Pass game** (**our bug** in the kit, since it was first published; #119,
+  reported by Mofkos, thank you). The scripts looked for the game only in `OblivionRemastered\Binaries\Win64` under the
+  name `OblivionRemastered-Win64-Shipping.exe`, so on Game Pass (`Binaries\WinGDK`,
+  `OblivionRemastered-WinGDK-Shipping.exe`) they stopped at the start, and `OBLIVION_GAME_DIR` could not help because the
+  folder was appended to whatever it held. Now both builds are found in one place (`tools\GamePaths.ps1`): the Steam copy
+  first, then `XboxGames` on every drive; `OBLIVION_GAME_DIR` may be the game folder, its `Content` folder on Game Pass,
+  the `Binaries\Win64` / `Binaries\WinGDK` folder or the exe itself. The checks for a running game, closing it and the
+  game's config folder (`Config\WinGDK` on Game Pass) use the right names too. Steam installs get the same paths as
+  before. I have not tried it on a real Game Pass install: the benchmark starts that game's exe directly (not through the
+  Xbox app) and says so at the start; if the install refuses to start that way the run stops with a message. A report
+  would help. `tools\Test-GamePaths.ps1` tests the path finding with made-up folders, without the game.
+- **`-Close` is no longer refused because of the benchmark's own recording** (**our bug** in the kit). `Run-Benchmark.ps1 -Close`
+  took a PresentMon that was still running for another program's measurement and left the game open. It now ends the kit's own
+  recording first.
+
 ## 2.0.2
 2026-12-18. For Oblivion Remastered, Steam build 19115871 (also Xbox / PC Game Pass; a few fixes switch themselves off there).
 
@@ -328,16 +1114,17 @@ its key and says whether it is on; keys marked off are still being tested.
   with all of this mod's menu settings off; default on in this build). After you had walked forward through the
   menu's tabs from the map past the quest log to another page and closed the menu there, the next map opening showed "The Colovian Highlands"
   and a made-up date. The map page is now told its title again when it turns from the quest log to a map. `MapTitleFix=0`: as before.
-- **Clouds that jump in and out: a fix being tested** (`CloudEmptyLayerFix`, new; the division it deals with is in
-  **the game's own shaders**; another mod author reports the flicker on a clean install too; default on; **not yet
-  tested on a PC that has the problem**). The game's clouds have two layers, and in most weathers the second one is
-  empty. The cloud shaders then divide by zero, and depending on the graphics driver, or on a value a hair below zero, the
+- **Clouds that jump in and out: a fix being tested** (`CloudEmptyLayerFix`, new; **cause found and first fixed by
+  [viktor2097](https://github.com/viktor2097/CloudCoverageFix)** (kernel0010 on Nexus) with the ReShade add-on
+  CloudCoverageFix, thank you; the division behind it is in **the game's own shaders**, and viktor2097 saw the flicker on a
+  clean install too; default on; **not yet tested on a PC that has the problem**). The game's clouds have two layers,
+  and in most weathers the second one is empty. The cloud shaders then divide by zero, and depending on the graphics driver, or on a value a hair below zero, the
   empty layer could come out as a full one: a veil over the whole sky, reported mostly with NVIDIA cards and DLSS frame
   generation. With `CloudEmptyLayerFix=1` the empty layer reaches the graphics card with harmless numbers; no shader is
   changed, and weathers with a second layer are left as they are. Not covered: storm weathers (thunderstorms and
   the Shivering Isles' storms): the fix does not help there. To try it, start the game with the key at
-  1: switched on from 0 it needs a restart. The division was found and corrected first by viktor2097 (kernel0010 on Nexus) with the ReShade add-on [CloudCoverageFix](https://github.com/viktor2097/CloudCoverageFix), thank you;
-  our fix works in another way, needs no ReShade and contains none of its code. It does not explain sunlight on the ground
+  1: switched on from 0 it needs a restart. It builds on viktor2097's finding, works in another way than their add-on,
+  needs no ReShade and contains none of its code. It does not explain sunlight on the ground
   that switches on and off. The log (lines with `[clouds]`) says which values the game used: please send it with a
   report. `CloudEmptyLayerFix=0`: as before.
 - **Wading footsteps on the dry road beside Skingrad's pond: fixed** (`WaterVolumeDryGroundFix`, extended; **game bug**,
@@ -958,8 +1745,8 @@ additions from contributors (pull requests #60 and #61).
 
 - **New (on by default): slower play after a fast travel or a load, near the video memory limit** (`LoadPeakKeepsBack`,
   `RtSceneBufferGrowToPeak`; the slowdown is the game's engine and Windows, also without the mod, but OblivionPerfFix's own
-  memory keeps added to it). At the end of a load the old and the new area are in video memory together for about a
-  second; when that passes what Windows gives the game, Windows moves part of it to system RAM and brings it back over
+  memory keeps added to it). At the end of a load the new area is in video memory together with the blocks its data
+  came through for about a second; when that passes what Windows gives the game, Windows moves part of it to system RAM and brings it back over
   the next minute or two, and every new block of video memory waits for that (36-175 ms, several times on a ride after a
   fast travel in the maintainers' tests). `LoadPeakKeepsBack=1` makes the mod's memory keeps work as the game does while a
   loading screen is up near the limit (slow new blocks on the ride after a fast travel 20 against 7 in 4 + 4 test cycles,

@@ -116,16 +116,23 @@ uint8_t* CallTo(const GameModule& game, const char* pattern, size_t offset, cons
 
 }  // namespace
 
+uint8_t* FindVramQuery(size_t* count)
+{
+    const auto hits = FindAll(Game().text, ParsePattern(kQuery));
+    *count = hits.size();
+    return hits.size() == 1 ? hits[0] : nullptr;
+}
+
 bool ApplyVramCounterFix(bool beforeGameCode)
 {
     if (g_query) return true;
     const GameModule& game = Game();
-    const auto hits = FindAll(game.text, ParsePattern(kQuery));
-    if (hits.size() != 1) {
-        Log("[vram] the VRAM counter's query not found (%zu matches): VramCounterFix not installed", hits.size());
+    size_t hits = 0;
+    uint8_t* const query = FindVramQuery(&hits);
+    if (!query) {
+        Log("[vram] the VRAM counter's query not found (%zu matches): VramCounterFix not installed", hits);
         return false;
     }
-    uint8_t* const query = hits[0];
     bool second = false;
     const auto field = ParsePattern(kSecondField);
     for (size_t i = 0; i < kSecondFieldWithin && !second; ++i) second = MatchesAt(query + 50 + i, field);

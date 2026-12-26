@@ -170,6 +170,7 @@ LatentFn g_latentOrig = nullptr;
 WorldFloatFn g_timerOrig = nullptr;  // FTimerManager::Tick(this, dt): same shape
 TickObjectsFn g_tickObjOrig = nullptr;
 std::wstring g_path;
+const wchar_t* FileName() { return g_path.c_str() + g_path.find_last_of(L'\\') + 1; }  // for the log: the folders may hold a user name
 
 // game thread
 Window g_win[2];
@@ -676,7 +677,7 @@ bool OpenFile()
     g_file = _wfsopen(g_path.c_str(), L"w", _SH_DENYWR);
     if (!g_file) {
         g_fileFailed = true;
-        Log("[ticksplit] could not create %ls", g_path.c_str());
+        Log("[ticksplit] could not create %ls", FileName());
         return false;
     }
     char head[3072];
@@ -698,7 +699,7 @@ bool OpenFile()
         GetCurrentProcessId(), static_cast<long long>(g_freq.QuadPart));
     Write(head, n);
     fflush(g_file);
-    Log("[ticksplit] writing the tick split to %ls", g_path.c_str());
+    Log("[ticksplit] writing the tick split to %ls, in the folder of this log", FileName());
     return true;
 }
 

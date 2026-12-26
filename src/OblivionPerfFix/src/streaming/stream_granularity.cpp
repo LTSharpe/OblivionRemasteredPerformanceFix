@@ -104,7 +104,26 @@ int g_budgetFindTries = 0;
 float g_sliceWritten = 0.0f, g_asyncWritten = 0.0f;  // the values we set last (0: none, or the game's put back)
 int g_budgetLoggedKey = 0;
 unsigned g_budgetSets = 0;
+// a variable that is not ours to change: said once per value and priority, then only counted (S-161: it was 20 equal lines)
+struct LeftAlone { float value = 0.0f; uint32_t pri = ~0u; };
+LeftAlone g_sliceLeft, g_asyncLeft;
 int g_budgetLeftAloneLogs = 0;
+std::atomic<unsigned> g_budgetLeftAlone{0};
+
+// Are the game's own streaming settings in force? (S-161) The game's DefaultEngine.ini sets the four variables below in its
+// [SystemSettings]. On a player's PC the first was the engine's 6.0 at priority 0 (set by no ini at all) instead of the game's
+// 4.0 at priority 4: that file's section was not applied, most likely because a mod brings its own DefaultEngine.ini. The
+// check reads the four once, at the first AddToWorld call; it changes nothing. Only the first variable decides (it is the
+// one seen in both states); the other three are reported.
+constexpr int kSettings = 4;
+struct GameSetting { const wchar_t* name; const char* text; int game; };
+constexpr GameSetting kSetting[kSettings] = {
+    {L"s.AdaptiveAddToWorld.AddToWorldTimeSliceMax", "s.AdaptiveAddToWorld.AddToWorldTimeSliceMax", 4},
+    {L"s.AdaptiveAddToWorld.Enabled", "s.AdaptiveAddToWorld.Enabled", 1},
+    {L"p.Chaos.EnableAsyncInitBody", "p.Chaos.EnableAsyncInitBody", 1},
+    {L"s.AllowIncrementalPreRegisterComponents", "s.AllowIncrementalPreRegisterComponents", 1}};
+int g_settingsState = 0;   // 0 not looked at yet, 1 the game's (or somebody's own value), 2 not in force, -1 not known
+int g_settingsTries = 0;
 
 void** VTable(void* obj) { return *static_cast<void***>(obj); }
 uint32_t CvarFlags(void* c) { return reinterpret_cast<GetFlagsFn>(VTable(c)[kGetFlags / 8])(c); }
@@ -201,17 +220,20 @@ bool Near(float a, float b) { return a - b < 0.001f && b - a < 0.001f; }
 
 // One variable: the value the game should see now (want), set only over the game's value or ours, at the variable's own
 // priority (at least the project's) unless that is the player's (hotfix, command line, code, console)
-void BudgetVar(void* c, float game, float want, float& written, const char* name)
+void BudgetVar(void* c, float game, float want, float& written, LeftAlone& left, const char* name)
 {
     const float now = CvarFloat(c);
     if (Near(now, want)) return;
     const uint32_t pri = CvarFlags(c) & kSetByMask;
     const bool ours = written != 0.0f && Near(now, written);
     if (pri >= kSetByHotfix || (!ours && !Near(now, game))) {
-        if (g_budgetLeftAloneLogs < 20) {
+        g_budgetLeftAlone.fetch_add(1, std::memory_order_relaxed);
+        if ((!Near(left.value, now) || left.pri != pri) && g_budgetLeftAloneLogs < 20) {
             ++g_budgetLeftAloneLogs;
-            Log("[streambudget] %s is %.2f (priority %u; not the game's %.1f, not ours): left alone", name, now, pri >> 24, game);
+            Log("[streambudget] %s is %.2f (priority %u; not the game's %.1f, not ours): left alone (said once, then counted in the "
+                "stats line)", name, now, pri >> 24, game);
         }
+        left = {now, pri};
         written = 0.0f;
         return;
     }
@@ -233,9 +255,51 @@ void BudgetApply(int key, bool loading)
             CvarFloat(g_slice), CvarFloat(g_async));
     }
     const bool game = key == 0 || loading;
-    BudgetVar(g_slice, kGameSlice, game ? kGameSlice : key == 1 ? 1.0f : 2.0f, g_sliceWritten,
+    BudgetVar(g_slice, kGameSlice, game ? kGameSlice : key == 1 ? 1.0f : 2.0f, g_sliceWritten, g_sliceLeft,
               "s.AdaptiveAddToWorld.AddToWorldTimeSliceMax");
-    BudgetVar(g_async, kGameAsync, game ? kGameAsync : 3.0f, g_asyncWritten, "s.AsyncLoadingTimeLimit");
+    BudgetVar(g_async, kGameAsync, game ? kGameAsync : 3.0f, g_asyncWritten, g_asyncLeft, "s.AsyncLoadingTimeLimit");
+}
+
+void SettingsCheck(void* const (&c)[kSettings])
+{
+    const float slice = CvarFloat(c[0]);
+    if ((CvarFlags(c[0]) & kSetByMask) != 0 || Near(slice, kGameSlice)) { g_settingsState = 1; return; }
+    g_settingsState = 2;
+    char values[400];
+    int n = snprintf(values, sizeof values, "%s is %.1f (the game sets %d)", kSetting[0].text, slice, kSetting[0].game);
+    for (int i = 1; i < kSettings; ++i)
+        if (c[i] && CvarInt(c[i]) != kSetting[i].game)
+            n += snprintf(values + n, sizeof values - n, ", %s %d (%d)", kSetting[i].text, CvarInt(c[i]), kSetting[i].game);
+    const bool bodies = c[2] && CvarInt(c[2]) == 0;
+    Log("[streambudget] NOTE: the game's own streaming settings are not in force: %s. Probably a mod with its own DefaultEngine.ini "
+        "replaces the game's. What it means: StreamInBudget cannot limit how much new land is added per frame%s, so you may see "
+        "more stutter when new land comes in. Nothing is broken; to check, start once without such mods (in the ~mods folder)",
+        values, bodies ? ", and PipelinedBodyCreation and PipelinedSceneAdd do nothing" : "");
+    char note[500];
+    snprintf(note, sizeof note, "settings: the game's own streaming settings are not in force (%s); probably a mod with its own DefaultEngine.ini",
+             values);
+    CrashReportSetSettingsNote(note);
+}
+
+// Game thread, at AddToWorld until it has an answer (the console manager is looked up as in FindBudgetCvars)
+void SettingsCheckOnGameThread()
+{
+    if (g_settingsState) return;
+    __try {
+        void** const slot = SeparableSkinConsoleManager();
+        void* const manager = slot ? *slot : nullptr;
+        if (manager) {
+            const auto find = reinterpret_cast<FindCvarFn>(VTable(manager)[kFindVar / 8]);
+            void* c[kSettings];
+            for (int i = 0; i < kSettings; ++i) c[i] = find(manager, kSetting[i].name, false);
+            if (c[0]) { SettingsCheck(c); return; }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("[streambudget] fault while reading the game's streaming settings: not checked");
+        g_settingsState = -1;
+        return;
+    }
+    if (++g_settingsTries >= 2000) g_settingsState = -1;
 }
 
 uint64_t AddHook(uint64_t world, uint64_t level, uint64_t xform, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8)
@@ -385,6 +449,7 @@ void StreamGranBeforeAdd(bool considerTimeLimit)
     NavQueryPriorityOnGameThread();  // NavQueryPriority (npcs/nav_query_priority.cpp): two loads per call once settled
     FoliageDetailTrimOnGameThread(); // FoliageDetailTrim (render/foliage_detail_trim.cpp): a few loads per call once settled
     PhysicsSubstepCapOnGameThread(); // PhysicsSubstepCap (physics/physics_substep_cap.cpp): two loads per call once settled
+    SettingsCheckOnGameThread();     // once per start: are the game's own streaming settings in force? (S-161)
     if (!considerTimeLimit) return;  // without the time limit the call registers everything (granularity 0)
     const int key = g_key.load(std::memory_order_relaxed);
     const int budgetKey = g_budgetKey.load(std::memory_order_relaxed);
@@ -488,7 +553,25 @@ void StreamBudgetTestSetup(void* slice, void* async)
     g_budgetLoggedKey = 0;
     g_budgetGaveUp = false;
     g_budgetFindTries = 0;
+    g_sliceLeft = g_asyncLeft = LeftAlone{};
+    g_budgetLeftAloneLogs = 0;
+    g_budgetLeftAlone.store(0);
 }
+
+unsigned StreamBudgetLeftAlone(unsigned* lines)
+{
+    if (lines) *lines = static_cast<unsigned>(g_budgetLeftAloneLogs);
+    return g_budgetLeftAlone.load();
+}
+
+void StreamSettingsTestSetup(void* slice, void* enabled, void* asyncInit, void* preRegister)
+{
+    g_settingsState = g_settingsTries = 0;
+    void* const c[kSettings] = {slice, enabled, asyncInit, preRegister};
+    if (slice) SettingsCheck(c);
+}
+
+int StreamSettingsState() { return g_settingsState; }
 
 // StreamInHeavySkipMs (worker heavyskip 2026-11-23, design: option B of the ismdesign study; review fixes S1/S2/N1-N8
 // the same day; S-028; [Fixes] StreamInHeavySkipMs, public default 0, live; hidden
@@ -815,11 +898,15 @@ void StreamGranLogStats()
 {
     if (!g_active) return;
     StreamHeavySkipLogStats();  // StreamInHeavySkipMs: only when something changed
-    {   // StreamInBudget: only when its sets changed
+    {   // StreamInBudget: only when its sets changed, or values were left alone much more often (counted per variable)
         static unsigned lastBudgetSets = 0;
-        if (g_budgetSets != lastBudgetSets) {
+        static unsigned leftSaid = 0;  // said again only when the count has doubled
+        const unsigned left = g_budgetLeftAlone.load(std::memory_order_relaxed);
+        if (g_budgetSets != lastBudgetSets || left > 2 * leftSaid) {
             lastBudgetSets = g_budgetSets;
-            Log("[streambudget] stats: %u sets, key %d", g_budgetSets, g_budgetKey.load(std::memory_order_relaxed));
+            leftSaid = left;
+            Log("[streambudget] stats: %u sets, key %d, values left alone %u times", g_budgetSets,
+                g_budgetKey.load(std::memory_order_relaxed), left);
         }
     }
     // only when something changed since the last line (rev130m SG-N1); the counters are the game thread's, read unlocked

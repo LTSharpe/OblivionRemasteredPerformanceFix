@@ -1,5 +1,6 @@
 // Reads OblivionPerfFix.ini (next to the DLL) into a Config. A missing key keeps its default from common.h.
-// main.cpp calls this at start-up and then every second (MonitorThread), so most fixes can be switched live.
+// main.cpp calls this at start-up and then whenever the ini or the custom ini changed (MonitorThread looks once a second:
+// IniRound in ini_round.cpp), so most fixes can be switched live. The result must depend on the two files alone.
 #include "common.h"
 
 #include <algorithm>
@@ -33,6 +34,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.starlightWorldChangeFix = get(L"Fixes", L"StarlightWorldChangeFix", c.starlightWorldChangeFix) != 0;
     c.starlightLoadFix = get(L"Fixes", L"StarlightLoadFix", c.starlightLoadFix) != 0;
     c.persuasionSubtitleFix = get(L"Fixes", L"PersuasionSubtitleFix", c.persuasionSubtitleFix) != 0;
+    c.ghostRemainsFix = get(L"Fixes", L"GhostRemainsFix", c.ghostRemainsFix) != 0;
     c.taskMapReadGuard = get(L"Fixes", L"TaskMapReadGuard", c.taskMapReadGuard) != 0;
     c.pairedRefLoadedGuard = get(L"Fixes", L"PairedRefLoadedGuard", c.pairedRefLoadedGuard) != 0;
     c.goneObjectCommandGuard = get(L"Fixes", L"GoneObjectCommandGuard", c.goneObjectCommandGuard) != 0;
@@ -40,11 +42,15 @@ Config LoadConfig(const wchar_t* iniPath)
     c.riddenHorseRemovalFix = get(L"Fixes", L"RiddenHorseRemovalFix", c.riddenHorseRemovalFix) != 0;
     c.dialogueSubtitlesSettingFixObsolete = get(L"Fixes", L"DialogueSubtitlesSettingFix", -1);  // removed key: logged only
     c.effectShaderAfterLoadFix = get(L"Fixes", L"EffectShaderAfterLoadFix", c.effectShaderAfterLoadFix) != 0;
+    c.activeEffectShaderAfterLoadFix = get(L"Fixes", L"ActiveEffectShaderAfterLoadFix", c.activeEffectShaderAfterLoadFix) != 0;
     c.bowSneakAttackFix = get(L"Fixes", L"BowSneakAttackFix", c.bowSneakAttackFix) != 0;
     c.stuckEffectLookFix = get(L"Fixes", L"StuckEffectLookFix", c.stuckEffectLookFix) != 0;
     c.switchLookRestoreFix = get(L"Fixes", L"SwitchLookRestoreFix", c.switchLookRestoreFix) != 0;
+    c.switchLookApplyFix = get(L"Fixes", L"SwitchLookApplyFix", c.switchLookApplyFix) != 0;
     c.mapTitleFix = get(L"Fixes", L"MapTitleFix", c.mapTitleFix) != 0;
     c.persuasionWheelResetFix = get(L"Fixes", L"PersuasionWheelResetFix", c.persuasionWheelResetFix) != 0;
+    c.dialogueWeaponShadowFix = get(L"Fixes", L"DialogueWeaponShadowFix", c.dialogueWeaponShadowFix) != 0;
+    c.persuasionReturnLineFix = get(L"Fixes", L"PersuasionReturnLineFix", c.persuasionReturnLineFix) != 0;
     c.gateParentStateFix = get(L"Fixes", L"GateParentStateFix", c.gateParentStateFix) != 0;
     c.worldSoundPositionFix = get(L"Fixes", L"WorldSoundPositionFix", c.worldSoundPositionFix) != 0;
     c.swimSoundPositionFix = get(L"Fixes", L"SwimSoundPositionFix", c.swimSoundPositionFix) != 0;
@@ -81,6 +87,26 @@ Config LoadConfig(const wchar_t* iniPath)
     c.hdrMenuBackground = get(L"Fixes", L"HdrMenuBackground", c.hdrMenuBackground) != 0;
     c.hdrSaveThumbnail = get(L"Fixes", L"HdrSaveThumbnail", c.hdrSaveThumbnail) != 0;
     c.restoreFsrAfterAltTab = get(L"Fixes", L"RestoreFsrAfterAltTab", c.restoreFsrAfterAltTab) != 0;
+    c.questMenuGamepadAFix = get(L"Fixes", L"QuestMenuGamepadAFix", c.questMenuGamepadAFix) != 0;
+    c.hudWeaponIconFix = get(L"Fixes", L"HudWeaponIconFix", c.hudWeaponIconFix) != 0;
+    c.waterReflectionFogFix = get(L"Fixes", L"WaterReflectionFogFix", c.waterReflectionFogFix) != 0;
+    c.rayHitCloudShade = get(L"Fixes", L"RayHitCloudShade", c.rayHitCloudShade);
+    c.rayTracedLeavesFix = get(L"Fixes", L"RayTracedLeavesFix", c.rayTracedLeavesFix) != 0;
+    c.landscapeRtRefitSkip = get(L"Fixes", L"LandscapeRtRefitSkip", c.landscapeRtRefitSkip);
+    c.skyCaptureSpread = get(L"Fixes", L"SkyCaptureSpread", c.skyCaptureSpread);
+    c.engineAsyncComputeOff = get(L"Fixes", L"EngineAsyncComputeOff", c.engineAsyncComputeOff);
+    c.waterReflectionRayTraced = get(L"Fixes", L"WaterReflectionRayTraced", c.waterReflectionRayTraced);
+    if (c.waterReflectionRayTraced != 2) c.waterReflectionRayTraced = c.waterReflectionRayTraced != 0;  // any other value: as 1, as before there was a 2
+    c.fgCopySkip = get(L"Fixes", L"FgCopySkip", c.fgCopySkip) != 0;
+    c.naniteReadbackTrim = get(L"Fixes", L"NaniteReadbackTrim", c.naniteReadbackTrim);
+    c.deepWaterBedSkip = get(L"Fixes", L"DeepWaterBedSkip", c.deepWaterBedSkip);
+    c.waterRaySortGroups = get(L"Fixes", L"WaterRaySortGroups", c.waterRaySortGroups);
+    c.rtDeadInstanceTrim = get(L"Fixes", L"RtDeadInstanceTrim", c.rtDeadInstanceTrim);
+    c.lightShaftZeroSkip = get(L"Fixes", L"LightShaftZeroSkip", c.lightShaftZeroSkip);
+    c.waterFarTrees = get(L"Fixes", L"WaterFarTrees", c.waterFarTrees) == 1;
+    c.rayHitSunReach = std::clamp(get(L"Fixes", L"RayHitSunReach", c.rayHitSunReach), 0, 10);
+    c.waterFarLandFit = get(L"Fixes", L"WaterFarLandFit", c.waterFarLandFit);  // 0, 1, 2; the far list takes anything else as 0 and says so
+    c.waterReflectionSkyLight = get(L"Fixes", L"WaterReflectionSkyLight", c.waterReflectionSkyLight) != 0;
     c.lumenKeepArrayCapacity = get(L"Fixes", L"LumenKeepArrayCapacity", c.lumenKeepArrayCapacity) != 0;
     c.lumenGroupsPrior = get(L"Fixes", L"LumenGroupsPrior", c.lumenGroupsPrior);
     if (c.lumenGroupsPrior < 0) c.lumenGroupsPrior = 0;
@@ -150,10 +176,13 @@ Config LoadConfig(const wchar_t* iniPath)
     c.farPawnMoveMaxStepMs = get(L"Fixes", L"FarPawnMoveMaxStepMs", c.farPawnMoveMaxStepMs);
     c.createPreload = get(L"Fixes", L"CreatePreload", c.createPreload);
     c.createPreloadNear = get(L"Fixes", L"CreatePreloadNear", c.createPreloadNear);
+    c.oldWindowNullShowSkip = get(L"Fixes", L"OldWindowNullShowSkip", c.oldWindowNullShowSkip);
     c.otFrameTrim = get(L"Fixes", L"OtFrameTrim", c.otFrameTrim);
     c.looseMissCache = get(L"Fixes", L"LooseMissCache", c.looseMissCache);
     c.menuFileCache = get(L"Fixes", L"MenuFileCache", c.menuFileCache);
     c.menuFileCache = c.menuFileCache != 0 ? 1 : 0;
+    c.oldRowsSlim = get(L"Fixes", L"OldRowsSlim", c.oldRowsSlim);
+    if (c.oldRowsSlim) c.oldRowsSlim = 1;  // the public build has no compare mode: 2 reads as on
     c.prePlacedRecordGuard = get(L"Fixes", L"PrePlacedRecordGuard", c.prePlacedRecordGuard);
     if (c.prePlacedRecordGuard < 0 || c.prePlacedRecordGuard > 2) c.prePlacedRecordGuard = 1;  // 0 off, 1 on, 2 old exit; else on
     c.headCancelNoWait = get(L"Fixes", L"HeadCancelNoWait", c.headCancelNoWait) != 0 ? 1 : 0;
@@ -161,8 +190,13 @@ Config LoadConfig(const wchar_t* iniPath)
     c.furnitureStandUpFix = get(L"Fixes", L"FurnitureStandUpFix", c.furnitureStandUpFix) != 0;
     c.armsAfterSwimFix = get(L"Fixes", L"ArmsAfterSwimFix", c.armsAfterSwimFix) != 0;
     c.sceneClockCarry = get(L"Fixes", L"SceneClockCarry", c.sceneClockCarry) != 0;
+    c.listRowStaleHighlightFix = get(L"Fixes", L"ListRowStaleHighlightFix", c.listRowStaleHighlightFix) != 0;
     c.weaponCameraStateFix = get(L"Fixes", L"WeaponCameraStateFix", c.weaponCameraStateFix) != 0;
+    c.gamepadListHoverFix = get(L"Fixes", L"GamepadListHoverFix", c.gamepadListHoverFix) != 0;
+    c.bowZoomReturnFix = get(L"Fixes", L"BowZoomReturnFix", c.bowZoomReturnFix) != 0;
     c.compassMountedHeadingFix = get(L"Fixes", L"CompassMountedHeadingFix", c.compassMountedHeadingFix) != 0;
+    c.crimeBlockOverflowFix = get(L"Fixes", L"CrimeBlockOverflowFix", c.crimeBlockOverflowFix) != 0;
+    c.noMonitorCrashFix = get(L"Fixes", L"NoMonitorCrashFix", c.noMonitorCrashFix) != 0;
     c.cloudEmptyLayerFix = get(L"Fixes", L"CloudEmptyLayerFix", c.cloudEmptyLayerFix);
     if (c.cloudEmptyLayerFix < 0 || c.cloudEmptyLayerFix > 2) c.cloudEmptyLayerFix = 0;
     c.horseTurnDeadBand = get(L"Fixes", L"HorseTurnDeadBand", c.horseTurnDeadBand);
@@ -200,6 +234,7 @@ Config LoadConfig(const wchar_t* iniPath)
         c.unfreezeClothSkip = v != 0 ? 1 : 0;
     }
     c.unfreezeClothCarry = get(L"Fixes", L"UnfreezeClothCarry", c.unfreezeClothCarry) != 0 ? 1 : 0;
+    c.clothBuildFar = get(L"Fixes", L"ClothBuildFar", c.clothBuildFar) != 0 ? 1 : 0;
     c.equipRefreshOneSpawn = get(L"Fixes", L"EquipRefreshOneSpawn", c.equipRefreshOneSpawn) != 0 ? 1 : 0;
     c.equipRefreshKeepActor = get(L"Fixes", L"EquipRefreshKeepActor", c.equipRefreshKeepActor) != 0 ? 1 : 0;
     {
@@ -207,6 +242,9 @@ Config LoadConfig(const wchar_t* iniPath)
         c.equipRefreshKeepCloth = v == 1 || v == 2 ? v : 0;
     }
     c.clothRegisterLiteRefresh = get(L"Fixes", L"ClothRegisterLiteRefresh", c.clothRegisterLiteRefresh) != 0 ? 1 : 0;
+    c.appearanceRefreshCloth = get(L"Fixes", L"AppearanceRefreshCloth", c.appearanceRefreshCloth);  // any value but 0 is 1 (the setter)
+    c.menuFigureKeepCloth = get(L"Fixes", L"MenuFigureKeepCloth", c.menuFigureKeepCloth);
+    if (c.menuFigureKeepCloth) c.menuFigureKeepCloth = 1;  // the public build has no lab value: 2 reads as on
     c.rigVmHashMemo = get(L"Fixes", L"RigVmHashMemo", c.rigVmHashMemo);
     c.rigLogicMapCache = get(L"Fixes", L"RigLogicMapCache", c.rigLogicMapCache);
     c.rtSceneBufferKeep = get(L"Fixes", L"RtSceneBufferKeep", c.rtSceneBufferKeep);
@@ -224,6 +262,12 @@ Config LoadConfig(const wchar_t* iniPath)
     c.rtSceneGrowToPeak = get(L"Fixes", L"RtSceneBufferGrowToPeak", c.rtSceneGrowToPeak) != 0 ? 1 : 0;  // s001load / s001port
     c.loadPeakKeepsBack = get(L"Fixes", L"LoadPeakKeepsBack", c.loadPeakKeepsBack) != 0 ? 1 : 0;  // s001fix / s001port
     c.loadPeakKeepsBackMarginMB = get(L"Fixes", L"LoadPeakKeepsBackMarginMB", c.loadPeakKeepsBackMarginMB);  // hidden
+    c.loadPeakHandBackInScreen = get(L"Fixes", L"LoadPeakHandBackInScreen", c.loadPeakHandBackInScreen);  // loadafter
+    c.loadPeakHandBackInScreen = c.loadPeakHandBackInScreen != 0 ? 1 : 0;
+    c.loadPeakUploadPoolsStay = get(L"Fixes", L"LoadPeakUploadPoolsStay", c.loadPeakUploadPoolsStay);  // loadspread
+    if (c.loadPeakUploadPoolsStay) c.loadPeakUploadPoolsStay = 1;
+    c.loadPeakUploadPoolsStayReserveMB = get(L"Fixes", L"LoadPeakUploadPoolsStayReserveMB", c.loadPeakUploadPoolsStayReserveMB);  // hidden
+    c.loadPeakUploadPoolsStayLateMB = get(L"Fixes", L"LoadPeakUploadPoolsStayLateMB", c.loadPeakUploadPoolsStayLateMB);  // hidden
     c.loadPeakDrain = get(L"Fixes", L"LoadPeakDrain", c.loadPeakDrain) != 0 ? 1 : 0;  // s001port
     c.loadPeakDrainPages = get(L"Fixes", L"LoadPeakDrainPages", c.loadPeakDrainPages);  // hidden
     c.uploadPagePreGrow = get(L"Fixes", L"UploadPagePreGrow", c.uploadPagePreGrow) != 0 ? 1 : 0;  // s083build
@@ -245,6 +289,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.saveBytesBulk = get(L"Fixes", L"SaveBytesBulk", c.saveBytesBulk);
     c.saveBytesBulkRead = get(L"Fixes", L"SaveBytesBulkRead", c.saveBytesBulkRead);
     c.saveDataBulk = get(L"Fixes", L"SaveDataBulk", c.saveDataBulk);
+    c.saveInflateParallel = get(L"Fixes", L"SaveInflateParallel", c.saveInflateParallel);
     c.saveRefIdIndex = get(L"Fixes", L"SaveRefIdIndex", c.saveRefIdIndex);
     c.saveThumbnailAsync = get(L"Fixes", L"SaveThumbnailAsync", c.saveThumbnailAsync);
     // The public build has one ClothRegisterLite mode (3) and no verify / check / log-only modes (lab 2 and NavLinkFast's 3):
@@ -260,9 +305,11 @@ Config LoadConfig(const wchar_t* iniPath)
     if (c.saveBytesBulkRead) c.saveBytesBulkRead = 1;
     if (c.saveRefIdIndex) c.saveRefIdIndex = 1;
     if (c.saveDataBulk) c.saveDataBulk = 1;
+    if (c.saveInflateParallel) c.saveInflateParallel = 1;
     if (c.saveThumbnailAsync) c.saveThumbnailAsync = 1;
     if (c.taskWaitDeadlockGuard) c.taskWaitDeadlockGuard = 1;          // lab 2 (measure only) reads as on
     if (c.psoCompileThreadPool < -1) c.psoCompileThreadPool = -1;      // 0 the game's, N threads, -1 automatic
+    c.menuCloseExposureFix = get(L"Fixes", L"MenuCloseExposureFix", c.menuCloseExposureFix) != 0;
     c.menuOpenFlashFix = get(L"Fixes", L"MenuOpenFlashFix", c.menuOpenFlashFix) != 0;
     c.vramCounterFix = get(L"Fixes", L"VramCounterFix", c.vramCounterFix) != 0;
     c.shaderScreenAfterDriverChange = get(L"Fixes", L"ShaderScreenAfterDriverChange", c.shaderScreenAfterDriverChange) != 0;
@@ -311,6 +358,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.unfreezeBehindLoading = get(L"Fixes", L"UnfreezeBehindLoadingScreen", c.unfreezeBehindLoading);
     c.unfreezeBehindLoadingFastTravel = get(L"Fixes", L"UnfreezeBehindLoadingScreenFastTravel", c.unfreezeBehindLoadingFastTravel);
     c.drawBehindLoading = get(L"Fixes", L"DrawBehindLoadingScreen", c.drawBehindLoading);
+    c.loadingScreenKeepsMoving = get(L"Fixes", L"LoadingScreenKeepsMoving", c.loadingScreenKeepsMoving);  // loadmove, S-115
     c.mapPopupSpread = get(L"Fixes", L"MapPopupSpread", c.mapPopupSpread);
     c.mapIconKeep = get(L"Fixes", L"MapIconKeep", c.mapIconKeep);
     c.mapLocalListOnce = get(L"Fixes", L"MapLocalListOnce", c.mapLocalListOnce) != 0 ? 1 : 0;
@@ -322,6 +370,7 @@ Config LoadConfig(const wchar_t* iniPath)
         c.mapIconAhead = v > 0 ? (v & 7) | 1 : v != 0 ? 1 : 0;
     }
     c.mapHiddenListLater = get(L"Fixes", L"MapHiddenListLater", c.mapHiddenListLater);  // 2 is a lab value (SetMapColdKeys)
+    c.mapShownListParts = get(L"Fixes", L"MapShownListParts", c.mapShownListParts) != 0 ? 1 : 0;
     c.gpuMenuShot = get(L"Fixes", L"GpuMenuShot", c.gpuMenuShot);
     c.gpuMenuShotSpare = get(L"Fixes", L"GpuMenuShotSpare", c.gpuMenuShotSpare) != 0 ? 1 : 0;
     c.gpuMenuShotSpareUploadAhead = get(L"Fixes", L"GpuMenuShotSpareUploadAhead", c.gpuMenuShotSpareUploadAhead) != 0 ? 1 : 0;  // hidden (spareup)
@@ -332,6 +381,10 @@ Config LoadConfig(const wchar_t* iniPath)
     c.menuPrebuildMB = get(L"Fixes", L"MenuPrebuildMB", c.menuPrebuildMB);
     c.menuPageAhead = get(L"Fixes", L"MenuPageAhead", c.menuPageAhead);
     c.menuPageAheadMB = get(L"Fixes", L"MenuPageAheadMB", c.menuPageAheadMB);
+    c.charPageAhead = std::clamp(get(L"Fixes", L"CharPageAhead", c.charPageAhead), 0, 4);
+    if (c.charPageAhead) c.charPageAhead = 1;  // the public build has no verify or timing mode: 2 to 4 read as on
+    c.tabPageAhead = std::clamp(get(L"Fixes", L"TabPageAhead", c.tabPageAhead), 0, 4);
+    if (c.tabPageAhead) c.tabPageAhead = 1;  // as CharPageAhead
     c.menuPageAheadIdle = get(L"Fixes", L"MenuPageAheadIdle", c.menuPageAheadIdle);
     c.menuPageAheadTabs = get(L"Fixes", L"MenuPageAheadTabs", c.menuPageAheadTabs);
     c.menuPageAheadSlate = get(L"Fixes", L"MenuPageAheadSlate", c.menuPageAheadSlate);
@@ -349,6 +402,11 @@ Config LoadConfig(const wchar_t* iniPath)
     if (c.stringTableMemo) c.stringTableMemo = 1;  // the public build has no verify mode: 2 reads as on
     c.itemSortMemo = get(L"Fixes", L"ItemSortMemo", c.itemSortMemo);
     if (c.itemSortMemo) c.itemSortMemo = 1;  // the public build has no verify mode: 2 reads as on
+    c.settingsPagesSpread = get(L"Fixes", L"SettingsPagesSpread", c.settingsPagesSpread);
+    if (c.settingsPagesSpread) c.settingsPagesSpread = 1;  // the public build has no compare mode: 2 reads as on
+    c.slateCloseFast = get(L"Fixes", L"SlateCloseFast", c.slateCloseFast);
+    if (c.slateCloseFast) c.slateCloseFast = 1;  // the public build has no compare mode: 2 reads as on
+    c.qualityCustomFix = get(L"Fixes", L"QualityCustomFix", c.qualityCustomFix) != 0;
     c.itemTileFast = get(L"Fixes", L"ItemTileFast", c.itemTileFast);
     if (c.itemTileFast) c.itemTileFast = 1;  // the public build has no verify mode: 2 reads as on
     c.mapIconBuildOnce = get(L"Fixes", L"MapIconBuildOnce", c.mapIconBuildOnce);
@@ -369,6 +427,8 @@ Config LoadConfig(const wchar_t* iniPath)
     c.menuPreviewRefreshLater = get(L"Fixes", L"MenuPreviewRefreshLater", c.menuPreviewRefreshLater) != 0 ? 1 : 0;
     c.mapOpenSplitIcons = get(L"Fixes", L"MapOpenSplitIcons", c.mapOpenSplitIcons) != 0 ? 1 : 0;
     c.mapOpenPageFirst = get(L"Fixes", L"MapOpenPageFirst", c.mapOpenPageFirst) != 0;
+    c.pauseOpenPageFirst = std::clamp(get(L"Fixes", L"PauseOpenPageFirst", c.pauseOpenPageFirst), 0, 2);
+    if (c.pauseOpenPageFirst) c.pauseOpenPageFirst = 1;  // the public build has no comparison mode: 2 reads as on
     c.mapLocalCaptureLazy = get(L"Fixes", L"MapLocalCaptureLazy", c.mapLocalCaptureLazy) != 0;
     c.mapLocalCaptureInsideLater = get(L"Fixes", L"MapLocalCaptureInsideLater", c.mapLocalCaptureInsideLater) != 0 ? 1 : 0;
     c.mapLocalShadersAhead = get(L"Fixes", L"MapLocalShadersAhead", c.mapLocalShadersAhead) != 0 ? 1 : 0;
@@ -434,6 +494,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.gcPrepAheadBudgetUs = get(L"Fixes", L"GcPrepAheadBudgetUs", c.gcPrepAheadBudgetUs);    // 100-2000
     c.gcPrepAheadWindowMs = get(L"Fixes", L"GcPrepAheadWindowMs", c.gcPrepAheadWindowMs);    // 200-2000
     c.creatureAnimPreload = get(L"Fixes", L"CreatureAnimPreload", c.creatureAnimPreload) != 0;
+    c.inventoryEffectsBoxFix = get(L"Fixes", L"InventoryEffectsBoxFix", c.inventoryEffectsBoxFix) != 0;
     c.npcDeferAnimInit = get(L"Fixes", L"NpcDeferAnimInit", c.npcDeferAnimInit);
     if (c.npcDeferAnimInit < 0 || c.npcDeferAnimInit > 2) c.npcDeferAnimInit = 0;
     c.pacingFadeAware = get(L"Fixes", L"PacingFadeAware", c.pacingFadeAware);
@@ -469,6 +530,7 @@ Config LoadConfig(const wchar_t* iniPath)
     c.allocatorTrimCopyFloor = get(L"Fixes", L"AllocatorTrimCopyFloor", c.allocatorTrimCopyFloor);
     if (c.allocatorTrimCopyFloor < 0) c.allocatorTrimCopyFloor = 0;
     if (c.allocatorTrimCopyFloor > 512) c.allocatorTrimCopyFloor = 512;
+    c.copyAllocatorShare = get(L"Fixes", L"CopyAllocatorShare", c.copyAllocatorShare ? 1 : 0) != 0;
     c.logFile = get(L"General", L"LogFile", c.logFile) != 0;
     c.gpuCrashReport = get(L"General", L"GpuCrashReport", c.gpuCrashReport) != 0;
     c.gpuMemoryRecord = get(L"General", L"GpuMemoryRecord", c.gpuMemoryRecord) != 0;
@@ -479,6 +541,11 @@ Config LoadConfig(const wchar_t* iniPath)
     if (c.hangReportSeconds > 120) c.hangReportSeconds = 120;
     c.gpuPassMarkers = get(L"General", L"GpuPassMarkers", c.gpuPassMarkers);
     c.statsIntervalSeconds = get(L"General", L"StatsIntervalSeconds", c.statsIntervalSeconds);
+    c.menuLoadKeep = get(L"Fixes", L"MenuLoadKeep", c.menuLoadKeep);
+    c.menuLoadKeepMB = get(L"Fixes", L"MenuLoadKeepMB", c.menuLoadKeepMB);
+    if (c.menuLoadKeepMB < 1) c.menuLoadKeepMB = 1;
+    if (c.menuLoadKeepMB > 1024) c.menuLoadKeepMB = 1024;
+    if (c.menuLoadKeep) c.menuLoadKeep = 1;  // the public build has no observe mode: 2 reads as on
     return c;
 }
 

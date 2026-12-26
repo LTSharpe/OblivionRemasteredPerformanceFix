@@ -1146,6 +1146,7 @@ bool MapIconBuildOnceFind(const GameModule& game, MapIconBuildOnceSites* out)
     out->showFn = RipTarget(out->show, 1, 5);
     out->pageFn = RipTarget(out->page2, 1, 5);
     out->allFn = RipTarget(out->all, 1, 5);
+    if (uint8_t* const behind = PauseOpenPageBehind(out->allFn); behind != out->allFn) out->allFn = behind, out->allBehind = true;  // PauseOpenPageFirst holds the call
     if (RipTarget(out->page4, 1, 5) != out->pageFn) return false;
     if (!Callable(out->showFn, kShowFn) || !Callable(out->pageFn, kPageFn) || !Callable(out->allFn, kAllFn)) return false;
     // the build: its teardown, its function, the two block call sites
@@ -1297,6 +1298,7 @@ bool InstallMapIconBuildOnce(bool beforeGameCode)
     ok = ok && rel(sites[ns++], s.page2, t + 96 + 16 * 2, 0xE8, 5);
     ok = ok && rel(sites[ns++], s.page4, t + 96 + 16 * 2, 0xE8, 5);
     ok = ok && rel(sites[ns++], s.all, t + 96 + 16 * 3, 0xE8, 5);
+    if (s.allBehind) memcpy(sites[ns - 1].bytes, s.all, 5);  // PauseOpenPageFirst keeps the call (it needs the block's registers) and calls ours below
     ok = ok && rel(sites[ns++], s.tear, t, 0xE8, 7);
     ok = ok && rel(sites[ns++], s.ui, t + 96, 0xE9, 7);
     const int nBase = ns;
@@ -1324,6 +1326,7 @@ bool InstallMapIconBuildOnce(bool beforeGameCode)
             return Fail("could not write a call site (another mod's hook there?)");
         }
     }
+    if (s.allBehind) PauseOpenPageChain(t + 96 + 16 * 3);
     g_mem = t;
     g_installed = true;
     g_fourthOn = fourth;

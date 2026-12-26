@@ -123,11 +123,8 @@ struct Stats {
     uint64_t loads, us, wanted, rooted, already, skipped, capped, clusterMember, outOfMenu, unknownClass, unrooted;
 } g_s = {};
 
-// ---- the FName pool (the shared scan in core/mem.cpp, as diagnostics/tick_split.cpp; found once on the monitor thread) ----
+// ---- the FName pool (core/mem.cpp GameNamesTick; taken once on the monitor thread, MenuLoadKeepTick) ----
 std::atomic<const uint8_t*> g_pool{nullptr};
-std::atomic<bool> g_poolSearched{false};
-
-const uint8_t* FindNamePool() { return FindFNamePool(Game()); }  // core/mem.cpp: the shared scan (S-103)
 
 // An object's own name ("Texture2D", "WBP_ModernMenu_Dialog_C"), or false.
 bool ObjectName(const void* obj, char* out, size_t size)
@@ -780,14 +777,21 @@ void SetMenuInputContextCache(int mode)
 // Monitor thread, about once a second: find the FName pool (once) while the key is on.
 void MenuLoadKeepTick()
 {
-    static int tries = 0;
-    if (!g_orig || !g_mode.load(std::memory_order_relaxed) || g_poolSearched.load() || ++tries > 5) return;
-    const uint8_t* const pool = FindNamePool();
-    g_pool.store(pool, std::memory_order_release);
-    if (pool) {
-        g_poolSearched.store(true);
-        Log("[menuloadkeep] FName pool at exe+0x%X", static_cast<unsigned>(pool - Game().base));
-    } else Log("[menuloadkeep] FName pool not found (try %d of 5): no class is known, nothing is kept", tries);
+    if (!g_orig || !g_mode.load(std::memory_order_relaxed)) return;
+    if (TakeGameNames(g_pool))  // no limit of tries: the game can begin long after our set-up (#128)
+        Log("[menuloadkeep] FName pool at exe+0x%X", static_cast<unsigned>(g_pool.load() - Game().base));
+}
+bool MenuLoadKeepTestTick()  // self-test: true = one round without the name table has taken it
+{
+    const TryLoadFn savedOrig = g_orig;
+    const int savedMode = g_mode.exchange(1);
+    const uint8_t* const savedPool = g_pool.exchange(nullptr);
+    static uint8_t dummy[16];
+    g_orig = reinterpret_cast<TryLoadFn>(&dummy[0]);  // only tested for non-null here
+    MenuLoadKeepTick();
+    g_orig = savedOrig;
+    g_mode.store(savedMode);
+    return g_pool.exchange(savedPool) != nullptr;
 }
 
 void LogMenuLoadKeepStats()

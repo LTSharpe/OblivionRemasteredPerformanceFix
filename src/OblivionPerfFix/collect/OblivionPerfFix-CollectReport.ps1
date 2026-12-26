@@ -47,7 +47,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$ScriptVersion = '4'
+$ScriptVersion = '6'
 $script:TextCap = 4MB    # per text file: the start (up to 64 KB) and the newest part are kept above this (smaller when the zip is too big)
 $HeadBytes = 64KB
 $MaxEvents = 60
@@ -483,6 +483,11 @@ function Get-FallbackSummary([string[]]$dirs, [string]$sysText) {
                 $gp = $lines | Where-Object { $_ -match "\[mem\] the game's GPU: " } | Select-Object -First 1
                 if ($gp -and $gp -match "\[mem\] (the game's GPU: .+)$") { $o.Add($Matches[1]) }
             }
+            # the game's own streaming settings missing, and the last message box the game opened (log lines [streambudget], [box])
+            $st = $lines | Where-Object { $_ -match "\[streambudget\] NOTE: the game's own streaming settings" } | Select-Object -First 1
+            if ($st -and $st -match "NOTE: (the game's own streaming settings.+?)\. Probably") { $o.Add('settings: ' + $Matches[1] + ' (probably a mod with its own DefaultEngine.ini)') }
+            $bx = @($lines) + @((Get-TailTextOf $log.FullName 256KB) -split "`r?`n") | Where-Object { $_ -match '\[box\] the game shows a message box: ' } | Select-Object -Last 1
+            if ($bx -and $bx -match '^(\S+ \S+) .*?\[box\] (the game shows a message box: .+)$') { $o.Add('last message of the game (' + $Matches[1] + '): ' + $(if ($Matches[2].Length -gt 700) { $Matches[2].Substring(0, 700) + '...' } else { $Matches[2] })) }
             $rx = New-Object System.Text.RegularExpressions.Regex '\[mods\] (?<name>\S+)(?<flag> \((?:exe|OPF)\))? \[(?<cls>[^:\]]+): [^\]]*\] 0x\w+ size 0x\w+ stamp 0x\w+ version (?<ver>[\d.]+) \| (?<prod>[^|]*) \| (?<desc>[^|]*) \|'
             $sysCls = 'System32', 'SysWOW64', 'WinSxS', 'Windows', 'driver store'
             $mods = New-Object System.Collections.Generic.List[string]
@@ -553,6 +558,23 @@ function Get-CrashFolderInfo($cf) {
         } catch { }
     }
     return [pscustomobject]@{ Folder = $cf; Name = $cf.Name; When = $when; ProcId = $cpid; Start = $cstart; Match = $false }
+}
+function Test-CrashFiles($cf) {
+    # does this crash folder hold any file that is collected?
+    return [bool]@(Get-ChildItem -LiteralPath $cf.FullName -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -eq 'CrashContext.runtime-xml' -or $_.Extension -eq '.log' -or $_.Name -eq 'UEMinidump.dmp' }).Count
+}
+function Get-CrashLine([string]$line) {
+    # a line of the crash folder list with what really happened to that folder's files
+    if (-not $line.EndsWith('{FILES}')) { return $line }
+    $name = ($line -split '  ')[0]
+    $text = 'INCLUDED'
+    if (-not @($zipItems | Where-Object { $_.Entry -like "game-crashes/$name/*" }).Count) {
+        $cf = $crashFolders | Where-Object { $_.Name -eq $name } | Select-Object -First 1
+        if ($cf -and (Test-CrashFiles $cf)) { $text = 'chosen, but none of its files is in the zip (see the notes)' }
+        else { $text = 'EMPTY: chosen, but it holds no CrashContext.runtime-xml, no .log file and no UEMinidump.dmp' }
+    }
+    return $line.Replace('{FILES}', $text)
 }
 function Test-CrashMatch($ci, $rec) {
     # does this crash folder belong to the game session of the newest record?
@@ -650,7 +672,13 @@ if ($crashAll.Count) {
     $crashFolders = @($pick | ForEach-Object { $_.Folder })
     foreach ($ci in $crashAll) {
         $inc = 'not included'
-        if ($pick | Where-Object { $_.Name -eq $ci.Name }) { $inc = 'INCLUDED' }
+        if ($pick | Where-Object { $_.Name -eq $ci.Name }) {
+            # chosen; what it says in manifest.txt is settled when the zip is made ({FILES} = are any of its files in it?)
+            $inc = '{FILES}'
+            if (-not (Test-CrashFiles $ci.Folder)) {
+                Note "the game's crash folder $($ci.Name) holds no CrashContext.runtime-xml, no .log file and no UEMinidump.dmp: there was nothing to collect from it"
+            }
+        }
         $pidText = 'process id unknown'
         if ($ci.ProcId) { $pidText = 'process id ' + $ci.ProcId }
         $crashList.Add(('{0}  file time {1}  {2}  {3}' -f $ci.Name, $ci.When.ToString('yyyy-MM-dd HH:mm:ss'), $pidText, $inc))
@@ -817,7 +845,7 @@ function Invoke-Collect([bool]$withDump) {
         $label = 'mod'
         if ($multi) { $parts = @($m -split '[\\/]' | Where-Object { $_ }); $label = 'mod/' + ((@($parts | Select-Object -Last 2) -join '-') -replace '[^A-Za-z0-9._-]', '_') }
         $files = @()
-        foreach ($p in 'OblivionPerfFix.ini', 'OblivionPerfFix*.log', 'OblivionPerfFix-crash*.txt', 'OblivionPerfFix-gpu*.txt') {
+        foreach ($p in 'OblivionPerfFix.ini', 'OblivionPerfFixCustom.ini', 'OblivionPerfFix*.log', 'OblivionPerfFix-crash*.txt', 'OblivionPerfFix-gpu*.txt') {
             $files += @(Get-ChildItem -LiteralPath $m -Filter $p -File -ErrorAction SilentlyContinue)
         }
         $files = @($files | Sort-Object FullName -Unique)
@@ -842,7 +870,8 @@ function Invoke-Collect([bool]$withDump) {
         }
         $label = 'mo2/' + (((Protect-Text $rel) -split '[\\/]' | Where-Object { $_ }) -join '-' -replace '[^A-Za-z0-9._-]', '_')
         $files = @()
-        foreach ($p in 'OblivionPerfFix*.log', 'OblivionPerfFix-crash*.txt', 'OblivionPerfFix-gpu*.txt') {
+        # (and the player's own settings file: the DLL creates it while the game runs, so it can land here too)
+        foreach ($p in 'OblivionPerfFixCustom.ini', 'OblivionPerfFix*.log', 'OblivionPerfFix-crash*.txt', 'OblivionPerfFix-gpu*.txt') {
             $files += @(Get-ChildItem -LiteralPath $m -Filter $p -File -ErrorAction SilentlyContinue)
         }
         foreach ($f in @($files | Sort-Object FullName -Unique)) { Add-TextFile ("$label/" + $f.Name) $f.FullName }
@@ -915,7 +944,7 @@ function Invoke-Collect([bool]$withDump) {
         [void]$mf.AppendLine(('  {0}  ({1} bytes, {2})' -f (Protect-Entry $i.Entry), $i.Bytes, $tt))
     }
     [void]$mf.AppendLine('  manifest.txt')
-    if ($crashList.Count) { [void]$mf.AppendLine(''); [void]$mf.AppendLine("The game's crash folders (newest first; which belong to the same game session as the newest record of the mod):"); foreach ($l in $crashList) { [void]$mf.AppendLine('  ' + (Protect-Text $l)) } }
+    if ($crashList.Count) { [void]$mf.AppendLine(''); [void]$mf.AppendLine("The game's crash folders (newest first; which belong to the same game session as the newest record of the mod):"); foreach ($l in $crashList) { [void]$mf.AppendLine('  ' + (Protect-Text (Get-CrashLine $l))) } }
     if ($notes.Count) { [void]$mf.AppendLine(''); [void]$mf.AppendLine('Notes:'); foreach ($n in $notes) { [void]$mf.AppendLine('  ' + (Protect-Text $n)) } }
     Add-Text 'manifest.txt' $mf.ToString() 'manifest'
 }

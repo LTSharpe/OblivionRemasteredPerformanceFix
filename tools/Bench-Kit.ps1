@@ -94,9 +94,13 @@ foreach ($d in 'tools', 'bench', 'mods', 'fix') {
 
 if ($VerdictFrom) { $Mode = 'GpuCheck' } else {
 # ---------------------------------------------------------------- the game
-try { $game = Get-OblivionGame } catch { Stop-Kit "Oblivion Remastered was not found: $($_.Exception.Message)`nThe benchmark needs the Steam build of the game (the Game Pass version is not supported). For a copy of it outside Steam's libraries, set OBLIVION_GAME_DIR to the game root folder." }
+try { $game = Get-OblivionGame } catch { Stop-Kit "Oblivion Remastered was not found: $($_.Exception.Message)`nThe benchmark finds the Steam build of the game and the Xbox / PC Game Pass build (XboxGames folder on any drive). For a copy of it somewhere else, set OBLIVION_GAME_DIR to the game folder (the one with OblivionRemastered inside; on Game Pass the Content folder) or to the folder that holds the game exe (Binaries\Win64 or Binaries\WinGDK)." }
 $win64 = $game.Win64
-$running = Get-Process OblivionRemastered-Win64-Shipping -ErrorAction SilentlyContinue
+if ($game.Layout -eq 'WinGDK') {
+    Say 'On Game Pass the benchmark cannot protect your save files (it does not know where that version keeps them): it never loads or changes a save, but back up your saves if they matter to you.'
+    Say 'Xbox / PC Game Pass copy found. The benchmark starts its exe directly (not through the Xbox app) and has not been tried on Game Pass yet: if the game does not start, the benchmark stops with a message, and a report on GitHub would help.'
+}
+$running = Get-Process (Get-OblivionProcessNames) -ErrorAction SilentlyContinue
 if ($running) {
     # a game this kit's benchmark left at the main menu is closed; any other (the player's own) must be closed first
     $sessFile = Join-Path (Get-BenchRuntimeDir $root) 'bench-session.json'
@@ -286,7 +290,7 @@ if ($cap -and $rendered -ge 0.95 * $cap) {
     $lines.Add('Something else holds the frame rate: V-Sync, a frame cap in the driver, or short stalls. Your settings have room here.')
 }
 $lines.Add('')
-$lines.Add('Change settings in the game (start it from Steam as usual, change them, quit), then run Check-GPU.cmd again.')
+$lines.Add('Change settings in the game (start the game as usual, change them, quit), then run Check-GPU.cmd again.')
 $lines.Add("Your settings and saves are as you left them. Details: $(Join-Path $runDir 'report.md')")
 Head 'Result'
 $lines | ForEach-Object { Say "  $_" }

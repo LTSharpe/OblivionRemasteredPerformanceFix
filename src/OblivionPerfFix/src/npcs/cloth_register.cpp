@@ -310,6 +310,7 @@ struct Pending {
     void* lastProxy;  // lite mode: the proxy object the latest build left in the component
     int rec = -1;     // lite mode: the latest lite build's record (g_recs), or -1
     bool keepOpen = false;  // EquipRefreshKeepCloth 1: opened by a Blueprint rebuild of a component with no entry (not a registration)
+    bool apprOpen = false;  // AppearanceRefreshCloth: opened by a rebuild inside a RefreshAppearance window (component with no entry)
 };
 constexpr int kMaxPending = 64;
 Pending g_pending[kMaxPending];
@@ -794,12 +795,7 @@ const void* OuterOf(const uint8_t* obj)
 using GetObjFn = void* (*)(const uint8_t* comp);
 GetObjFn g_getAsset = nullptr, g_getPhys = nullptr;  // USkinnedMeshComponent::GetSkinnedAsset / GetPhysicsAsset
 uint32_t g_collOff = 0;                               // UChaosClothComponent::PropertyCollections (TArray of TSharedPtr, 16 bytes)
-struct KeepSnap {
-    const uint8_t* comp;
-    void *proxy, *ctrl, *asset, *phys, *collData;
-    int32_t collNum;
-    void* coll[4];
-};
+using KeepSnap = ClothInputs;  // common.h (menu_figure.cpp keeps such a record too)
 constexpr int kMaxSnaps = 256;
 KeepSnap g_snaps[kMaxSnaps];
 int g_numSnaps = 0, g_nextSnap = 0;
@@ -826,9 +822,20 @@ bool KeepClothInputs(uint8_t* comp, KeepSnap* out)
     return true;
 }
 
+// AppearanceRefreshCloth (worker menucut, 2026-12-11; S-051): 0 off, 1 every cloth build of a component inside one Blueprint
+// RefreshAppearance call lite and the one left at the call's end completed in place (identical). Its lab value 2 (an unchanged
+// part's rebuild left out for every caller) is gone: MenuFigureKeepCloth does that for the menu's character only (menu_figure.cpp).
+// Window depth on the game thread.
+std::atomic<int> g_apprMode{0};
+int g_apprDepth = 0;
+
 // after every proxy build through the three hooks (mode 2 only; a live switch to 2 starts with no records = nothing left out)
-void KeepClothRecord(uint8_t* comp)
+void KeepClothRecord(uint8_t* comp, char path)
 {
+    if (MenuFigureWants()) {  // MenuFigureKeepCloth: the menu character's parts, in a table of their own
+        ClothInputs in{};
+        MenuFigureBuilt(comp, KeepClothInputs(comp, &in) ? &in : nullptr, path);
+    }
     if (g_keepCloth.load(std::memory_order_relaxed) != 2) return;
     KeepSnap now{};
     const bool ok = KeepClothInputs(comp, &now) && now.proxy;
@@ -962,7 +969,7 @@ void OnRegisterRecreateBody(uint8_t* comp)
 void OnRegisterRecreateHook(uint8_t* comp)
 {
     OnRegisterRecreateBody(comp);
-    KeepClothRecord(comp);  // EquipRefreshKeepCloth 2: what this proxy was built from
+    KeepClothRecord(comp, 'R');  // EquipRefreshKeepCloth 2, MenuFigureKeepCloth: what this proxy was built from
 }
 
 void NoteRebuild(uint8_t* comp)
@@ -977,31 +984,87 @@ void NoteRebuild(uint8_t* comp)
 void TrackRebuild(uint8_t* comp);  // lab b-last tracking (below)
 void TrackBounds(uint8_t* comp);
 
+// ---- AppearanceRefreshCloth: the rebuilds inside a RefreshAppearance window (game thread) ----
+// Every player-menu open (inventory, character, magic, pause, map) runs the menu Blueprint's RefreshAppearance(flags) on the
+// character it shows; the character's appearance refresh (actor vtable +0xAA8) calls each worn piece's OnAttachedToPhenotype,
+// whose robe Blueprint rebuilds the piece's cloth (SetSkinnedAssetAndUpdate, RecreateClothSimulationProxy; findings menucut).
+// Nothing ticks a component inside that one game-thread call, so (as in an EquipBodyPart call) every build of a component in
+// the window but the last is thrown away unused: mode 1 makes each of them lite and completes the one left at the window's end
+// in place (ClothRegisterLite mode 3's rules and completion: the game's constraints, bit for bit).
+std::atomic<uint64_t> s_apprWindows{0}, s_apprBuilds{0}, s_apprEntries{0}, s_apprEntryBuilds{0}, s_apprSkips{0}, s_apprUs{0},
+    s_apprMaxUs{0}, s_apprOffWindows{0}, s_apprOffUs{0};  // the last two: lab timing of the refresh while the key is off
+
+bool InApprWindow() { return g_apprDepth > 0 && GetCurrentThreadId() == g_equipThread; }
+
+// A rebuild in the window of a cloth component that has no entry there opens one (lite build; completed at the window's end).
+template <typename F> bool ApprOpenEntry(uint8_t* comp, F&& build, char path)
+{
+    if (!InApprWindow() || !g_lite.load(std::memory_order_relaxed) || g_liteMode.load(std::memory_order_relaxed) != 3 ||
+        g_numPending >= kMaxPending || Open(comp) || *reinterpret_cast<void**>(comp) != g.clothVtable || !Registered(comp))
+        return false;
+    Pending_Init(g_pending[g_numPending], comp, ClassIndex(comp));
+    Pending& e = g_pending[g_numPending++];
+    e.rebuilt = true;
+    e.apprOpen = true;
+    LiteBuild(e, build, path);
+    return true;
+}
+
+// MenuFigureKeepCloth (menu_figure.cpp): a Blueprint rebuild inside a refresh of the menu's character, of a registered component that
+// holds a real proxy and was not built in an open window: is that proxy kept (and started again there)?
+bool FigureKeeps(uint8_t* comp)
+{
+    if (!MenuFigureInRefresh()) return false;
+    if (*reinterpret_cast<void**>(comp) != g.clothVtable || !Registered(comp)) return false;
+    void* const proxy = ProxyOf(comp);
+    if (!proxy || proxy == g_placeholder || Open(comp)) return false;
+    ClothInputs now{};
+    return KeepClothInputs(comp, &now) && MenuFigureKeeps(comp, now);
+}
+
 // SetSkinnedAssetAndUpdate's call to RecreateClothSimulationProxy (a rebuild as well).
 void SetAssetRecreateHook(uint8_t* comp)
 {
     CLOTHREG_COUNT_BUILD();
     KeepClothNoteBuild(comp);
+    if (InApprWindow()) s_apprBuilds.fetch_add(1, std::memory_order_relaxed);
     if (Pending* p = LiteOpen(comp)) {
         p->rebuilt = true;
         LiteBuild(*p, [&] { g_recreate(comp); }, 'S');
-        KeepClothRecord(comp);
+        KeepClothRecord(comp, 'S');
+        return;
+    }
+    if (ApprOpenEntry(comp, [&] { g_recreate(comp); }, 'S')) {
+        KeepClothRecord(comp, 'S');
         return;
     }
     if (g_lite.load(std::memory_order_relaxed)) TrackRebuild(comp);
     NoteRebuild(comp);
     g_recreate(comp);
-    KeepClothRecord(comp);
+    KeepClothRecord(comp, 'S');
 }
 
 // Blueprint: RecreateClothSimulationProxy (the robe's (b)).
 void ExecRecreateHook(uint8_t* context, void* stack, void* result)
 {
     CLOTHREG_COUNT_BUILD();
+    if (InApprWindow()) s_apprBuilds.fetch_add(1, std::memory_order_relaxed);
     if (Pending* p = LiteOpen(context)) {
         p->rebuilt = true;
         LiteBuild(*p, [&] { g_execRecreate(context, stack, result); }, 'E');
-        KeepClothRecord(context);
+        KeepClothRecord(context, 'E');
+        return;
+    }
+    // Inside an appearance window its rules come first: EquipRefreshKeepCloth 2's carry of a kept actor (optional tweak) is not
+    // applied there (and not counted); the result is then mode 1's (identical) shape.
+    if (FigureKeeps(context)) {
+        uint8_t*& code = *reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(stack) + 0x20);  // FFrame::Code: P_FINISH
+        code += code != nullptr;
+        s_apprSkips.fetch_add(1, std::memory_order_relaxed);
+        return;  // the menu character's unchanged cloth
+    }
+    if (ApprOpenEntry(context, [&] { g_execRecreate(context, stack, result); }, 'E')) {
+        KeepClothRecord(context, 'E');
         return;
     }
     if (const int kc = g_keepCloth.load(std::memory_order_relaxed)) {
@@ -1021,14 +1084,14 @@ void ExecRecreateHook(uint8_t* context, void* stack, void* result)
             e.keepOpen = true;
             s_keepClothLiteOpens.fetch_add(1, std::memory_order_relaxed);
             LiteBuild(e, [&] { g_execRecreate(context, stack, result); }, 'E');
-            KeepClothRecord(context);
+            KeepClothRecord(context, 'E');
             return;
         }
     }
     if (g_lite.load(std::memory_order_relaxed)) TrackRebuild(context);
     NoteRebuild(context);
     g_execRecreate(context, stack, result);
-    KeepClothRecord(context);
+    KeepClothRecord(context, 'E');
 }
 
 // The pointer-testing readers: a placeholder stands in for the left-out proxy during the call.
@@ -1310,6 +1373,11 @@ void CloseCalls(int from)
             }
             DropRec(p, false);
             if (Registered(p.comp)) TrackAdd(p.comp, p.cls);
+            if (p.apprOpen) {  // AppearanceRefreshCloth: (builds - 1) rule sets left out; not fed to the class learning
+                s_apprEntries.fetch_add(1, std::memory_order_relaxed);
+                s_apprEntryBuilds.fetch_add(static_cast<uint64_t>(p.builds), std::memory_order_relaxed);
+                continue;
+            }
             if (p.keepOpen) {
                 // EquipRefreshKeepCloth 1 (review S2-4): the gain is (builds - 1) rule sets per entry; one build = no gain. Not fed
                 // to the class learning (S3-8: a one-rebuild window would mark the class "full").
@@ -1385,6 +1453,49 @@ uint64_t RefreshHook(void* character, void* slot, void* a3, void* a4)
     if (g_lite.load(std::memory_order_relaxed)) s_refreshes.fetch_add(1, std::memory_order_relaxed);  // review S3-3
     return r;
 }
+
+// ---- AppearanceRefreshCloth: the RefreshAppearance exec thunk's call of the appearance refresh ----
+// The Blueprint-callable ACharacter-family RefreshAppearance(uint8 flags) (exe+0x46B2B10, native table name "RefreshAppearance"):
+// P_GET_PROPERTY(flags); P_FINISH; this->vtable[+0xAA8](flags). That call is taken over once, by menu_figure.cpp, for the three keys
+// that use it; every refresh that really runs arrives at AppearanceRefreshRun below, which makes the virtual call inside the window.
+// Off (mode 0 and not a refresh of MenuFigureKeepCloth's, ClothRegisterLite off or not mode 3, another thread inside a window): the call
+// as in the game.
+bool g_apprInstalled = false;
+bool ApprLiteOn() { return g_installed && g_lite.load(std::memory_order_relaxed) && g_liteMode.load(std::memory_order_relaxed) == 3; }
+
+
+}  // namespace
+
+// MenuFigureKeepCloth can work: its builds come through this file's hooks, under ClothRegisterLite's mode 3.
+bool AppearanceClothReady() { return ApprLiteOn(); }
+
+// One refresh of a character's appearance (fn = its own virtual); window = MenuFigureKeepCloth wants the window whatever AppearanceRefreshCloth says.
+void AppearanceRefreshRun(void* character, uint32_t flags, void (*fn)(void*, uint32_t), bool window)
+{
+    const DWORD tid = GetCurrentThreadId();
+    if ((g_apprMode.load(std::memory_order_relaxed) == 0 && !window) || !ApprLiteOn() || (g_depth > 0 && tid != g_equipThread)) {
+        fn(character, flags);
+        return;
+    }
+    g_equipThread = tid;
+    const int mark = g_numPending;
+    const uint64_t b0 = s_apprBuilds.load(std::memory_order_relaxed), e0 = s_apprEntries.load(std::memory_order_relaxed),
+                   k0 = s_apprSkips.load(std::memory_order_relaxed);
+    const uint64_t t0 = NowUs();
+    ++g_depth;
+    ++g_apprDepth;
+    fn(character, flags);
+    --g_apprDepth;
+    --g_depth;
+    CloseCalls(mark);
+    const uint64_t us = NowUs() - t0;
+    s_apprWindows.fetch_add(1, std::memory_order_relaxed);
+    s_apprUs.fetch_add(us, std::memory_order_relaxed);
+    if (us > s_apprMaxUs.load(std::memory_order_relaxed)) s_apprMaxUs.store(us, std::memory_order_relaxed);
+    (void)b0; (void)e0; (void)k0;
+}
+
+namespace {
 
 // ---- finding the sites ----
 
@@ -1812,6 +1923,57 @@ void SetClothRegisterRefresh(int mode)
     Log("[clothreg] %s", on ? "equipment-slot refreshes: their cloth builds made as in a dressing call (ClothRegisterLite's rules)"
                             : "equipment-slot refreshes: cloth built as in the game");
 }
+
+// What a cloth component's simulation is built from can be read (Find's optional part).
+bool ClothInputsReadable() { return g.getAsset && g.getPhys && g.collOff; }
+
+
+// AppearanceRefreshCloth: installed at start-up when the key is != 0 and ClothRegisterLite is installed; then live 0/1.
+bool InstallAppearanceRefreshCloth(bool beforeGameCode)
+{
+    if (g_apprInstalled) return true;
+    if (!g_installed || !g.addRulesCall || !g.ccEnable || !g.ccUpdateCall) {
+        Log("[clothreg] AppearanceRefreshCloth off (ClothRegisterLite and its identical completion not installed)");
+        return false;
+    }
+    if (!beforeGameCode) {
+        Log("[clothreg] AppearanceRefreshCloth off: only installed while the game starts (loaded late here)");
+        return false;
+    }
+    if (!InstallFigureRefreshSite(beforeGameCode, "AppearanceRefreshCloth")) {
+        Log("[clothreg] AppearanceRefreshCloth off: the refresh call was not taken over (ClothRegisterLite unchanged)");
+        return false;
+    }
+    g_apprInstalled = true;
+    return true;
+}
+
+void SetAppearanceRefreshCloth(int mode)
+{
+    const int m = mode != 0 ? 1 : 0;
+    if (!g_apprInstalled || g_apprMode.exchange(m) == m) return;
+    Log("[clothreg] AppearanceRefreshCloth %d: %s", m,
+        m == 0 ? "cloth rebuilds of RefreshAppearance as in the game"
+               : "each cloth component's builds inside one RefreshAppearance call lite, the last completed in place (identical)");
+}
+
+void LogAppearanceRefreshClothStats()
+{
+    if (!g_apprInstalled) return;
+    const uint64_t w = s_apprWindows.load(), en = s_apprEntries.load(), eb = s_apprEntryBuilds.load();
+    const uint64_t ow = s_apprOffWindows.load();
+    static uint64_t s_last = 0;  // a line when the counts changed (monitor thread only)
+    if ((!w && !ow) || w + ow == s_last) return;
+    s_last = w + ow;
+    Log("[clothreg] AppearanceRefreshCloth: %llu window(s), %llu cloth build(s) in them, %llu entr%s completed, %llu rule set(s) left "
+        "out; refresh %.2f ms mean, %.2f max",
+        static_cast<unsigned long long>(w), static_cast<unsigned long long>(s_apprBuilds.load()), static_cast<unsigned long long>(en),
+        en == 1 ? "y" : "ies", static_cast<unsigned long long>(eb > en ? eb - en : 0), w ? s_apprUs.load() / 1000.0 / w : 0.0,
+        s_apprMaxUs.load() / 1000.0);
+}
+
+// Self-test: the key counts as installed.
+void AppearanceRefreshClothTestSetup() { g_apprInstalled = true; }
 
 // For ClothBuildDefer (npcs/cloth_defer.cpp): the component's OnUnregister vtable slot while it holds this file's hook
 // (ClothBuildDefer's hook then goes in front of it), else nullptr.

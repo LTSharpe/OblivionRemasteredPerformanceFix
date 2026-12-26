@@ -5,7 +5,8 @@ Measures Oblivion Remastered on your own PC, with and without OblivionPerfFix, b
 use the fix: it is only for checking what the fix does on your PC.
 
 Needs: Windows 10 or 11, Oblivion Remastered on Steam (started once by hand, so the first-start screens are done),
-Steam running, an internet connection the first time, about 1 GB of free disk space.
+Steam running, an internet connection the first time, about 1 GB of free disk space. Xbox / PC Game Pass: the kit finds
+the game (XboxGames folder) and starts its exe directly; this is not tried yet, tell me on GitHub if it works or not.
 
 Extract this zip anywhere (for example your Desktop), then double-click one of these:
 
@@ -57,7 +58,7 @@ If something goes wrong
   a bug report.
 
 To remove it: delete this folder. If it installed the fix and you want your previous files back, copy them from
-backup\<time>\ into the game's OblivionRemastered\Binaries\Win64\ folder.
+backup\<time>\ into the game's OblivionRemastered\Binaries\Win64\ folder (WinGDK on Game Pass).
 
 Source, documentation and the full benchmark: https://github.com/LTSharpe/OblivionRemasteredPerformanceFix
 (docs/benchmark.md). MIT licence (LICENSE.txt). PresentMon and UE4SS have their own licences (MIT) and are

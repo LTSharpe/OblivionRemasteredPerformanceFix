@@ -29,14 +29,17 @@
 // two newest others (the rest are deleted when a new one is created). A normal start touches none of them.
 #include "common.h"
 
+#include <cctype>
 #include <cstdarg>
 #include <io.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <cwctype>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace opf {
@@ -316,10 +319,11 @@ static DWORD WINAPI WriterThread(void*)
         while (stop || !g_testHold.load()) {
             LARGE_INTEGER t0, t1;
             QueryPerformanceCounter(&t0);
-            size_t n;
+            size_t n = 0;
             {
                 FileLock lock(INFINITE);
-                n = FlushQueue(lock);
+                // asked again under the lock: the self-test may have held the writer since the loop's own look
+                if (stop || !g_testHold.load()) n = FlushQueue(lock);
             }
             if (!n) break;
             QueryPerformanceCounter(&t1);
@@ -348,6 +352,7 @@ void LogOpen(const wchar_t* path, int keepPrevious, bool enabled)
 {
     std::lock_guard lock(g_logMutex);
     if (g_logFile || g_crashOnly) return;
+    ReadPrivateNames();
     g_logPath = path;
     g_keepPrevious = keepPrevious;
     g_rotated.assign(static_cast<size_t>(keepPrevious) + 1, std::wstring());
@@ -495,7 +500,7 @@ void LogSetTee(void (*tee)(const char* line))
 
 // One line from a crash or hang record (crash_report.cpp): the log's lock is only tried (up to 200 ms), so a thread that was
 // stopped or crashed while holding it never blocks the record; written at once (crash mode). False: not written.
-bool LogCrashTry(const char* text)
+bool LogCrashTry(const char* text, bool crashMode)
 {
     if (g_crashOnly) return false;
     const ULONGLONG until = GetTickCount64() + 200;
@@ -517,21 +522,115 @@ bool LogCrashTry(const char* text)
         ok = Append(line, n);
     }
     g_logMutex.unlock();
-    g_sync.store(true);
+    if (crashMode) g_sync.store(true);
     FileLock lock(200);
     if (lock.owned) FlushQueue(lock);
     return ok;
 }
 
-// "\Users\<name>\" and "/Users/<name>/" in a line become "\Users\<user>\" (in place; the line only gets shorter or keeps its size
+// The names to blank, read once: the crash path only compares
+static wchar_t g_names[3][64];  // the Windows user name, the profile folder's name, the computer name
+static char g_names8[3][192];
+
+void ReadPrivateNames()
+{
+    memset(g_names, 0, sizeof g_names);
+    memset(g_names8, 0, sizeof g_names8);
+    wchar_t v[MAX_PATH] = L"";
+    if (GetEnvironmentVariableW(L"USERNAME", v, MAX_PATH) - 1 < 63) wcscpy_s(g_names[0], v);
+    if (GetEnvironmentVariableW(L"USERPROFILE", v, MAX_PATH) - 1 < MAX_PATH - 1) {
+        const wchar_t* leaf = wcsrchr(v, L'\\');
+        if (leaf && wcslen(leaf + 1) < 64) wcscpy_s(g_names[1], leaf + 1);
+    }
+    if (GetEnvironmentVariableW(L"COMPUTERNAME", v, MAX_PATH) - 1 < 63) wcscpy_s(g_names[2], v);
+    for (int k = 0; k < 3; ++k) WideCharToMultiByte(CP_UTF8, 0, g_names[k], -1, g_names8[k], sizeof g_names8[k], nullptr, nullptr);
+}
+
+static bool InWord(wchar_t c) { return iswalnum(c) != 0; }
+static bool InWord(char c) { return isalnum(static_cast<unsigned char>(c)) || static_cast<unsigned char>(c) >= 0x80; }
+static bool Begins(const wchar_t* p, const wchar_t* name, size_t n) { return _wcsnicmp(p, name, n) == 0; }
+static bool Begins(const char* p, const char* name, size_t n) { return _strnicmp(p, name, n) == 0; }
+static const wchar_t* UsersWord(const wchar_t*) { return L"users"; }
+static const char* UsersWord(const char*) { return "users"; }
+static const wchar_t* HomeWord(const wchar_t*) { return L"home"; }
+static const char* HomeWord(const char*) { return "home"; }
+static const wchar_t* RunWord(const wchar_t*) { return L"run"; }
+static const char* RunWord(const char*) { return "run"; }
+static const wchar_t* MediaWord(const wchar_t*) { return L"media"; }
+static const char* MediaWord(const char*) { return "media"; }
+
+// The longest of the first `count` names that p begins with, not inside a longer word ("John" and "John Smith": the second)
+template <class C, size_t N> static size_t LongestName(const C* p, const C (&names)[3][N], int count, int* which)
+{
+    size_t best = 0;
+    for (int k = 0; k < count; ++k) {
+        size_t n = 0;
+        while (names[k][n]) ++n;
+        if (n < (k == 2 ? 3u : 2u) || n <= best || !Begins(p, names[k], n) || InWord(p[n])) continue;
+        best = n;
+        if (which) *which = k;
+    }
+    return best;
+}
+
+size_t PrivateNameAt(const wchar_t* p, bool* pc)
+{
+    int which = 0;
+    const size_t n = LongestName(p, g_names, 3, &which);
+    *pc = which == 2;
+    return n;
+}
+
+// This PC's names first (nothing need follow them); another name up to the next separator, blanks included; else one word
+template <class C, size_t N> static size_t FolderLength(const C* p, const C (&names)[3][N])
+{
+    static const char kDone[] = "<user>";
+    size_t e = 0;
+    while (e < 6 && p[e] == static_cast<C>(kDone[e])) ++e;
+    if (e == 6) return e;
+    if (const size_t n = LongestName(p, names, 2, nullptr)) return n;
+    const auto at = [p](size_t i) { return static_cast<uint32_t>(static_cast<std::make_unsigned_t<C>>(p[i])); };
+    const auto ends = [](uint32_t c) { return c < 32 || (c < 128 && strchr("\\/\":*?<>|", static_cast<int>(c))); };
+    for (e = 0; !ends(at(e)) && e < 64;) ++e;
+    if (at(e) == '\\' || at(e) == '/') return e;
+    for (e = 0; !ends(at(e)) && at(e) != ' ' && at(e) != '\'';) ++e;
+    return e;
+}
+
+size_t UserFolderLength(const wchar_t* p) { return FolderLength(p, g_names); }
+size_t UserFolderLength(const char* p) { return FolderLength(p, g_names8); }
+
+template <class C> static size_t FolderStart(const C* p)
+{
+    const auto sep = [](C c) { return c == '\\' || c == '/'; };
+    if (!sep(p[0])) return 0;
+    if (Begins(p + 1, UsersWord(p), 5)) return sep(p[6]) ? 7 : 0;
+    if (Begins(p + 1, HomeWord(p), 4)) return sep(p[5]) ? 6 : 0;
+    // Linux mounts a second drive at /run/media/<name>/
+    return Begins(p + 1, RunWord(p), 3) && sep(p[4]) && Begins(p + 5, MediaWord(p), 5) && sep(p[10]) ? 11 : 0;
+}
+size_t UserFolderStart(const wchar_t* p) { return FolderStart(p); }
+size_t UserFolderStart(const char* p) { return FolderStart(p); }
+
+std::wstring InsideGameFolder(const std::wstring& exePath, const std::wstring& path)
+{
+    size_t at = exePath.size();  // <the game's folder>\OblivionRemastered\Binaries\Win64\<exe>: four names back
+    for (int up = 0; up < 4; ++up) {
+        at = at ? exePath.find_last_of(L"\\/", at - 1) : std::wstring::npos;
+        if (at == std::wstring::npos) return L"(the game's folder)";
+    }
+    return _wcsnicmp(exePath.c_str(), path.c_str(), at + 1) == 0 ? path.substr(at + 1) : L"(not in the game's folder)";
+}
+
+// "\Users\<name>\", "/Users/<name>/", "/home/<name>/" and "/run/media/<name>/" in a line become "\Users\<user>\" (in place; the line only gets shorter or keeps its size
 // for names of 6+ characters; a shorter name is padded no further than the line allows)
 static void ScrubUserName(char* s)
 {
     for (char* p = s; *p; ++p) {
-        if ((*p != '\\' && *p != '/') || _strnicmp(p + 1, "users", 5) != 0 || (p[6] != '\\' && p[6] != '/')) continue;
-        char* name = p + 7;
-        char* e = name;
-        while (*e && *e != '\\' && *e != '/' && *e != ' ' && *e != '"' && *e != '\'' && *e != ':') ++e;
+        const size_t start = UserFolderStart(p);
+        if (!start) continue;
+        char* name = p + start;
+        char* e = name + UserFolderLength(name);
         if (e == name || (e - name == 6 && strncmp(name, "<user>", 6) == 0)) continue;
         const size_t tail = strlen(e) + 1;
         const size_t len = strlen(s);
@@ -674,9 +773,15 @@ void LogProcessExit(bool otherThreadsEnded)
 }
 
 // ---- self-test hooks ----
+// Returns only when the writer is really held: a flush it is in ends first, and it asks g_testHold under the same lock before
+// the next one. (Without the lock a writer that had just looked could still take the lines queued after this call, when the
+// PC was busy: the self-test then failed now and then.)
 void LogTestHoldWriter(bool hold)
 {
-    g_testHold.store(hold);
+    {
+        FileLock lock(INFINITE);
+        g_testHold.store(hold);
+    }
     if (!hold && g_wake) SetEvent(g_wake);
 }
 

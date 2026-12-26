@@ -37,7 +37,7 @@ working files go to `run\`, results to `captures\bench\`, downloads to `third_pa
 
 ## Quick start
 From the repository (to run other scenes, change scenes or develop): you need Windows 10 or 11, Oblivion Remastered on
-Steam (started once by hand, so the licence screen and first-start settings are done), the fix installed
+Steam (or Xbox / PC Game Pass, not yet tried; started once by hand, so the licence screen and first-start settings are done), the fix installed
 ([guide](guide.md#install-two-minutes)), the free
 [Build Tools for Visual Studio 2022](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (*Desktop development
 with C++*, to build the small window-hook DLL; or copy `tools\benchhook\build\` from the benchmark kit of the same
@@ -179,6 +179,11 @@ next run starts in seconds; it closes by itself after 20 idle minutes.
   screens that are not 16:9, so results there rendered fewer pixels than normal play).
 - Unless you watch, it changes the game's display settings for the run and **puts your settings, config files,
   `OblivionPerfFix.ini` and autosaves back** when the game closes.
+  Your own `OblivionPerfFixCustom.ini`, if it holds settings, is renamed to `OblivionPerfFixCustom.ini.benchmark-aside`
+  while the benchmark's game runs at fixed settings or with `-FixIni` (so a run measures the settings it records) and
+  renamed back with the rest, never over a newer `OblivionPerfFixCustom.ini` (then both stay and the output warns).
+  Runs at your own settings (`-Profile own` / `user`, the report tool's default) without `-FixIni` keep it in place and
+  record its settings in `result.json` (`perfFix.customIni`). The commented-out file the fix creates is left alone.
 - **After a graphics driver update** the fix shows the game's own shader screen once at the first start (`ShaderScreenAfterDriverChange`):
   the runner waits for it (at most 6 minutes from the launch) instead of treating the still start-up as a hang, and the in-game mod
   starts its per-frame driver once the screen is gone. The pause shows as `watch: ...` lines in the run output and under
@@ -239,7 +244,7 @@ tools\Sample-Timeline.ps1 -OutPrefix captures\t1 -Seconds 10          # the samp
 | a run was stopped half-way, or the game is still running hidden | `tools\Run-Benchmark.ps1 -Close`: closes it and restores settings, saves and UE4SS |
 | `BENCH-RESULT partial` | some scenes failed; the report says which and why (often a crash, then the runner restarted the game) |
 | `frameCapture: cpu-only` in a result | PresentMon could not follow frames to the display; frame times are CPU-side, GPU busy is missing. The log has a `PresentMon diagnosis:` line |
-| your game or Documents folder isn't found | set `$env:OBLIVION_GAME_DIR` (the folder with `OblivionRemastered\`) or `$env:OBLIVION_SAVED_DIR` (`...\My Games\Oblivion Remastered\Saved`); `tools\GamePaths.ps1` shows what it found. A copy of the game outside Steam (no `steam_api64.dll` in the folder) is started directly; a copy that has `steam_api64.dll` but is not the one Steam starts needs `$env:OBLIVION_LAUNCH_METHOD = 'Direct'` as well (`Direct` needs a copy that starts without Steam; it is ignored without `OBLIVION_GAME_DIR`) |
+| your game or Documents folder isn't found | set `$env:OBLIVION_GAME_DIR` (the folder with `OblivionRemastered\`; on Game Pass its `Content` folder, or the `Binaries\Win64` / `Binaries\WinGDK` folder, or the exe) or `$env:OBLIVION_SAVED_DIR` (`...\My Games\Oblivion Remastered\Saved`); `tools\GamePaths.ps1` shows what it found. A copy of the game outside Steam (no `steam_api64.dll` in the folder) is started directly; a copy that has `steam_api64.dll` but is not the one Steam starts needs `$env:OBLIVION_LAUNCH_METHOD = 'Direct'` as well (`Direct` needs a copy that starts without Steam; it is ignored without `OBLIVION_GAME_DIR`) |
 | UE4SS state unclear | `tools\Install-UE4SS.ps1 -Status` |
 | a warning that `Engine.ini has N setting(s) of your own` | your `...\Saved\Config\Windows\Engine.ini` holds settings the game does not write (usually an engine-tweak mod's file; it stays there after an uninstall). Every benchmark game runs with them, so the results are not the stock game's: rename the file (the game makes a fresh one) to measure without them. A read-only `Engine.ini` also stops `-IniCvars` |
 | a warning that starts `SAVED RESOLUTION:` | a run with your own settings (`-Profile own`, `user`) found the size of the benchmark's small window (854x480) saved as yours, so it runs at that size. If you did not choose it, an earlier benchmark version left it behind after a run that stopped early: set your resolution again in the game's options. |

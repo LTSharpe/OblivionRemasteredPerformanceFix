@@ -398,10 +398,11 @@ bool g_layerScanned = false;
 const char* g_layer = nullptr;  // the reason when a layer is loaded
 char g_layerDetail[MAX_PATH + 8] = {};
 
-// One pass over the loaded modules (Toolhelp32, KERNEL32). false = the list could not be read (tried again at the next
-// screenshot).
-bool ScanLayers()
+// One pass over the loaded modules (Toolhelp32, KERNEL32; any thread). false = the list could not be read (tried again at the
+// next screenshot).
+bool ScanLayers(const char** out, char* detail, size_t detailSize)
 {
+    detail[0] = 0;
     wchar_t sys[MAX_PATH] = {};
     const UINT sn = GetSystemDirectoryW(sys, MAX_PATH);
     if (!sn || sn >= MAX_PATH) return false;  // without it every system DXGI would look like a proxy
@@ -430,11 +431,79 @@ bool ScanLayers()
         } else if (why) {
             layer = why;
         }
-        if (layer) snprintf(g_layerDetail, sizeof g_layerDetail, " (%ls)", me.szModule);
+        if (layer) snprintf(detail, detailSize, " (%ls)", me.szModule);
     }
     CloseHandle(snap);
-    g_layer = layer;
+    *out = layer;
     return true;
+}
+
+// pauseopen (2026-12-23, S-051): the pass took 10.7 ms inside the session's first menu opening (a play log of 2026-12-22). It is made ahead on the
+// monitor thread instead, and a counter of the modules loaded and unloaded since (LdrRegisterDllNotification) says at the first
+// takeover whether it still holds: counter unmoved = the same list, the same verdict; moved, or no counter = read there as before.
+// The callback runs under Windows' loader lock: it adds to the counter, nothing else.
+struct LayersRead {
+    bool have = false;
+    uint64_t at = 0;  // the counter in front of the pass
+    const char* layer = nullptr;
+    char detail[MAX_PATH + 8] = {};
+    double ms = 0;
+};
+std::mutex g_layersLock;
+LayersRead g_layersRead;                 // under g_layersLock
+std::atomic<uint64_t> g_moduleEvents{0};
+std::atomic<int> g_moduleWatch{0};       // 0 not asked yet, 1 the counter runs, -1 Windows refused it
+std::atomic<bool> g_layersDone{false};   // the first takeover has its verdict: nothing more to read ahead
+uint64_t g_layersQuiet = ~0ull;          // monitor thread: the counter at its last look
+void CALLBACK OnModuleEvent(ULONG, const void*, void*) { g_moduleEvents.fetch_add(1, std::memory_order_release); }
+
+void LayersAheadStep()  // monitor thread
+{
+    if (g_moduleWatch.load(std::memory_order_relaxed) == 0) {
+        using RegisterFn = LONG(NTAPI*)(ULONG, void(CALLBACK*)(ULONG, const void*, void*), void*, void**);
+        static void* cookie = nullptr;
+        const HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+        const auto reg = nt ? reinterpret_cast<RegisterFn>(GetProcAddress(nt, "LdrRegisterDllNotification")) : nullptr;
+        const bool ok = reg && reg(0, &OnModuleEvent, nullptr, &cookie) == 0;
+        g_moduleWatch.store(ok ? 1 : -1, std::memory_order_release);
+        if (!ok) Log("[gpushot] no DLL load notification from Windows: the loaded modules are read at the first menu screenshot, as before");
+    }
+    const uint64_t now = g_moduleEvents.load(std::memory_order_acquire);
+    LayersRead was;
+    {
+        std::lock_guard<std::mutex> lock(g_layersLock);
+        was = g_layersRead;
+    }
+    const bool due = GpuMenuShotLayersDue(g_moduleWatch.load(std::memory_order_relaxed) == 1, was.have, was.at, g_layersQuiet, now);
+    g_layersQuiet = now;
+    if (!due) return;
+    LayersRead n;
+    n.at = now;
+    const uint64_t t0 = Ticks();
+    if (!ScanLayers(&n.layer, n.detail, sizeof n.detail)) return;
+    n.ms = Ms(Ticks() - t0);
+    n.have = true;
+    std::lock_guard<std::mutex> lock(g_layersLock);
+    g_layersRead = n;
+}
+// The reading made ahead, when it still holds
+bool LayersAhead(LayersRead* out)
+{
+    std::lock_guard<std::mutex> lock(g_layersLock);
+    if (!GpuMenuShotLayersHold(g_moduleWatch.load(std::memory_order_acquire) == 1, g_layersRead.have, g_layersRead.at, g_moduleEvents.load(std::memory_order_acquire))) return false;
+    *out = g_layersRead;
+    return true;
+}
+
+// What the first menu will say about the loaded modules, as far as it is known now (game thread). false = not known at the moment (a module was loaded
+// or unloaded a moment ago): ask again later. Without Windows' notification nothing is read ahead: true, no layer.
+bool LayerSoFar(const char** layer)
+{
+    LayersRead a;
+    *layer = nullptr;
+    if (g_layerScanned) return *layer = g_layer, true;
+    if (LayersAhead(&a)) return *layer = a.layer, true;
+    return g_moduleWatch.load(std::memory_order_acquire) == -1;
 }
 
 // true = decided (*verdict: nullptr = the takeover may run, else the reason; detail names the module when a layer is the
@@ -446,11 +515,22 @@ bool SetupCheck(const char** verdict, char* detail, size_t detailSize)
     *verdict = nullptr;
     if (!g_layerScanned) {  // review S3-2: the first scan's cost logged once
         const uint64_t t0 = Ticks();
-        g_layerScanned = ScanLayers();
-        static bool logged = false;
-        if (g_layerScanned && !logged) {
-            logged = true;
-            Log("[gpushot] loaded modules checked for swap-chain layers (gh54): %.2f ms on the game thread", Ms(Ticks() - t0));
+        LayersRead ahead;
+        const bool held = LayersAhead(&ahead);
+        if (held) {
+            g_layer = ahead.layer;
+            memcpy(g_layerDetail, ahead.detail, sizeof g_layerDetail);
+        }
+        g_layerScanned = held || ScanLayers(&g_layer, g_layerDetail, sizeof g_layerDetail);
+        if (g_layerScanned) {  // once a session
+            g_layersDone.store(true, std::memory_order_relaxed);
+            if (held)
+                Log("[gpushot] loaded modules checked for swap-chain layers (gh54): %.2f ms on the game thread (read ahead on the monitor thread in "
+                    "%.2f ms, no module loaded or unloaded since)", Ms(Ticks() - t0), ahead.ms);
+            else
+                Log("[gpushot] loaded modules checked for swap-chain layers (gh54): %.2f ms on the game thread (%s)", Ms(Ticks() - t0),
+                    g_moduleWatch.load(std::memory_order_relaxed) == 1 ? "a module was loaded or unloaded since the reading ahead, or there was none yet"
+                                                                       : "not read ahead");
         }
     }
     IDXGIAdapter3* const ad = GameAdapter();
@@ -466,6 +546,51 @@ bool SetupCheck(const char** verdict, char* detail, size_t detailSize)
     return true;
 }
 }  // namespace
+
+// Self-tested: a reading made ahead is due (monitor thread) once the counter stood still from one look to the next (~1 s), and
+// again whenever it moved; it holds at the takeover only while the counter is where it was in front of the reading.
+bool GpuMenuShotLayersDue(bool watched, bool have, uint64_t readAt, uint64_t lastLook, uint64_t now)
+{
+    return watched && now == lastLook && (!have || readAt != now);
+}
+bool GpuMenuShotLayersHold(bool watched, bool have, uint64_t readAt, uint64_t now) { return watched && have && readAt == now; }
+void GpuMenuShotLayersAhead()  // monitor thread, each second
+{
+    if (GpuMenuShotMode() != 0 && !g_layersDone.load(std::memory_order_relaxed)) LayersAheadStep();
+}
+// Self-test with real modules (failed checks as bits, 0 = all passed): read ahead after a quiet look; a library loaded in between, and one
+// unloaded, make the reading void; the next reading says what a pass at that moment says.
+int GpuMenuShotLayersTest()
+{
+    int bad = 0;
+    LayersRead a;
+    const auto same = [](const LayersRead& x) {
+        const char* layer = nullptr;
+        char detail[MAX_PATH + 8];
+        return ScanLayers(&layer, detail, sizeof detail) && layer == x.layer && !strcmp(detail, x.detail);
+    };
+    for (int i = 0; i < 3; ++i) LayersAheadStep();
+    if (g_moduleWatch.load() != 1) return 1;
+    if (!LayersAhead(&a) || !same(a)) bad |= 2;
+    const char* layer = nullptr;
+    if (!g_layerScanned && (!LayerSoFar(&layer) || layer != a.layer)) bad |= 128;
+    HMODULE lib = nullptr;
+    for (const wchar_t* n : {L"mstask.dll", L"wmi.dll", L"hid.dll", L"traffic.dll"})
+        if (!GetModuleHandleW(n) && (lib = LoadLibraryW(n)) != nullptr) break;
+    if (!lib) return bad | 4;
+    if (LayersAhead(&a)) bad |= 8;
+    if (!g_layerScanned && LayerSoFar(&layer)) bad |= 256;  // the buffers wait: not "no layer"
+    LayersAheadStep();  // the counter moved since the last look: not read yet
+    if (LayersAhead(&a)) bad |= 16;
+    LayersAheadStep();
+    if (!LayersAhead(&a) || !same(a)) bad |= 32;
+    FreeLibrary(lib);
+    if (LayersAhead(&a)) bad |= 64;
+    std::lock_guard<std::mutex> lock(g_layersLock);
+    g_layersRead = {};
+    g_layersQuiet = ~0ull;
+    return bad;
+}
 
 // Self-tested rules. A module's name and whether it was loaded from the Windows system folder (the driver store is under it):
 // a reason, kGpuMenuShotLayerScan (a proxy DLL name outside the system folder: its image is searched for OptiScaler's name),
@@ -843,12 +968,40 @@ ID3D12Resource* MakeBuffer(D3D12_HEAP_TYPE heap, uint64_t bytes, D3D12_RESOURCE_
     return r;
 }
 
-bool g_bufAheadNow = false;  // GT: EnsureResources is running for GpuMenuShotBuffersAhead (its log line says so)
+const char* g_bufAheadNow = nullptr;  // GT: EnsureResources is running for GpuMenuShotBuffersAhead: where (its log line says so)
 bool g_bufAheadMade = false; // GT: the pair was made ahead and no menu screenshot has used it yet
 // firstbuild2 (review3 S2-5 / S2): GpuMenuShotBuffersAhead makes its pair only when spareup2's arrival rule (SpareUpScreenFrame) allows
 // it, in ONE check together with the spare's upload pool on the same screen; the watch after it gives both back.
 uint64_t g_upBufWant = 0;     // GT: the pair's bytes GpuMenuShotBuffersAhead wants made behind this loading screen (0 = none)
 bool g_bufGo = false;         // GT: the arrival rule allowed the pair on this screen (made at BuffersAheadStep's next call)
+// The first-time set-up: root signature, pipeline state, tables. It counts as done once the tables are mapped (g_lutMap). A step that
+// fails gives everything back, so the next call starts again (our bug, 2.0.2 and before: after such a failure the next menu opening
+// wrote to a null address).
+const char* EnsureSetup()
+{
+    if (g_lutMap) return nullptr;
+    const char* const why = [] {
+        if (FAILED(g_device->CreateRootSignature(0, kGpuMenuShotCs, sizeof kGpuMenuShotCs, IID_PPV_ARGS(&g_rootSig)))) return "root signature";
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+        pd.pRootSignature = g_rootSig;
+        pd.CS = {kGpuMenuShotCs, sizeof kGpuMenuShotCs};
+        if (FAILED(g_device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g_pso)))) return "pipeline state";
+        g_lut = MakeBuffer(D3D12_HEAP_TYPE_UPLOAD, static_cast<uint64_t>(kJobs) * kLutBytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ,
+                           L"OPF GpuMenuShot tables");
+        if (!g_lut) return "table buffer";
+        return BuildTables() ? static_cast<const char*>(nullptr) : "the conversion tables did not check out";
+    }();
+    if (!why) return nullptr;
+    if (g_lut) g_lut->Release();  // no job used any of it: a job needs the whole set-up
+    if (g_pso) g_pso->Release();
+    if (g_rootSig) g_rootSig->Release();
+    g_lut = nullptr, g_pso = nullptr, g_rootSig = nullptr, g_lutMap = nullptr;
+    return why;
+}
+
+// HDR has no tables for good: only the finished set-up can say so. After a failed one it is tried again.
+bool NoHdrTables(bool hdr) { return hdr && !g_hdrLut && g_lutMap; }
+
 const char* EnsureResources(int32_t w, int32_t h, int mode)
 {
     std::lock_guard<std::mutex> lock(g_resLock);
@@ -864,17 +1017,7 @@ const char* EnsureResources(int32_t w, int32_t h, int mode)
         g_device = reinterpret_cast<GetDeviceFn>(getDev)(rhi, 0);
         if (!g_device) return "no D3D12 device";
     }
-    if (!g_rootSig) {
-        if (FAILED(g_device->CreateRootSignature(0, kGpuMenuShotCs, sizeof kGpuMenuShotCs, IID_PPV_ARGS(&g_rootSig)))) return "root signature";
-        D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
-        pd.pRootSignature = g_rootSig;
-        pd.CS = {kGpuMenuShotCs, sizeof kGpuMenuShotCs};
-        if (FAILED(g_device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g_pso)))) return "pipeline state";
-        g_lut = MakeBuffer(D3D12_HEAP_TYPE_UPLOAD, static_cast<uint64_t>(kJobs) * kLutBytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ,
-                           L"OPF GpuMenuShot tables");
-        if (!g_lut) return "table buffer";
-        if (!BuildTables()) return "the conversion tables did not check out";
-    }
+    if (const char* const why = EnsureSetup()) return why;
     if (g_resW != w || g_resH != h || !g_inBuf) {
         if (g_inBuf) {
             // The old pair is released only once its last GPU use is long past.
@@ -900,7 +1043,7 @@ const char* EnsureResources(int32_t w, int32_t h, int mode)
         g_resW = w;
         g_resH = h;
         Log("[gpushot] buffers for %dx%d made (2 x %.1f MB of video memory; %.2f ms on %s)", w, h, static_cast<double>(g_pitchIn) * h / 1048576.0,
-            Ms(Ticks() - makeT0), g_bufAheadNow ? "GpuMenuShotBuffersAhead's step behind a loading screen" : "a menu screenshot's takeover");
+            Ms(Ticks() - makeT0), g_bufAheadNow ? g_bufAheadNow : "a menu screenshot's takeover");
     }
     if (mode >= 2 && !g_readback) {
         g_readback = MakeBuffer(D3D12_HEAP_TYPE_READBACK, static_cast<uint64_t>(g_pitchOut) * h, D3D12_RESOURCE_FLAG_NONE,
@@ -1698,7 +1841,7 @@ void SpareUpScreenFrame(uint64_t frame, bool inLoading)
                 "before the fade-in began", sinceUp, kFade[s & 3], before);
             spareDone = s == 0 || s == 1;
         }
-        if (g_bufGo && !g_bufAheadMade) {  // the pair allowed but not made yet: dropped, never made in play
+        if (g_bufGo && !g_bufAheadMade) {  // the pair allowed but not made yet: dropped, never made in the fade-in
             g_bufGo = false, g_upBufWant = 0;
             Log("[gpushot] GpuMenuShotBuffersAhead: the pair allowed behind this loading screen was not made before the fade-in: dropped");
         }
@@ -2286,7 +2429,9 @@ const char* GpuMenuShotProbeAheadRule(const GpuMenuShotProbeAheadView& v)
 // first menu makes the pair as before), watched to 1 s after the fade-in (5 s after the request at most) and given back if the use climbs
 // back toward the highest. A pair made ahead and not used yet is given back when relief comes, when the setup turns out not to be taken
 // over, when the key or GpuMenuShot is switched off. A
-// screenshot at another size makes its own pair as before (after 2 s). User 2026-12-17: ~63 MB more video memory from the loading screen
+// screenshot at another size makes its own pair as before (after 2 s).
+// pauseopen (2026-12-23, S-051): on screens out to the open world the arrival rule refuses the pair, so the session's first menu still made it
+// (2.7 ms in a play log). It is now made in a calm frame of play as well (BuffersCalmStep), 5 s or more after a loading screen. User 2026-12-17: ~63 MB more video memory from the loading screen
 // to the first menu is accepted for this (above the 32 MB of things built behind loading screens); its public default is decided at
 // release prep from the test.
 std::atomic<int> g_bufAheadKey{0};
@@ -2325,6 +2470,30 @@ void BufAheadGiveBack(const char* why)
         static_cast<unsigned long long>(s_bufAheadMade.load(std::memory_order_relaxed)), static_cast<unsigned long long>(back));
 }
 
+// pauseopen: the pair made in play, when no loading screen's rule allowed it. Self-tested: nullptr = make it in this frame.
+constexpr double kBufCalmAfterMs = 5000.0;  // since the loading screen ended: the fade-in and the arrival's streaming are over
+constexpr double kBufCalmEstMs = 5.0;       // the pair alone (2.7 ms in a play log)
+constexpr double kBufCalmFirstMs = 8.0;     // the pair with the first-time set-up (3.9 to 5.7 ms in five runs, three of them over 5)
+constexpr double kBufCalmBudgetMs = 16.0;   // the frame's work with it stays under a 60 Hz frame
+constexpr uint64_t kBufCalmRoomBytes = 1ull << 30;  // free video memory needed besides the pair
+const char* GpuMenuShotBuffersCalmRule(const GpuMenuShotBuffersCalmView& v)
+{
+    if (!v.playing) return "not in play";
+    if (v.sinceLoadMs < 0) return "no loading screen yet";
+    if (v.sinceLoadMs < kBufCalmAfterMs) return "the arrival is not over";
+    if (v.tried) return "tried already since the last loading screen";
+    if (v.relief || v.loadPeak) return "the mod gives its keeps back now";
+    if (!v.layerKnown) return "the loaded modules are not read yet";
+    if (v.layer) return "menu screenshots are not taken over on this setup";
+    if (v.inFlight) return "a screenshot of ours is in flight";
+    if (v.format != kPfA2B10G10R10 || v.w < 16 || v.h < 16 || v.w > kSpareMaxSide || v.h > kSpareMaxSide) return "the back buffer is not seen yet or not R10G10B10A2";
+    if (v.calm < kSpareCalmFrames) return "the frames are not calm";
+    const double est = v.setUp ? kBufCalmEstMs : kBufCalmFirstMs;
+    if (v.busyMs + est > kBufCalmBudgetMs || (v.nowMs >= 0 && v.nowMs + est > kBufCalmBudgetMs)) return "no room in the frame";
+    if (!v.vramRead) return nullptr;  // everything else allows it: the caller reads the video memory and asks again
+    return v.freeBytes >= v.pairBytes + kBufCalmRoomBytes ? nullptr : "too close to the video memory budget";
+}
+
 // The rule (self-tested): *act 0 nothing, 1 give the pair made ahead back, 2 probe the back buffer, 3 read video memory then ask again,
 // 4 make; the return value says why nothing is made (nullptr with act 1-4)
 const char* GpuMenuShotBuffersAheadRule(const GpuMenuShotBuffersAheadView& v, int* act)
@@ -2359,6 +2528,78 @@ const char* GpuMenuShotBuffersAheadRule(const GpuMenuShotBuffersAheadView& v, in
     return *act = 4, nullptr;
 }
 
+// ---- pauseopen: the calm frames of play (game thread) ----
+struct BufCalm {
+    uint64_t loadEnd = 0;      // Ticks at the end of the last loading screen
+    bool inLoading = false, tried = false;
+    int calm = 0;              // frames of play in a row of kSpareCalmMs or less
+    double busy[kSpareCalmFrames] = {};
+    uint64_t lastRead = 0;     // Ticks of the last look at the video memory
+};
+BufCalm g_bufCalm;
+void BufCalmFrame(uint64_t intervalTicks)  // every frame, from GpuMenuShotGameThreadFrame
+{
+    if (!g_bufAheadKey.load(std::memory_order_relaxed) || g_inBuf) return;
+    int32_t named = 0, fmode = 0;
+    const bool known = ReadMenuFreeze(&named, &fmode);
+    const bool loading = known && named == 0 && fmode == 1;
+    if (loading) g_bufCalm.inLoading = true, g_bufCalm.tried = false;
+    else if (g_bufCalm.inLoading && known) g_bufCalm.inLoading = false, g_bufCalm.loadEnd = Ticks();
+    const double ms = Ms(intervalTicks), sleep = static_cast<double>(NpcPacingLastSleepUs()) / 1000.0;
+    if (!known || named != 0 || fmode != 0 || ms > kSpareCalmMs) return void(g_bufCalm.calm = 0);
+    g_bufCalm.busy[g_bufCalm.calm++ % kSpareCalmFrames] = ms > sleep ? ms - sleep : 0.0;
+}
+void BuffersCalmStep(GpuMenuShotBuffersAheadView& a)  // a frame not behind a loading screen, no pair yet, the key on
+{
+    int32_t named = 0, fmode = 0;
+    GpuMenuShotBuffersCalmView v;
+    v.playing = ReadMenuFreeze(&named, &fmode) && named == 0 && fmode == 0;
+    v.sinceLoadMs = g_bufCalm.loadEnd ? Ms(Ticks() - g_bufCalm.loadEnd) : -1;
+    v.tried = g_bufCalm.tried;
+    if (!v.playing || v.tried || v.sinceLoadMs < kBufCalmAfterMs || g_bufCalm.calm < kSpareCalmFrames) return;  // the cheap exits first
+    if (g_bufCalm.lastRead && Ms(Ticks() - g_bufCalm.lastRead) < 1000.0) return;
+    v.relief = a.relief, v.loadPeak = a.loadPeak;
+    v.calm = g_bufCalm.calm;
+    v.setUp = g_lutMap != nullptr;
+    for (const double b : g_bufCalm.busy) v.busyMs = b > v.busyMs ? b : v.busyMs;
+    if (const int64_t us = NpcPacingSinceCapEndUs(); us >= 0) v.nowMs = static_cast<double>(us) / 1000.0;
+    v.inFlight = t_active || SvcState() != 0;
+    for (int i = 0; i < kJobs; ++i) {
+        const int st = g_jobs[i].state.load(std::memory_order_acquire);
+        if (st == 1 || st == 2) v.inFlight = true;
+    }
+    v.format = g_bbFormat.load(std::memory_order_relaxed);
+    v.w = g_bbW.load(std::memory_order_relaxed), v.h = g_bbH.load(std::memory_order_relaxed);
+    IDXGIAdapter3* const ad = GameAdapter();
+    DXGI_ADAPTER_DESC d{};
+    const char* layer = nullptr;
+    const bool vendor = ad && SUCCEEDED(ad->GetDesc(&d));
+    v.layerKnown = LayerSoFar(&layer);
+    v.layer = GpuMenuShotSetupRule(vendor ? d.VendorId : 0, layer) != nullptr;  // what the first menu will say (gh54)
+    if (GpuMenuShotBuffersCalmRule(v)) return;
+    g_bufCalm.lastRead = Ticks();
+    DXGI_QUERY_VIDEO_MEMORY_INFO mi{};
+    v.vramRead = true;
+    v.pairBytes = 2ull * Align256(static_cast<uint32_t>(v.w) * 4) * static_cast<uint64_t>(v.h);
+    if (ad && SUCCEEDED(ad->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mi)) && mi.Budget > mi.CurrentUsage) v.freeBytes = mi.Budget - mi.CurrentUsage;
+    if (GpuMenuShotBuffersCalmRule(v)) return;  // asked again a second later
+    g_bufCalm.tried = true;
+    g_bufAheadNow = "GpuMenuShotBuffersAhead's step in a calm frame of play";
+    const uint64_t t0 = Ticks();
+    const char* const e = EnsureResources(v.w, v.h, a.mode);
+    const double ms = Ms(Ticks() - t0);
+    g_bufAheadNow = nullptr;
+    if (e) return Log("[gpushot] GpuMenuShotBuffersAhead: not made in play: %s; the first menu screenshot makes them as before", e);
+    g_bufAheadMade = true;
+    g_bufMadeLoad = 0;  // any loading screen from here on is a later one
+    g_bufAheadWhy = nullptr;
+    const uint64_t made = s_bufAheadMade.fetch_add(1, std::memory_order_relaxed) + 1;
+    Log("[gpushot] GpuMenuShotBuffersAhead: the takeover's buffers for %dx%d made in a calm frame of play, %.0f s after the loading screen (%.2f ms with the "
+        "first-time set-up; the last %d frames' work at most %.1f ms; %llu MB of the video memory budget were free; made ahead %llu times this session, given back unused %llu)",
+        v.w, v.h, v.sinceLoadMs / 1000.0, ms, kSpareCalmFrames, v.busyMs, static_cast<unsigned long long>(v.freeBytes >> 20), static_cast<unsigned long long>(made),
+        static_cast<unsigned long long>(s_bufAheadBack.load(std::memory_order_relaxed)));
+}
+
 // Game thread, every frame (from GpuMenuShotProbeAhead's call in the ProcessScreenShots hook)
 void BuffersAheadStep(void* viewport)
 {
@@ -2381,7 +2622,10 @@ void BuffersAheadStep(void* viewport)
     if (v.made || !v.keyOn || !v.installed || v.mode == 0 || v.haveBuffers || v.setup == 1) return void((g_upBufWant = 0, g_bufGo = false));
     int32_t named = 0, fmode = 0;
     v.loading = ReadMenuFreeze(&named, &fmode) && named == 0 && fmode == 1;
-    if (!v.loading) return void((g_upBufWant = 0, g_bufGo = false));  // never made in play (a pending allowance is dropped)
+    if (!v.loading) {  // a loading screen's allowance is dropped; in play only a calm frame may make the pair
+        g_upBufWant = 0, g_bufGo = false;
+        return BuffersCalmStep(v);
+    }
     const uint64_t now = Ticks();
     v.sinceTryMs = g_bufGo ? 1e9 : g_bufAheadTry ? Ms(now - g_bufAheadTry) : 1e9;  // allowed: at once (the window before the fade-in)
     v.inFlight = t_active || SvcState() != 0;
@@ -2418,11 +2662,11 @@ void BuffersAheadStep(void* viewport)
         if (SUCCEEDED(ad->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mi)) && mi.Budget > mi.CurrentUsage) freeMB = (mi.Budget - mi.CurrentUsage) >> 20;
     }
     g_bufGo = false, g_upBufWant = 0;
-    g_bufAheadNow = true;
+    g_bufAheadNow = "GpuMenuShotBuffersAhead's step behind a loading screen";
     const uint64_t t0 = Ticks();
     const char* const e = EnsureResources(v.w, v.h, v.mode);
     const double ms = Ms(Ticks() - t0);
-    g_bufAheadNow = false;
+    g_bufAheadNow = nullptr;
     if (e) return BufAheadNote(e);
     g_bufAheadMade = true;
     g_bufMadeLoad = g_upScreenRun.start;
@@ -2444,7 +2688,7 @@ void SetGpuMenuShotBuffersAhead(int on, bool relief, bool loadPeak, int marginMB
     g_bufAheadMarginMB.store(static_cast<uint32_t>(marginMB < 512 ? 512 : marginMB > 8192 ? 8192 : marginMB), std::memory_order_relaxed);
     if (g_bufAheadKey.exchange(on) != on)
         Log("[gpushot] GpuMenuShotBuffersAhead %d: %s%s", on,
-            on ? "the menu screenshot takeover's two buffers are made behind a loading screen, before the first menu"
+            on ? "the menu screenshot takeover's two buffers are made behind a loading screen or in a calm frame of play, before the first menu"
                : "the menu screenshot takeover's buffers are made at the first menu screenshot",
             on && GpuMenuShotMode() == 0 ? " (inactive: GpuMenuShot not installed or off)" : "");
 }
@@ -2556,10 +2800,10 @@ int GpuMenuShotPrepare(int32_t x0, int32_t y0, int32_t w, int32_t h, bool hdr, c
             return 0;
         }
     }
-    if (hdr && !g_hdrLut && g_device) { *why = "no HDR tables"; return 0; }
+    if (NoHdrTables(hdr)) { *why = "no HDR tables"; return 0; }
     if (const char* e = EnsureResources(w, h, mode)) { *why = e; return 0; }
     g_bufAheadMade = false;  // GpuMenuShotBuffersAhead's pair (if any) is in use from here: the takeover's own
-    if (hdr && !g_hdrLut) { *why = "no HDR tables"; return 0; }
+    if (NoHdrTables(hdr)) { *why = "no HDR tables"; return 0; }
     const uint32_t k = g_nextJob.fetch_add(1, std::memory_order_relaxed) % kJobs;
     Job& j = g_jobs[k];
     for (int i = 0; i < 4; ++i) j.textures[i] = j.outTex[i] = nullptr;
@@ -2599,6 +2843,8 @@ void GpuMenuShotSetHandlers(int job, const uint64_t* weak, const int32_t* adj, i
 }
 
 int GpuMenuShotLayerSeen() { return !g_layerScanned ? -1 : g_layer ? 1 : 0; }
+// A reading of its own for another fix (LoadingScreenKeepsMoving): the decision above is not made or changed by it.
+bool GpuMenuShotReadLayers(const char** layer, char* detail, size_t detailSize) { return ScanLayers(layer, detail, detailSize); }
 uint8_t* GpuMenuShotServiceFn() { return g_installed ? g_sites.service : nullptr; }
 const uint8_t* GpuMenuShotServiceDelegate() { return g_installed ? g_sites.serviceDelegate : nullptr; }
 bool GpuMenuShotIsAdjustingExec(const uint8_t* exec) { return g_installed && exec == g_sites.execAdj; }
@@ -2711,6 +2957,7 @@ void GpuMenuShotGameThreadFrame()
     const uint64_t prev = g_lastGtFrameTicks.exchange(now, std::memory_order_relaxed);
     s_gtFrames.fetch_add(1, std::memory_order_relaxed);
     SpareFrame(prev ? now - prev : 0);  // GpuMenuShotSpare: let go when off, made in a calm frame
+    BufCalmFrame(prev ? now - prev : 0);  // GpuMenuShotBuffersAhead: the calm frames of play
     UpScreenTick();                     // the arrival rule behind a loading screen (spare's pool, GpuMenuShotBuffersAhead's pair)
     DeliverService();
 }
@@ -3689,6 +3936,80 @@ int GpuMenuShotSpareTestLogic()
 
 // Self-test: the shader's arithmetic on the CPU (the same integer steps, with the tables the game's conversion makes)
 // against fix 40's conversion + fix 10's filter.
+// Self-test of EnsureResources with a fake device (method tables by hand: d3d12.h's order): each step of the first-time set-up fails
+// once; nothing is kept, the next call makes everything. 0 = passed, else a bit per failed check.
+namespace {
+int g_fdFail = -1, g_fdCalls = 0, g_fdLive = 0;  // the call that fails; calls so far; objects not released
+uint32_t g_fdMap[kJobs * kLutUints];
+struct FdObj { void** vt; } g_fdObj, g_fdDevice;
+void* g_fdObjVt[16];
+void* g_fdDeviceVt[48];
+HRESULT FdMake(void** out)
+{
+    *out = nullptr;
+    if (g_fdCalls++ == g_fdFail) return E_OUTOFMEMORY;
+    ++g_fdLive;
+    *out = &g_fdObj;
+    return S_OK;
+}
+ULONG STDMETHODCALLTYPE FdRelease(void*) { return static_cast<ULONG>(--g_fdLive); }
+HRESULT STDMETHODCALLTYPE FdSetName(void*, LPCWSTR) { return S_OK; }
+HRESULT STDMETHODCALLTYPE FdMap(void*, UINT, const D3D12_RANGE*, void** out)
+{
+    *out = nullptr;
+    if (g_fdCalls++ == g_fdFail) return E_OUTOFMEMORY;
+    *out = g_fdMap;
+    return S_OK;
+}
+HRESULT STDMETHODCALLTYPE FdPipeline(void*, const D3D12_COMPUTE_PIPELINE_STATE_DESC*, REFIID, void** out) { return FdMake(out); }
+HRESULT STDMETHODCALLTYPE FdRootSig(void*, UINT, const void*, SIZE_T, REFIID, void** out) { return FdMake(out); }
+HRESULT STDMETHODCALLTYPE FdResource(void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*, D3D12_RESOURCE_STATES,
+                                     const D3D12_CLEAR_VALUE*, REFIID, void** out)
+{
+    return FdMake(out);
+}
+}  // namespace
+int GpuMenuShotTestSetupSteps()
+{
+    if (g_device || g_rootSig || g_pso || g_lut || g_lutMap || g_inBuf || g_outBuf || g_readback) return 1;  // in use: not a self-test
+    g_fdObjVt[2] = reinterpret_cast<void*>(&FdRelease);     // IUnknown
+    g_fdObjVt[6] = reinterpret_cast<void*>(&FdSetName);     // ID3D12Object
+    g_fdObjVt[8] = reinterpret_cast<void*>(&FdMap);         // ID3D12Resource
+    g_fdDeviceVt[11] = reinterpret_cast<void*>(&FdPipeline);
+    g_fdDeviceVt[16] = reinterpret_cast<void*>(&FdRootSig);
+    g_fdDeviceVt[27] = reinterpret_cast<void*>(&FdResource);
+    g_fdObj.vt = g_fdObjVt, g_fdDevice.vt = g_fdDeviceVt;
+    const auto drop = [] {
+        g_rootSig = nullptr, g_pso = nullptr, g_lut = nullptr, g_lutMap = nullptr, g_inBuf = g_outBuf = nullptr;
+        g_resW = g_resH = 0;
+        g_fdLive = g_fdCalls = 0;
+    };
+    const bool hdrWas = g_hdrLut;
+    int bad = 0;
+    for (int step = 0; step < 6; ++step) {  // root signature, pipeline, table buffer, its map, the pair's two buffers
+        drop();
+        g_device = reinterpret_cast<ID3D12Device*>(&g_fdDevice);
+        g_fdFail = step;
+        const char* const first = EnsureResources(640, 360, 1);
+        if (!first || (step < 4 ? g_rootSig || g_pso || g_lut || g_lutMap || g_fdLive : !g_lutMap || g_fdLive != 3) || g_inBuf || g_outBuf) bad |= 2 << step;
+        const char* const second = EnsureResources(640, 360, 1);  // fails no more
+        if (second || !g_rootSig || !g_pso || !g_lut || g_lutMap != g_fdMap || !g_inBuf || !g_outBuf || g_fdLive != 5) bad |= 0x100 << step;
+        const int calls = g_fdCalls;
+        if (EnsureResources(640, 360, 1) || g_fdCalls != calls) bad |= 0x10000;  // done once
+    }
+    drop();  // the device is there, the set-up is not (it failed): HDR is tried; done without HDR tables: not
+    g_hdrLut = false;
+    if (NoHdrTables(true) || NoHdrTables(false)) bad |= 0x20000;
+    g_lutMap = g_fdMap;
+    if (!NoHdrTables(true) || NoHdrTables(false)) bad |= 0x40000;
+    g_hdrLut = true;
+    if (NoHdrTables(true) || NoHdrTables(false)) bad |= 0x80000;
+    drop();
+    g_device = nullptr, g_fdFail = -1;
+    g_hdrLut = hdrWas;
+    return bad;
+}
+
 void GpuMenuShotTestReference(const uint32_t* r10, int32_t w, int32_t h, const uint32_t* lut, uint32_t* out)
 {
     for (int32_t y = 0; y < h; ++y)

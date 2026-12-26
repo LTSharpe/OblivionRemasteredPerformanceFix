@@ -34,14 +34,38 @@ holds the game back (towns, crowds, travel, frame generation). [Measure it on yo
 
 ## What you get
 
-- **Smoother play:** the game's own work done in cheaper ways, on all your CPU cores. The picture stays the same
-  (checked automatically in every weather and time of day).
+- **Smoother play:** the game's own work done in cheaper ways, on all your CPU cores. The speed fixes are made
+  to leave the picture as it is. Some game bug fixes change what the bug got wrong: trees get back the leaves that ray
+  tracing was missing (dense forests of these trees get darker, about 6 to 8 % in a pine forest), and reflections in
+  water get haze and the clouds' shade.
 - **Game bugs fixed:** 40+ fixes for crashes, freezes, sound and visual glitches, each one switchable.
 - **Works everywhere:** AMD, NVIDIA and Intel; Windows, Linux (Proton) and Mac (CrossOver); Steam and Game Pass.
 - **Works with other mods:** as `version.dll`, or as an OBSE64 plugin with the full feature set.
 - **AMD FSR 4 frame generation** on Radeon RX 9000 and better frame pacing ([guide with a one-paste install](docs/guide.md#optional-amd-ml-frame-generation-radeon-rx-9000)).
 - **Controllers:** PS4 controller over Bluetooth, steadier horse riding on every controller.
 - **Free and open source** (MIT).
+
+## Optional: cleaner water reflections (new in 2.1.0)
+
+Lakes and rivers in the game can show dark shapes that don't belong there: a copy of your bow, or tree-shaped shadows.
+2.1.0 already removes part of them. The setting `WaterReflectionRayTraced=1` has the whole reflection ray traced, and
+hardly any are left.
+
+![Water reflections in three columns: stock game, 2.1.0 as installed, 2.1.0 with WaterReflectionRayTraced=1](docs/images/water-2.1.0.jpg)
+
+*Left: the game without the mod. Middle: 2.1.0 as installed. Right: 2.1.0 with the setting on. Same places, time and
+weather; the clouds can differ a little.*
+
+- **Off by default,** because it changes the look of water a little. It needs hardware ray tracing and a reflection quality of High or above.
+- **To switch it on,** put these two lines into `OblivionPerfFixCustom.ini` and restart the game:
+
+  ```ini
+  [Fixes]
+  WaterReflectionRayTraced=1
+  ```
+- **It costs some graphics card time:** about 1 to 2.5 ms per rendered frame with water in view (RX 9070 XT, 4K).
+  2.1.0 also saves graphics card work in other places, meant to make up for most of that. How much you get back
+  depends on the place and your PC.
 
 ## Install (two minutes)
 
@@ -58,11 +82,30 @@ holds the game back (towns, crowds, travel, frame generation). [Measure it on yo
 dark)? That is DLSS, not the fix: add `r.NGX.DLSS.AutoExposure=1` under `[ConsoleVariables]` in the game's `Engine.ini`
 ([how](docs/guide.md#faq)).
 
-**To uninstall,** delete those two files (and, if you have them from 2.0.1 or earlier, `OblivionPerfFix-CollectReport.bat` and `.ps1`). Your saves never depend on the fix.
+**To uninstall,** delete those two files and `OblivionPerfFixCustom.ini` (keep it if you want your own settings back; and, if you have them from 2.0.1 or earlier, `OblivionPerfFix-CollectReport.bat` and `.ps1`). The logs and reports it wrote stay behind: the guide has the [full list](docs/guide.md#uninstall). Your saves never depend on the fix.
 
 **To update,** extract the new zip over the old files and let it replace `OblivionPerfFix.ini`. An old ini still works: keys it
 doesn't have take their defaults, and the values it has stay, including any you changed by hand. If you changed keys by
 hand, compare them with the new ini or start from the new one. With the OBSE version the files are in `OBSE\Plugins`.
+
+**Keep your own settings across updates:** after the first game start with the fix, `OblivionPerfFixCustom.ini` appears next
+to `OblivionPerfFix.ini`, with every line commented out. Put only the keys you change into it, under the same section names.
+Its keys win over `OblivionPerfFix.ini`, so you can let every update replace that file; the zips never contain
+`OblivionPerfFixCustom.ini` and the fix never writes to it once it exists. Delete it to go back to the defaults (it comes
+back empty at the next start). For example:
+
+```ini
+[Fixes]
+BoneUploadStores=0
+
+[General]
+StatsIntervalSeconds=45
+```
+
+A key with nothing after `=` uses the value in `OblivionPerfFix.ini`. A section written twice counts with the keys of both
+blocks. The log lists each setting the file changes and warns about any key it doesn't know (a typo, or a key a new
+version removed). If you see `OblivionPerfFixCustom.ini.benchmark-aside`, the benchmark has set your file aside while it
+measures; it renames it back when it ends (if it was stopped half-way, rename it back yourself).
 
 Using **Game Pass, OBSE64, Vortex / Mod Organizer 2, Linux / Steam Deck or a Mac?** There is a zip or one extra step for
 each: [install guide](docs/guide.md#install-two-minutes).
@@ -86,7 +129,7 @@ about 20 minutes. Your saves are never touched. [More](docs/guide.md#check-it-on
 See [if the game crashes or hangs](docs/guide.md#if-the-game-crashes-or-hangs) and the [FAQ](docs/guide.md#faq), then
 [open an issue](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/issues/new/choose) with
 `OblivionPerfFix.log` (next to `version.dll`) attached. Reports from new hardware help a lot. For a crash or hang, the optional
-`OblivionPerfFix-<version>-ReportTool.zip` (same page) gathers everything a report needs into one zip; you don't need it otherwise.
+`OblivionPerfFix-<version>-ReportTool.zip` ([Releases page](https://github.com/LTSharpe/OblivionRemasteredPerformanceFix/releases/latest)) gathers everything a report needs into one zip; you don't need it otherwise.
 
 ## Built by Claude
 
@@ -103,6 +146,7 @@ decision and played every build. If it makes your game better, you can
 [Research and measurements](docs/research.md) · [Benchmark suite](docs/benchmark.md) ·
 [For developers](AGENTS.md) · [Contributing](CONTRIBUTING.md)
 
-Code contributions by Mishu117, mkusm, cgisquet, bpodwinski and luisAzcuaga, thank you
-([credits](docs/guide.md#credits-and-licence)). MIT licence. Not affiliated with Bethesda Softworks, ZeniMax, Virtuos,
-Epic Games or AMD.
+Code contributions by Mishu117, mkusm, cgisquet, bpodwinski, luisAzcuaga, BindiJr and MikalaiKryvusha, thank you
+([credits](docs/guide.md#credits-and-licence)). The cause of the cloud flicker was found and first fixed by
+[viktor2097](https://github.com/viktor2097/CloudCoverageFix) (kernel0010 on Nexus); `CloudEmptyLayerFix` builds on that
+finding, thank you. MIT licence. Not affiliated with Bethesda Softworks, ZeniMax, Virtuos, Epic Games or AMD.

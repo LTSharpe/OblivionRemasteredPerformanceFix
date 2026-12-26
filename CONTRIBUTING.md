@@ -17,7 +17,9 @@ Thank you for helping. The short version first; the sections below have the deta
 6. No change to what is drawn or how the game plays (identical, or argued equivalent; see "What counts as a fix").
 7. Your own work: no code, binaries, addresses or data taken from other mods (ideas are welcome, name where they came
    from and we credit them).
-8. Every number you quote can be re-measured by anyone with the public benchmark: a public scenario, no save files.
+8. Every number you quote about frame rates and travel can be re-measured by anyone with the public benchmark: a public
+   scenario, no save files. There is no public scenario for menus, saves and loading screens yet: say there how you measured,
+   on which PC and how many times.
 
 There are four ways in, from easiest to most involved.
 

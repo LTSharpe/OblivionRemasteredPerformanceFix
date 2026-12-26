@@ -59,6 +59,7 @@ std::atomic<bool> g_bodiesHooked{false};     // ParallelStaticBodies installed
 std::atomic<bool> g_sceneAddHooked{false};   // PipelinedSceneAdd installed
 std::atomic<bool> g_navmeshFound{false};     // NavmeshBuildNoBusyWait's site found
 std::atomic<bool> g_busyWaitFound{false};    // BusyWaitFlagCheck's sites found
+std::atomic<bool> g_fxBoxFound{false};        // InventoryEffectsBoxFix's setter found
 std::atomic<bool> g_creatureAnimFound{false}; // CreatureAnimPreload's flag byte found
 std::atomic<bool> g_flushHooked{false};      // PhysicsFlushParallel installed
 std::atomic<bool> g_flushTried{false};       // PhysicsFlushParallel looked for while the game runs (switched on after start-up)
@@ -69,11 +70,12 @@ std::atomic<bool> g_navLinkHooked{false};    // NavLinkFast installed
 std::atomic<bool> g_lumenNarrowHooked{false}; // LumenCardsNarrow installed
 std::atomic<bool> g_lumenScanHooked{false};   // LumenScanCull installed
 std::atomic<bool> g_saveDataHooked{false};  // SaveDataBulk installed
+std::atomic<bool> g_saveInflateHooked{false};  // SaveInflateParallel installed
 std::atomic<bool> g_saveBytesHooked{false};  // SaveBytesBulk / SaveThumbnailAsync (lab: and SaveStallTimers) installed
 std::atomic<bool> g_saveRefIdHooked{false};  // SaveRefIdIndex installed
 std::atomic<bool> g_physAnimHooked{false};   // PhysAnimNoEmptyLock installed (start-up)
 
-// Re-reads the ini every second so AtmosphereDirtyFilter, AtmosphereLightFastPath, AtmosphereLightCloudPath, RdgParallelTranslate,
+// Looks at the ini every second (and reads its keys again when it changed) so AtmosphereDirtyFilter, AtmosphereLightFastPath, AtmosphereLightCloudPath, RdgParallelTranslate,
 // RdgSubmitBatch, ClothConfigCache, FrozenClothStretchFix, NpcFadeInNoRebuild, PrepareCollisionBehindLoadingScreen, NameLookupCrashGuard, TrapCrashGuard, HavokPickWarningGuard,
 // FrameGenCrashGuard, FrameGenCameraInfo, DisplayModeCache,
 // MenuScreenshotFilter, RestoreFsrAfterAltTab, LumenKeepArrayCapacity, UploadMemoryKeep, PhysicsTreeTimeSlicing (with its
@@ -139,11 +141,22 @@ int LumenPriorSpareMB(const Config& cfg)
     return 2 * mb;
 }
 
-DWORD WINAPI MonitorThread(LPVOID)
+// The two files are read once a round (IniRound); the keys are asked for again only when one of them changed. Everything below
+// still runs every round with the settings as they are: much of it counts rounds, retries, or follows the memory reliefs.
+DWORD WINAPI MonitorThread(LPVOID atStart)
 {
+    Config current = *static_cast<const Config*>(atStart);
+    const Config& cfg = current;
+    CustomIniCreateTemplate(g_iniPath.c_str());  // an empty, commented-out OblivionPerfFixCustom.ini if there is none
     for (unsigned seconds = 1;; ++seconds) {
-        Sleep(1000);
-        const Config cfg = LoadConfig(g_iniPath.c_str());
+        LoadPeakUploadWait(1000);  // a second, unless LoadPeakUploadPoolsStay has something to hand back now or a loading screen begins
+                                   // (LoadPeakHandBackInScreen)
+        if (IniRound(g_iniPath.c_str())) {
+            const Config fresh = LoadConfig(g_iniPath.c_str());
+            if (IniRoundConfirm()) current = fresh;
+        }
+        GameNamesTick();                              // has the game started? Before everything below that needs its names or calls it
+        CustomIniReport(false);                       // OblivionPerfFixCustom.ini changed, added or removed: its lines again
         SetHangReportSeconds(cfg.hangReportSeconds);  // HangReportSeconds: live
         CrashReportAlive();                           // the event ring's "alive" event every 10 s
         GpuMemoryRecordTick();                        // GPU / driver facts for the GPU crash report; GpuMemoryRecord's late route
@@ -154,8 +167,12 @@ DWORD WINAPI MonitorThread(LPVOID)
         // upload hand-back only in loading frames). The loading state is read by the frame hook only while a reader key is on.
         SetLoadingStateWanted(cfg.loadPeakKeepsBack != 0 || cfg.rtSceneGrowToPeak != 0 || cfg.loadPeakDrain != 0 ||
                               cfg.uploadPagePreGrow != 0 || cfg.uploadPageScreenRelease != 0 || cfg.dfMappingReserve != 0 ||
-                              cfg.loadStagingRam != 0);
+                              cfg.loadStagingRam != 0 || cfg.deepWaterBedSkip != 0 || cfg.menuCloseExposureFix ||
+                              (cfg.waterFarTrees != 0 && WaterTakesRayHits()));  // WaterFarTrees: bigger shares per scene behind the loading screen
         SetLoadPeakDrain(cfg.loadPeakDrain != 0);  // LoadPeakDrain: live (the page part only does something once installed)
+        // LoadingScreenKeepsMoving (S-115): live once installed at start-up (0 = nothing is taken, held or redrawn; the hooks
+        // keep their marks of the game thread up to date, so that 1 can be set again at any moment)
+        SetLoadMove(cfg.loadingScreenKeepsMoving == 1 ? 1 : 0, 0, 1, 8000, 30000, 0);
         SetLoadPeakDrainPages(cfg.loadPeakDrainPages);
         SetUploadPageScreenRelease(cfg.uploadPageScreenRelease != 0, cfg.uploadPageScreenReleaseMs);  // live once its stub is installed
         // UploadPagePreGrow (S-083): live; "tight" = the game's video memory within 1 GB of the DXGI budget (on), 1.5 GB below (off)
@@ -178,8 +195,12 @@ DWORD WINAPI MonitorThread(LPVOID)
             SetLoadStagingRamGiveBack(cfg.loadStagingRamGiveBack != 0 && pagePreGrow, cfg.uploadPagesToKeep);
         }
         bool otherUploadRelief = relief.upload;  // MemoryRelief's own (RAM short): never gated
+        SetLoadPeakHandBackInScreen(cfg.loadPeakHandBackInScreen);  // LoadPeakHandBackInScreen: live
         const bool loadPeakRelief = LoadPeakKeepsTick(cfg.loadPeakKeepsBack != 0, cfg.loadPeakKeepsBackMarginMB);
         if (loadPeakRelief) relief.upload = true;
+        // LoadPeakUploadPoolsStay: UploadMemoryKeep's pools have their own answer (0 = loadPeakRelief); the other keeps follow relief.upload
+        const bool loadPeakUpload = LoadPeakUploadHandBack(cfg.loadPeakUploadPoolsStay, cfg.loadPeakKeepsBack != 0, cfg.loadPeakKeepsBackMarginMB,
+                                                           cfg.loadPeakUploadPoolsStayReserveMB, cfg.loadPeakUploadPoolsStayLateMB, loadPeakRelief);
         {
             // GPU crash report extras: pass markers once the game's device exists (lab: video memory per process)
             uint64_t vram = 0, budget = 0;
@@ -209,17 +230,27 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetStarlightWorldChangeFixEnabled(cfg.starlightWorldChangeFix);  // StarlightWorldChangeFix: no-op unless installed at start-up
         SetStarlightLoadFixEnabled(cfg.starlightLoadFix);  // StarlightLoadFix: no-op unless installed at start-up
         SetPersuasionSubtitleFixEnabled(cfg.persuasionSubtitleFix);  // PersuasionSubtitleFix: no-op unless installed at start-up
+        SetGhostRemainsFixEnabled(cfg.ghostRemainsFix);  // GhostRemainsFix: no-op unless installed at start-up
         SetPersuasionWheelResetFixEnabled(cfg.persuasionWheelResetFix);  // PersuasionWheelResetFix: no-op unless installed at start-up
+        SetDialogueWeaponShadowFixEnabled(cfg.dialogueWeaponShadowFix);  // DialogueWeaponShadowFix: no-op unless installed at start-up
+        SetPersuasionReturnLineFixEnabled(cfg.persuasionReturnLineFix);  // PersuasionReturnLineFix: no-op unless installed at start-up
         SetMapTitleFix(cfg.mapTitleFix);  // MapTitleFix: no-op unless installed at start-up
         SetRiddenHorseRemovalFix(cfg.riddenHorseRemovalFix);  // RiddenHorseRemovalFix: no-op unless installed at start-up
         SetEffectShaderAfterLoadFix(cfg.effectShaderAfterLoadFix);  // EffectShaderAfterLoadFix: no-op unless installed at start-up
+        SetActiveEffectShaderAfterLoadFix(cfg.activeEffectShaderAfterLoadFix);  // ActiveEffectShaderAfterLoadFix: the same hook
         SetBowSneakAttackFixEnabled(cfg.bowSneakAttackFix);  // BowSneakAttackFix: no-op unless installed at start-up
         SetStuckEffectLookFix(cfg.stuckEffectLookFix);  // StuckEffectLookFix: no-op unless installed at start-up
         SetSwitchLookRestoreFix(cfg.switchLookRestoreFix);  // SwitchLookRestoreFix: no-op unless installed at start-up
+        SetSwitchLookApplyFix(cfg.switchLookApplyFix);  // SwitchLookApplyFix: no-op unless installed at start-up
         SetGateParentStateFix(cfg.gateParentStateFix);  // GateParentStateFix: no-op unless installed at start-up
         SetWeaponCameraStateFix(cfg.weaponCameraStateFix);  // WeaponCameraStateFix: no-op unless installed at start-up
+        SetGamepadListHoverFixEnabled(cfg.gamepadListHoverFix);  // GamepadListHoverFix: no-op unless installed at start-up
+        SetBowZoomReturnFixEnabled(cfg.bowZoomReturnFix);   // BowZoomReturnFix: no-op unless installed at start-up
         SetArmsAfterSwimFix(cfg.armsAfterSwimFix);  // ArmsAfterSwimFix: no-op unless installed at start-up
         SetSceneClockCarry(cfg.sceneClockCarry);  // SceneClockCarry: no-op unless installed at start-up
+        SetListRowStaleHighlightFixEnabled(cfg.listRowStaleHighlightFix);  // ListRowStaleHighlightFix: no-op unless installed at start-up
+        SetCrimeBlockOverflowFix(cfg.crimeBlockOverflowFix != 0);  // CrimeBlockOverflowFix: no-op unless installed at start-up
+        SetNoMonitorCrashFix(cfg.noMonitorCrashFix);  // NoMonitorCrashFix: no-op unless installed at start-up
         SetCloudEmptyLayerFix(cfg.cloudEmptyLayerFix);  // CloudEmptyLayerFix: no-op unless installed at start-up
         CloudEmptyLayerTick();  // CloudEmptyLayerFix: a few log lines per session (not the stats interval)
         SetCompassMountedHeadingFix(cfg.compassMountedHeadingFix);  // CompassMountedHeadingFix: no-op unless installed at start-up
@@ -227,6 +258,8 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetHorseTurnDeadBand(cfg.horseTurnDeadBand);  // HorseTurnDeadBand: no-op unless installed at start-up
         NoteHorseTurnDeadBandIni(cfg.horseTurnDeadBandRead);  // a line once per out-of-range value
         HorseTurnDeadBandTick();  // HorseTurnDeadBand: the name pool, every second until found
+        MenuCloseExposureTick();  // MenuCloseExposureFix: the name table; a line when its counts grew
+        WaterVolumeDryGroundNames();  // WaterVolumeDryGroundFix: the same (not the stats interval: with that at 0 it never had the names)
         SetInventoryScriptWalkFix(cfg.inventoryScriptWalkFix);  // InventoryScriptWalkFix: no-op unless installed at start-up
         SetWorldSoundPositionFix(cfg.worldSoundPositionFix);  // WorldSoundPositionFix: no-op unless installed at start-up
         SetSwimSoundPositionFix(cfg.swimSoundPositionFix);  // SwimSoundPositionFix: no-op unless the bank-loader hooks are installed
@@ -261,9 +294,24 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetScreenshotParallel(cfg.screenshotParallel);          // ScreenshotParallel: no-op unless installed at start-up
         SetSlotClickPayloadCopy(cfg.slotClickPayloadCopy);      // SlotClickPayloadCopy: no-op unless installed at start-up
         if (g_focusHooked) SetFocusRestoreEnabled(cfg.restoreFsrAfterAltTab);
+        SetQuestMenuGamepadAFixEnabled(cfg.questMenuGamepadAFix);  // QuestMenuGamepadAFix: no-op unless installed at start-up
+        SetHudWeaponIconFixEnabled(cfg.hudWeaponIconFix);       // HudWeaponIconFix: no-op unless installed at start-up
+        SetGpuWasteSkip(cfg.skyCaptureSpread, cfg.landscapeRtRefitSkip, cfg.engineAsyncComputeOff);  // SkyCaptureSpread, LandscapeRtRefitSkip, EngineAsyncComputeOff: live
+        SetFgCopySkip(cfg.fgCopySkip);                          // FgCopySkip: no-op unless installed at start-up
+        SetNaniteReadbackTrim(cfg.naniteReadbackTrim);          // NaniteReadbackTrim: no-op unless installed at start-up
+        SetWaterRaySort(cfg.waterRaySortGroups > 0);            // WaterRaySortGroups: no-op unless installed at start-up
+        SetRtDeadTrim(cfg.rtDeadInstanceTrim);                  // RtDeadInstanceTrim: no-op unless installed at start-up
+        SetRayHitCloudShade(cfg.rayHitCloudShade > 0);          // RayHitCloudShade: no-op unless installed at start-up
+        SetLightShaftSkip(cfg.lightShaftZeroSkip);              // LightShaftZeroSkip: no-op unless installed at start-up
+        SetDeepWaterBed(cfg.deepWaterBedSkip);  // DeepWaterBedSkip: live (installed when first on)
+        SetWaterReflectionFog(cfg.waterReflectionFogFix);       // WaterReflectionFogFix: no-op unless installed at start-up
+        SetWaterReflectionRayTraced(cfg.waterReflectionRayTraced);  // WaterReflectionRayTraced: as the line above
+        SetWaterFar(cfg);                                       // WaterFarTrees, RayHitSunReach, WaterReflectionSkyLight: only while the water is ray traced; no-op unless installed at start-up
+        SetFarLandFit(cfg.waterFarLandFit);                     // WaterFarLandFit: a part of WaterFarTrees, no-op while that is not in the game; live
         SetHdrMenuBackground(cfg.hdrMenuBackground);            // HdrMenuBackground: no-op unless installed
         SetHdrSaveThumbnail(cfg.hdrSaveThumbnail);              // HdrSaveThumbnail: no-op unless installed
         SetMenuOpenFlashFix(cfg.menuOpenFlashFix);  // MenuOpenFlashFix: no-op unless installed at start-up
+        SetMenuCloseExposureFix(cfg.menuCloseExposureFix);  // MenuCloseExposureFix: no-op unless installed at start-up
         if (g_physAnimHooked) SetPhysAnimNoEmptyLock(cfg.physAnimNoEmptyLock);
         SetRigTraceReuse(cfg.rigTraceReuse);  // RigTraceReuse: no-op unless installed at start-up
         SetWaterLineGate(cfg.waterLineGate);  // WaterLineGate: no-op unless installed at start-up
@@ -282,9 +330,11 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetCreateAheadDue(cfg.createAheadDueMs);      // CreateAheadDueMs: live
         SetCellObjectPreload(cfg.cellObjectPreload);  // CellObjectPreload: no effect unless installed at start-up
         SetCellObjectPreloadRelook(cfg.cellObjectPreloadRelook);  // CellObjectPreloadRelook: live (a sub-option of CellObjectPreload)
+        SetOldWindowNullShowSkip(cfg.oldWindowNullShowSkip);  // OldWindowNullShowSkip: no effect unless installed at start-up
         SetOtFrameTrim(cfg.otFrameTrim);              // OtFrameTrim: no effect unless installed at start-up
         SetLooseMissCache(cfg.looseMissCache);        // LooseMissCache: no effect unless installed at start-up
         SetMenuFileCache(cfg.menuFileCache);          // MenuFileCache: no effect unless installed at start-up
+        SetOldRowsSlim(cfg.oldRowsSlim);              // OldRowsSlim: live (next open) while MenuFileCache's stub is in
         SetPowerAttackAnimKeep(cfg.powerAttackAnimKeep);  // PowerAttackAnimKeep: no effect unless installed at start-up
         SetFlowOverlapsOnce(cfg.flowOverlapsOnce);    // FlowOverlapsOnce: no effect unless installed at start-up
         if (g_lumenHooked) SetLumenKeepCapacityEnabled(cfg.lumenKeepArrayCapacity && !relief.lumen);
@@ -292,14 +342,16 @@ DWORD WINAPI MonitorThread(LPVOID)
         if (g_uploadHooked) {
             // LoadPeakKeepsBack alone: no release ramp, and the keep's pools are handed back only in loading frames (review s001rev
             // S2-5: a screen that ends first keeps them, so the hand-back's long clean-up frame stays behind the screen)
-            const bool loadPeakOnly = loadPeakRelief && !otherUploadRelief && cfg.uploadMemoryKeep;
-            SetLoadPeakHandBackGate(loadPeakOnly);
+            // (loadPeakUpload = loadPeakRelief unless LoadPeakUploadPoolsStay is on; relief.upload = either of the two reasons)
+            const bool loadPeakOnly = loadPeakUpload && !otherUploadRelief && cfg.uploadMemoryKeep;
+            if (loadPeakOnly) SetLoadPeakHandBackGate(true);
             // UploadPagePreGrow: its floor in play; UploadPagesToKeep during LoadPeakKeepsBack's episode or when tight
             const int pagesToKeep = loadPeakRelief ? cfg.uploadPagesToKeep
                                                    : UploadPagePreGrowFloor(pagePreGrow, pageTight, cfg.uploadPagesToKeep, cfg.uploadPagePreGrowTarget);
-            SetUploadMemoryKeep(cfg.uploadMemoryKeep && !relief.upload, cfg.uploadMemoryKeepFrames, pagesToKeep,
+            SetUploadMemoryKeep(cfg.uploadMemoryKeep && !otherUploadRelief && !loadPeakUpload, cfg.uploadMemoryKeepFrames, pagesToKeep,
                                loadPeakOnly ? 0 : cfg.uploadReleaseRampFrames,
                                loadPeakOnly ? UploadKeepLagFor(cfg.uploadMemoryKeepFrames) : 0);
+            if (!loadPeakOnly) SetLoadPeakHandBackGate(false);  // only now that the keep holds again (UploadLag)
         }
         if ((cfg.physicsFlushParallel || cfg.physicsTreeTimeSlicing) && !g_flushHooked && !g_flushTried.exchange(true))
             g_flushHooked = OPF_INSTALL("PhysicsInternalFlushParallel", InstallPhysicsFlush(false));  // switched on while the game runs (each detour is one atomic write)
@@ -334,9 +386,11 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetMapLocalListOnce(cfg.mapLocalListOnce);    // MapLocalListOnce (maplocal2): live
         SetMapIconKeep(cfg.mapIconKeep);              // MapIconKeep (maponce): live once installed, applied at a frame end
         SetMapColdKeys(cfg.mapPlayerTurnReuse, cfg.mapIconAhead, cfg.mapHiddenListLater);  // mapcold (S-051)
+        SetMapShownListParts(cfg.mapShownListParts);  // MapShownListParts (mapicons): live
         SetMenuLoadKeep(cfg.menuLoadKeep, cfg.menuLoadKeepMB);  // MenuLoadKeep (menubuild): live once installed
         MenuLoadKeepTick();                           // MenuLoadKeep: finds the FName pool once (monitor thread)
         SetGpuMenuShot(cfg.gpuMenuShot, cfg.hdrMenuBackground);  // GpuMenuShot (gpushot; public 1.3.0): live once installed
+        GpuMenuShotLayersAhead();                                // the loaded modules read ahead of the first menu (pauseopen)
         SetGpuMenuShotSpare(cfg.gpuMenuShotSpare);               // GpuMenuShotSpare (menushotspare): live once GpuMenuShot is installed
         // spareup (S-051): live; review S2-4; spareup2: MemoryRelief's own (+ VramDemote) apart from LoadPeakKeepsBack's episode
         SetGpuPoolSpareUploadAhead(cfg.gpuMenuShotSpare != 0 && cfg.gpuMenuShotSpareUploadAhead != 0, otherUploadRelief, loadPeakRelief);
@@ -348,12 +402,17 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetMenuPageAhead(cfg.menuPageAhead, cfg.menuPageAheadMB, cfg.menuPageAheadIdle, cfg.menuPageAheadTabs, cfg.menuPageAheadSlate);  // MenuPageAhead (S-051 stage 2)
         SetMapPageAhead(cfg.mapPageAhead, cfg.mapPageAheadIdle, cfg.mapPageSlateAhead);  // MapPageAhead (S-051 2b): no-op unless installed at start-up
         SetMenuHintAhead(cfg.menuHintAhead);          // MenuHintAhead (S-051): no-op unless MenuPageAhead's detour is installed
+        SetCharPageAhead(cfg.charPageAhead);  // CharPageAhead (S-051): no-op unless installed at start-up
+        SetTabPageAhead(cfg.tabPageAhead);            // TabPageAhead (S-051): live while MenuPageAhead's detour is installed
         SetMenuOldHintDrop(cfg.menuOldHintDrop);        // MenuOldHintDrop (S-051): as the next one
         SetMenuUnusedPageDrop(cfg.menuUnusedPageDrop);  // MenuUnusedPageDrop (S-051): no-op unless MenuPrebuildLoad's detour is installed
         SetMenuPrebuildMap(cfg.menuPrebuildMap);      // lab MenuPrebuildMap (mapshell): the map page allowed for MenuPrebuildLoad
         SetStringTableMemo(cfg.stringTableMemo);      // StringTableMemo (ftextmemo): live once installed
         SetItemSortMemo(cfg.itemSortMemo);            // ItemSortMemo (oldmenufix): live once installed (next list build)
         SetItemTileFast(cfg.itemTileFast);            // ItemTileFast (tilefastbuild): live once installed (next list build)
+        SetSettingsPages(cfg.settingsPagesSpread);    // SettingsPagesSpread (setpages): live once installed
+        SetSlateCloseFast(cfg.slateCloseFast, cfg.slateCloseFastParts);  // SlateCloseFast (setclose): live once installed
+        SetQualityCustomFix(cfg.qualityCustomFix);    // QualityCustomFix: live once installed
         SetMapIconBuildOnce(cfg.mapIconBuildOnce);    // MapIconBuildOnce (mapbuild4): live once installed (next interface update)
         SetMapTileCarry(cfg.mapTileCarry);            // MapTileCarry (tilecarry): live once MapIconBuildOnce is installed
         SetMapOpenSplitIcons(cfg.mapOpenSplitIcons);                  // MapOpenSplitIcons (mapzero): live
@@ -361,6 +420,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetPreviewRefreshOnce(cfg.menuPreviewRefreshOnce);  // MenuPreviewRefreshOnce (mapplay): live once installed
         SetPreviewRefreshLater(cfg.menuPreviewRefreshLater);  // MenuPreviewRefreshLater (mapmargin): live, on the same hooks
         SetMapOpenPageFirst(cfg.mapOpenPageFirst);    // MapOpenPageFirst (maptouch): live once installed
+        SetPauseOpenPageFirst(cfg.pauseOpenPageFirst);  // PauseOpenPageFirst (pauseopen): live once installed
         SetMapLocalCapture(cfg.mapLocalCaptureLazy);  // MapLocalCaptureLazy (mapcapbuild): live once installed
         SetMapLocalCaptureOnce(cfg.mapLocalCaptureOnce);  // MapLocalCaptureOnce (maplocal2): live once installed
         SetMapLocalCaptureInsideLater(cfg.mapLocalCaptureInsideLater);  // MapLocalCaptureInsideLater (mapinframe): live once installed
@@ -376,8 +436,11 @@ DWORD WINAPI MonitorThread(LPVOID)
         SetEquipRefreshOneSpawn(cfg.equipRefreshOneSpawn);       // EquipRefreshOneSpawn: live once installed
         SetEquipRefreshKeepActor(cfg.equipRefreshKeepActor);     // EquipRefreshKeepActor: live once installed
         SetEquipRefreshKeepCloth(cfg.equipRefreshKeepCloth);     // EquipRefreshKeepCloth (dlgedge): live
+        SetAppearanceRefreshCloth(cfg.appearanceRefreshCloth);   // AppearanceRefreshCloth (menucut): live once installed
+        SetMenuFigureKeepCloth(cfg.menuFigureKeepCloth);         // MenuFigureKeepCloth (menufigure): live once installed
         SetUnfreezeClothSkip(cfg.unfreezeClothSkip, cfg.unfreezeWalkProbe != 0);  // UnfreezeClothSkip (dlgedge): live once installed
         SetUnfreezeClothCarry(cfg.unfreezeClothCarry);  // UnfreezeClothCarry (dlgclose3): live once installed
+        SetClothBuildFar(cfg.clothBuildFar && g_pacingHooked);  // ClothBuildFar (goblin): live once that hook is installed
         SetMenuLoadPreload(cfg.menuLoadPreload);                  // MenuLoadPreload (dlgedge): live
         SetMenuInputContextCache(cfg.menuInputContextCache);      // MenuInputContextCache (mapzero): live
         SetClothBuildDefer(cfg.clothBuildDefer, cfg.clothDeferQuietFrames);  // ClothBuildDefer: live once installed (no-op otherwise)
@@ -449,6 +512,7 @@ DWORD WINAPI MonitorThread(LPVOID)
         if (g_navmeshFound) SetNavmeshBuildNoBusyWait(cfg.navmeshBuildNoBusyWait);
         if (g_busyWaitFound) SetBusyWaitFlagCheck(cfg.busyWaitFlagCheck);
         if (g_creatureAnimFound) SetCreatureAnimPreload(cfg.creatureAnimPreload);
+        if (g_fxBoxFound) SetInventoryEffectsBoxFix(cfg.inventoryEffectsBoxFix);
         if (g_gpuSceneHooked) SetGpuSceneKeepCapacityEnabled(cfg.gpuSceneKeepCapacity && !relief.shared);
         SetResidencyFresh(cfg.residencyFreshNew);  // ResidencyFreshNew (live once installed)
         SetTransientHeapKeep(cfg.transientHeapKeepMB, relief.upload);                 // TransientHeapKeepMB: live once installed, the same rule
@@ -462,6 +526,7 @@ DWORD WINAPI MonitorThread(LPVOID)
             SetAllocatorTrim(cfg.commandAllocatorTrim, cfg.allocatorTrimWindowSeconds);
             SetAllocatorTrimCopyFloor(cfg.allocatorTrimCopyFloor);
             SetImmediateAllocatorLists(cfg.commandAllocatorTrim ? cfg.immediateAllocatorLists : 0);
+            SetCopyAllocatorShare(cfg.copyAllocatorShare, false, cfg.allocatorTrimCopyFloor);
             AllocatorTrimTick();
         }
         // WaterCapture* and NavLinkFast: live once installed (no-ops otherwise)
@@ -475,6 +540,10 @@ DWORD WINAPI MonitorThread(LPVOID)
         if (g_saveBytesHooked) SetSaveBytes(cfg.saveBytesBulk, saveTimers, cfg.saveThumbnailAsync, cfg.saveBytesBulkRead);
         if (g_saveRefIdHooked) SetSaveRefIdIndex(cfg.saveRefIdIndex, saveTimers);
         if (g_saveDataHooked) SetSaveDataBulk(cfg.saveDataBulk, saveTimers);
+        if (g_saveInflateHooked) SetSaveInflate(cfg.saveInflateParallel, saveTimers);
+        // The stats lines read our own counters only: no call from here into a game function that takes a lock. A round can
+        // come before the game's systems exist or after they are gone, and a call that faults inside a game lock leaves the
+        // lock held for ever (statsfix, 2026-12-22: a lab line's Wwise query hung the game's start).
         if (cfg.statsIntervalSeconds > 0 && seconds % cfg.statsIntervalSeconds == 0) {
             LogAtmosphereStats();
             LogRdgSubmitStats();
@@ -509,6 +578,7 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogDfSceneKeepStats();        // DfObjectBufferKeep / DfMappingReserve / DfAddSpread (no line when nothing happened)
             LogGpuPoolKeepStats();        // GpuPoolKeepMB (no line when nothing was kept)
             LogLoadPeakDrainStats();      // LoadPeakDrain / UploadPageScreenRelease (no line unless pages were drained)
+            LogLoadMoveStats();           // LoadingScreenKeepsMoving (no line unless a loading screen came)
             LogUploadPageStats();         // UploadPagePreGrow (no line unless a page was made, by the game or ahead)
             LogGpuPoolSpareStats();       // GpuPoolSpareAhead (no line when no pool was made)
             LogResidencyFreshStats();     // ResidencyFreshNew (no line when nothing was tracked)
@@ -524,6 +594,8 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogMenuUnusedPageStats();   // MenuUnusedPageDrop (no line unless something happened)
             LogMenuPrebuildStats();     // MenuPrebuildLoad (no line unless something happened)
             LogMenuPageAheadStats();    // MenuPageAhead (no line unless something happened)
+            LogSettingsPagesStats();    // SettingsPagesSpread (no line unless a settings page was opened)
+            LogSlateCloseStats();       // SlateCloseFast (no line unless panels went)
             if (g_navLinkHooked) LogNavLinkFastStats();
             LogEditorIdLookupGuardStats();
             LogTrapTargetGuardStats();
@@ -532,12 +604,16 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogStarlightOthersStats();
             LogStarlightLoadFixStats();
             LogPersuasionSubtitleFixStats();
+            LogGhostRemainsFixStats();
             LogPersuasionWheelResetFixStats();
+            LogDialogueWeaponShadowFixStats();
+            LogPersuasionReturnLineFixStats();
             LogMapTitleFixStats();
             LogBowSneakAttackFixStats();
             LogGateParentStateStats();  // GateParentStateFix (a line when a gate chain was corrected)
             LogStuckEffectLookStats();
             LogSwitchLookRestoreStats();  // SwitchLookRestoreFix (a line once a status-effect switch was seen)
+            LogSwitchLookApplyStats();  // SwitchLookApplyFix (a line once a switch's start was watched)
             LogWorldSoundPositionStats();
             LogSwimSoundPositionStats();
             LogArrowHitSoundFixStats();
@@ -545,7 +621,7 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogSaveThumbLeftoverStats();
             LogMenuShotRebindStats();
             LogHavokPickWarningGuardStats();
-            WaterVolumeDryGroundTick();  // WaterVolumeDryGroundFix (the name pool; a line when its count grew)
+            WaterVolumeDryGroundTick();  // WaterVolumeDryGroundFix (a line when its count grew)
             LogFrameGenCrashGuardStats();
             LogObjectReplaceGuardStats();
             LogTaskWaitGuardStats();
@@ -572,6 +648,7 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogTransientHeapKeepStats();  // TransientHeapKeepMB (no line when nothing was kept)
             LogCaptureShadowPoolStats();  // CaptureShadowPoolKeep (no line unless a scene capture met the world view's shadow texture)
             LogMapOpenPageFirstStats();  // MapOpenPageFirst (no line unless the player menu was shown for the map or the quest log)
+            LogPauseOpenPageFirstStats();  // PauseOpenPageFirst (no line unless the pause or help menu was opened)
             LogMapLocalCaptureStats();   // MapLocalCapture keys (no line unless a count changed)
             LogMapCaptureAnimStats();    // MapCaptureAnimWakeFix (no line unless a count changed)
             LogWaterRebuildSkipStats();  // WaterRebuildSkip (no line unless a visibility callback or a rebuild ran)
@@ -583,6 +660,19 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogSeparableSkinAbove4KStats();
             LogVtStreamingUploadsStats();
             LogFocusRestoreStats();
+            LogQuestMenuGamepadAFixStats();
+            LogHudWeaponIconFixStats();
+            LogGpuWasteSkipStats();        // SkyCaptureSpread, LandscapeRtRefitSkip, EngineAsyncComputeOff (nothing while all are 0)
+            LogFgCopySkipStats();          // FgCopySkip (nothing while it is 0 or no frame is generated)
+            LogNaniteReadbackTrimStats();  // NaniteReadbackTrim (nothing while it is 0)
+            LogDeepWaterBedStats();        // DeepWaterBedSkip (nothing while it is 0)
+            LogWaterRaySortStats();        // WaterRaySortGroups (nothing while it is 0 or no rays are sorted)
+            LogRtDeadTrimStats();          // RtDeadInstanceTrim (nothing while it is 0 or without ray tracing)
+            LogRayHitCloudShadeStats();    // RayHitCloudShade (nothing while it is 0 or without ray tracing)
+            LogRayHitSunReachStats();      // RayHitSunReach (nothing while it is 0 or the water is not ray traced)
+            LogLightShaftSkipStats();      // LightShaftZeroSkip (nothing while it is 0)
+            LogRayTracedLeavesStats();     // RayTracedLeavesFix (no line unless meshes were loaded with the key on)
+            LogWaterReflectionFogStats();  // WaterReflectionFogFix (no line unless water was reflected with the key on)
             LogMenuOpenFlashStats();
             if (g_physAnimHooked) LogPhysAnimNoEmptyLockStats();
             LogRigTraceReuseStats();
@@ -602,15 +692,21 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogRowPreloadStats();     // RowPreload (a line when its counts changed)
             LogCreateAheadStats();    // CreateAhead (a line when its counts changed)
             LogCellObjectPreloadStats();  // CellObjectPreload (a line when its counts changed)
+            LogOldWindowNullShowSkipStats();  // OldWindowNullShowSkip (after a minute, then every 15 minutes)
             LogOtFrameTrimStats();    // OtFrameTrim (no line when the frame-start sleep did not run)
             LogLooseMissCacheStats(); // LooseMissCache (no line when nothing was answered from memory)
             LogMenuFileCacheStats();  // MenuFileCache (no line when no menu file was read or copied)
+            LogOldRowsSlimStats();    // OldRowsSlim (no line when no container menu was read)
             LogPowerAttackAnimKeepStats();  // PowerAttackAnimKeep (no line when no file was left loaded)
             LogRiderBindGuardStats();       // RiderBindGuard (no line unless a horse item was cleared)
             LogFurnitureStandUpStats();     // FurnitureStandUpFix (no line unless a character was asked about at sit state 5)
             LogWeaponCameraStateStats();    // WeaponCameraStateFix (no line unless the camera was reset)
+            LogGamepadListHoverFixStats();  // GamepadListHoverFix (no line unless the count changed)
+            LogBowZoomReturnFixStats();     // BowZoomReturnFix (no line unless the count changed)
+            LogNoMonitorCrashFixStats();    // NoMonitorCrashFix (no line unless a check acted)
             LogArmsAfterSwimStats();        // ArmsAfterSwimFix (no line unless an after-swim arm blend ran)
             LogSceneClockCarryStats();      // SceneClockCarry (a line when the clock was taken from the game's value)
+            LogListRowStaleHighlightFixStats();  // ListRowStaleHighlightFix (no line unless the count changed)
             LogCompassMountedHeadingStats();  // CompassMountedHeadingFix (a line when the counts changed)
             LogHorseTurnDeadBandStats();      // HorseTurnDeadBand (a line when the counts changed)
             LogInventoryScriptWalkStats();  // InventoryScriptWalkFix (no line unless a walk was restarted)
@@ -622,8 +718,11 @@ DWORD WINAPI MonitorThread(LPVOID)
             LogAllocatorTrimStats();
             LogNpcPacingStats();
             LogClothRegisterStats();
+            LogAppearanceRefreshClothStats();
+            LogMenuFigureStats();
             LogEquipRefreshOneSpawnStats();
             LogUnfreezeClothStats();
+            LogClothFarStats();       // ClothBuildFar (a line when its counts changed)
             LogClothBuildDeferStats();
             LogParallelStaticBodiesStats();
             LogPipelinedSceneAddStats();
@@ -671,6 +770,7 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         steamExe ? "the Steam build (OblivionRemastered-Win64-Shipping.exe)"
                  : "the Xbox / PC Game Pass build (OblivionRemastered-WinGDK-Shipping.exe, experimental)");
     if (!proxyOk) Log("warning: could not resolve all System32\\version.dll exports");
+    CustomIniReport(true);  // OblivionPerfFixCustom.ini: found or not, and each setting it overrides
 
     {
         // How the game runs: Windows version, or Wine + host OS + route (Proton / CrossOver), so reports identify themselves. The
@@ -1003,8 +1103,39 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         if (OPF_INSTALL("SlotClickPayloadCopy", InstallSlotClickPayloadCopy(beforeGameCode))) SetSlotClickPayloadCopy(cfg.slotClickPayloadCopy);
     } else Log("[slotclick] SlotClickPayloadCopy off in OblivionPerfFix.ini (takes a restart to switch on)");
     // RestoreFsrAfterAltTab (a bug fix, not a speed-up): installed only if enabled at startup; afterwards the ini switches it live.
+    // HudWeaponIconFix (a game bug fix: after a load with a weapon equipped the HUD's weapon slot showed the fist, because
+    // the old engine's two icon messages are handled in the other order). Three calls in the game's code, start-up only;
+    // then live.
+    if (cfg.hudWeaponIconFix) {
+        if (!beforeGameCode) Log("[hudweapon] can only be installed at start-up (loaded late here), not installed");
+        else if (OPF_INSTALL("HudWeaponIconFix", ApplyHudWeaponIconFix())) SetHudWeaponIconFixEnabled(cfg.hudWeaponIconFix);
+    } else Log("[hudweapon] HudWeaponIconFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // WaterReflectionFogFix (waterfog, S-153, #123; a game bug fix): the distance haze on the water's ray-traced reflections, so the bow
+    // and trees leave no dark copies in the reflection of far hills. One call in Lumen's reflection tracer, start-up only; then live.
+    if (cfg.waterReflectionFogFix) {
+        if (OPF_INSTALL("WaterReflectionFogFix", InstallWaterReflectionFog(beforeGameCode))) {
+            SetWaterReflectionFog(cfg.waterReflectionFogFix);
+            SetWaterReflectionRayTraced(cfg.waterReflectionRayTraced);
+        }
+    } else Log("[waterfog] WaterReflectionFogFix off in OblivionPerfFix.ini (takes a restart to switch on)%s", cfg.waterReflectionRayTraced ? ": WaterReflectionRayTraced does nothing without it" : "");
+    // WaterFarTrees, RayHitSunReach and WaterReflectionSkyLight (S-153 / S-157): far trees and far land for the ray traced water, hills farther
+    // than 1 km that shade it, and the sky's light where its rays hit. Only with WaterReflectionFogFix on and WaterReflectionRayTraced not 0 at this point: else not one byte of the game is
+    // changed for them (render/water_far_start.cpp). Then live, both ways.
+    StartWaterFar(beforeGameCode, cfg);
+    // RayTracedLeavesFix (leafrepair, S-157; a game bug fix): the ray tracing copies of about two dozen kinds of trees get leaves again as
+    // they load. One instruction in UStaticMesh::Serialize; read at start only: a mesh that is loaded keeps what it got.
+    if (cfg.rayTracedLeavesFix) OPF_INSTALL("RayTracedLeavesFix", InstallRayTracedLeaves(beforeGameCode, g_iniPath.c_str()));
+    else Log("[leaves] RayTracedLeavesFix off in OblivionPerfFix.ini (takes a restart to switch on)");
     if (cfg.restoreFsrAfterAltTab) g_focusHooked = ApplyFocusRestoreFix(beforeGameCode);
     else Log("[focus] disabled in OblivionPerfFix.ini (takes a restart to switch on)");
+    // QuestMenuGamepadAFix (a game bug fix: in the Quests menu the gamepad's A button reached only one of "Activate Quest"
+    // and "Skip to Current Step", which one changing between visits). One instruction in the game's code, start-up only;
+    // then live.
+    if (cfg.questMenuGamepadAFix) {
+        if (!beforeGameCode) Log("[questpad] can only be installed at start-up (loaded late here), not installed");
+        else if (OPF_INSTALL("QuestMenuGamepadAFix", ApplyQuestMenuGamepadAFix()))
+            SetQuestMenuGamepadAFixEnabled(cfg.questMenuGamepadAFix);
+    } else Log("[questpad] QuestMenuGamepadAFix off in OblivionPerfFix.ini (takes a restart to switch on)");
     // MenuOpenFlashFix (issue #5, game bug): installed only if enabled at start-up (after RestoreFsrAfterAltTab, whose
     // console-variable offsets it reuses); afterwards the ini switches it live. A late load logs it as not installed.
     bool menuFlashHooked = false;
@@ -1012,6 +1143,12 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         menuFlashHooked = OPF_INSTALL("MenuOpenFlashFix", InstallMenuOpenFlashFix(beforeGameCode));
         if (menuFlashHooked) SetMenuOpenFlashFix(true);
     } else Log("[menuflash] disabled in OblivionPerfFix.ini (takes a restart to switch on)");
+    // MenuCloseExposureFix (issue #40, pull request #79, game bug): the camera manager's SetViewTarget in its vtable slots and
+    // the call of the view's pre-exposure update. Lab builds install it always (live A/B); public: only if on at start-up; then live.
+    const bool menuExposureInstall = cfg.menuCloseExposureFix;
+    if (menuExposureInstall) {
+        if (OPF_INSTALL("MenuCloseExposureFix", InstallMenuCloseExposureFix(beforeGameCode))) SetMenuCloseExposureFix(cfg.menuCloseExposureFix);
+    } else Log("[menuexp] MenuCloseExposureFix off in OblivionPerfFix.ini (takes a restart to switch on)");
     // MenuGpuWarm (S-108): the card kept busy while a player menu closes, so its clock is up when the world returns. Uses
     // MenuOpenFlashFix's per-frame hook. Lab builds install it always (live A/B); public: only if on at start-up; then live.
     const bool gpuWarmInstall = cfg.menuGpuWarm != 0;
@@ -1067,6 +1204,7 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         SetAllocatorTrim(cfg.commandAllocatorTrim, cfg.allocatorTrimWindowSeconds);
         SetAllocatorTrimCopyFloor(cfg.allocatorTrimCopyFloor);
         SetImmediateAllocatorLists(cfg.commandAllocatorTrim ? cfg.immediateAllocatorLists : 0);
+        SetCopyAllocatorShare(cfg.copyAllocatorShare, false, cfg.allocatorTrimCopyFloor);
     }
     // CmdMemPregrow: uses those hooks' pool access; runs later, from their once-a-second tick (the key: start-up only).
     SetCmdMemPregrow(cfg.cmdMemPregrow, g_allocTrimHooked, beforeGameCode, cfg.cmdMemGiveBackHeadroomMB, g_iniPath.c_str());
@@ -1129,7 +1267,22 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         if (cfg.clothRegisterLiteRefresh) {
             if (g_clothRegHooked && OPF_INSTALL("ClothRegisterLiteRefresh", InstallClothRegisterRefresh())) SetClothRegisterRefresh(cfg.clothRegisterLiteRefresh);
         } else Log("[clothreg] ClothRegisterLiteRefresh off in OblivionPerfFix.ini (takes a restart to switch on)");
-    } else Log("[clothreg] off in OblivionPerfFix.ini (takes a restart to switch on)");
+        // AppearanceRefreshCloth (menucut, S-051): RefreshAppearance's refresh call patched, only if on at start-up; then live.
+        if (cfg.appearanceRefreshCloth) {
+            if (g_clothRegHooked && OPF_INSTALL("AppearanceRefreshCloth", InstallAppearanceRefreshCloth(beforeGameCode)))
+                SetAppearanceRefreshCloth(cfg.appearanceRefreshCloth);
+        } else Log("[clothreg] AppearanceRefreshCloth off in OblivionPerfFix.ini (takes a restart to switch on)");
+        // MenuFigureKeepCloth (menufigure, S-051 / S-071): the same call, and the cloth proxy's own functions; only if on at start-up.
+        const bool figureWanted = cfg.menuFigureKeepCloth != 0;
+        if (figureWanted) {
+            if (OPF_INSTALL("MenuFigureKeepCloth", InstallMenuFigure(beforeGameCode, g_clothRegHooked))) {
+                SetMenuFigureKeepCloth(cfg.menuFigureKeepCloth);
+            }
+        } else Log("[menufigure] MenuFigureKeepCloth off in OblivionPerfFix.ini (takes a restart to switch on)");
+    } else {
+        Log("[clothreg] off in OblivionPerfFix.ini (takes a restart to switch on)");
+        if (cfg.menuFigureKeepCloth) Log("[menufigure] MenuFigureKeepCloth off: needs ClothRegisterLite=3");
+    }
     // ClothBuildDefer: RecreateClothSimulationProxy's entry, OnUnregister's vtable slot (in front of ClothRegisterLite's hook,
     // installed above) and the two Blueprint readers, only if on at start-up (version.dll route); then live. It defers
     // only while NpcCreationPacing runs.
@@ -1224,6 +1377,11 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         g_busyWaitFound = true;
         SetBusyWaitFlagCheck(cfg.busyWaitFlagCheck);
     }
+    // InventoryEffectsBoxFix: one byte in the inventory's list-hover setter, located always; the ini switches it live.
+    if (FindInventoryEffectsBoxFix()) {
+        g_fxBoxFound = true;
+        SetInventoryEffectsBoxFix(cfg.inventoryEffectsBoxFix);
+    }
     // CreatureAnimPreload: one byte in the creature queue step, located always; the ini switches it live.
     if (FindCreatureAnimPreload()) {
         g_creatureAnimFound = true;
@@ -1262,6 +1420,13 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         g_saveDataHooked = OPF_INSTALL("SaveDataBulk", InstallSaveDataBulk(beforeGameCode));
         if (g_saveDataHooked) SetSaveDataBulk(cfg.saveDataBulk, saveTimers);
     } else Log("[savedata] SaveDataBulk off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // SaveInflateParallel: the compressed-data proxy's vtable slot, written only before game code runs and only when the key is on
+    // (lab builds: always, so it can be switched live); then live.
+    const bool saveInflateWanted = cfg.saveInflateParallel != 0;
+    if (saveInflateWanted) {
+        g_saveInflateHooked = OPF_INSTALL("SaveInflateParallel", InstallSaveInflate(beforeGameCode));
+        if (g_saveInflateHooked) SetSaveInflate(cfg.saveInflateParallel, saveTimers);
+    } else Log("[inflate] SaveInflateParallel off in OblivionPerfFix.ini (takes a restart to switch on)");
     // RigVmHashMemo / RigLogicMapCache: ComputeVMHash's entry and InitializeRigLogic's map calls, written only before game
     // code runs, when either key is on (lab builds: always, so both can be switched on live from 0); then live. Before the
     // lab's AnimInitProbe, whose entry detours of the map functions would fail this code's byte checks.
@@ -1310,7 +1475,7 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         if (!g_pacingHooked) Log("[stuckfx] NpcCreationPacing's frame hook is not installed: StuckEffectLookFix not installed");
         else if (OPF_INSTALL("StuckEffectLookFix", InstallStuckEffectLook(beforeGameCode))) SetStuckEffectLookFix(true);
     } else Log("[stuckfx] StuckEffectLookFix off in OblivionPerfFix.ini (takes a restart to switch on)");
-    // SwitchLookRestoreFix (S-120, GitHub #48 follow-up; game bug; default 0 until a release): an entry detour of
+    // SwitchLookRestoreFix (S-120, GitHub #48 follow-up; game bug; on by default since 2.0.1): an entry detour of
     // PrimitiveComponent.SetMaterial's exec function (it needs NpcCreationPacing's frame hook for the game thread's id);
     // installed off, then switched (live) by the key. Lab builds install it always (live A/B).
     const bool switchLookInstall = cfg.switchLookRestoreFix;
@@ -1318,6 +1483,14 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         if (!g_pacingHooked) Log("[switchlook] NpcCreationPacing's frame hook is not installed: SwitchLookRestoreFix not installed");
         else if (OPF_INSTALL("SwitchLookRestoreFix", InstallSwitchLookRestore(beforeGameCode))) SetSwitchLookRestoreFix(cfg.switchLookRestoreFix);
     } else Log("[switchlook] SwitchLookRestoreFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // SwitchLookApplyFix (GitHub #107; game bug; on by default): a switch effect's fade-in that ended without
+    // its material switch (one long frame during the 0.2 s fade, or one effect cast over another at some frame rates) gets
+    // the blueprint's own "Apply All MID Data" called once.
+    // No patch of its own: it reads what SwitchLookRestoreFix's detours see, so it is installed with them and switched live.
+    if (switchLookInstall && g_pacingHooked && OPF_INSTALL("SwitchLookApplyFix", InstallSwitchLookApply())) {
+        SetSwitchLookApplyFix(cfg.switchLookApplyFix);
+        if (!cfg.switchLookApplyFix) Log("[switchapply] SwitchLookApplyFix off in OblivionPerfFix.ini (can be switched on live)");
+    } else if (cfg.switchLookApplyFix) Log("[switchapply] SwitchLookApplyFix needs SwitchLookRestoreFix installed at start-up: not installed");
     // PersuasionSubtitleFix (a game bug fix, #57: the persuasion reaction line shown once, the persuasion screen's, while the
     // in-game Subtitle Visibility option is on): nothing is written in the game's code; the HUD layer's widget function is
     // found from NpcCreationPacing's frame hook (a walk in slices once the HUD is loaded; without that hook the key is not
@@ -1326,6 +1499,11 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         if (!beforeGameCode) Log("[persub] can only be installed at start-up (loaded late here), not installed");
         else OPF_INSTALL("PersuasionSubtitleFix", ApplyPersuasionSubtitleFix(g_pacingHooked));
     } else Log("[persub] PersuasionSubtitleFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // GhostRemainsFix (a game bug fix: a dead ghost's ectoplasm puddle drawn beside its remains until a menu was opened):
+    // the engine's SpawnSystemAttached runs through the fix (its UFunction's Func), which starts the remains effect again
+    // where the body comes to rest. Needs NpcCreationPacing's frame hook; no game code is patched.
+    if (cfg.ghostRemainsFix) OPF_INSTALL("GhostRemainsFix", ApplyGhostRemainsFix(g_pacingHooked));
+    else Log("[ghostfx] GhostRemainsFix off in OblivionPerfFix.ini (takes a restart to switch on)");
     // PersuasionWheelResetFix (S-130, a game bug fix: the persuasion wheel stuck grey after a round that left the disposition
     // unchanged): Send_Wheel_Initialize_Data_Handler's call to the view model's setter goes to a hook that lets unchanged
     // round data take the setter's own "changed" path. Lab builds install it always (live A/B); public: only if on at
@@ -1336,6 +1514,23 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
         else if (OPF_INSTALL("PersuasionWheelResetFix", ApplyPersuasionWheelResetFix()))
             SetPersuasionWheelResetFixEnabled(cfg.persuasionWheelResetFix);
     } else Log("[perswheel] PersuasionWheelResetFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // DialogueWeaponShadowFix (a game bug fix: after a conversation in first person the sheathed weapons cast shadows): the
+    // calls to SetCastShadow in DeactivateWeaponShadows / ActivateWeaponShadows go to hooks, so that a conversation's end
+    // switches on only the shadows its start switched off. Only if on at start-up; then live.
+    if (cfg.dialogueWeaponShadowFix) {
+        if (!beforeGameCode) Log("[wshadow] can only be installed at start-up (loaded late here), not installed");
+        else if (OPF_INSTALL("DialogueWeaponShadowFix", ApplyDialogueWeaponShadowFix()))
+            SetDialogueWeaponShadowFixEnabled(cfg.dialogueWeaponShadowFix);
+    } else Log("[wshadow] DialogueWeaponShadowFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+
+    // PersuasionReturnLineFix (a game bug fix: the line a character says when the persuasion screen is left stays until
+    // Skip; the dialogue menu's routine for that line now also hides the topic tile, as its sibling routines do, so the
+    // menu's update ends the line). One call in the game's code, start-up only; then live.
+    if (cfg.persuasionReturnLineFix) {
+        if (!beforeGameCode) Log("[persline] can only be installed at start-up (loaded late here), not installed");
+        else if (OPF_INSTALL("PersuasionReturnLineFix", ApplyPersuasionReturnLineFix()))
+            SetPersuasionReturnLineFixEnabled(cfg.persuasionReturnLineFix);
+    } else Log("[persline] PersuasionReturnLineFix off in OblivionPerfFix.ini (takes a restart to switch on)");
     // MapTitleFix (maptitle, a game bug fix: the map's title line showing the page's design-time text after a walk through the menu's
     // tabs): an entry detour on the map view model's page setter. Lab builds install it always (live A/B); public: only if on at start-up.
     const bool mapTitleInstall = cfg.mapTitleFix;
@@ -1382,15 +1577,33 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     // EffectShaderAfterLoadFix (S-111: a script's magic shader that had played out, e.g. the Mages Guild portal's lightning,
     // restarted for ever by a load): the magic shader init's one Trigger call goes to a hook, written only before game code
     // runs and only if on at start-up; then live.
-    if (cfg.effectShaderAfterLoadFix) {
-        if (OPF_INSTALL("EffectShaderAfterLoadFix", InstallEffectShaderAfterLoadFix(beforeGameCode))) SetEffectShaderAfterLoadFix(true);
-    } else Log("[fxload] EffectShaderAfterLoadFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // ActiveEffectShaderAfterLoadFix (an active effect's flash, e.g. a Fire Shield ring's, stuck on after a load) uses the same
+    // hook: it is installed when either key is on, and each key is then switched live.
+    if (cfg.effectShaderAfterLoadFix || cfg.activeEffectShaderAfterLoadFix) {
+        if (OPF_INSTALL("EffectShaderAfterLoadFix", InstallEffectShaderAfterLoadFix(beforeGameCode))) {
+            SetEffectShaderAfterLoadFix(cfg.effectShaderAfterLoadFix);
+            SetActiveEffectShaderAfterLoadFix(cfg.activeEffectShaderAfterLoadFix);
+        }
+    } else Log("[fxload] EffectShaderAfterLoadFix and ActiveEffectShaderAfterLoadFix off in OblivionPerfFix.ini (take a restart to switch on)");
     // WeaponCameraStateFix (S-078: the horse camera too close after a load): no code patched; a check every 16th frame from
     // NpcCreationPacing's frame hook, only if on at start-up; afterwards the ini switches it live.
     if (cfg.weaponCameraStateFix) {
         if (!g_pacingHooked) Log("[weapcam] NpcCreationPacing's frame hook is not installed: WeaponCameraStateFix not installed");
         else if (OPF_INSTALL("WeaponCameraStateFix", InstallWeaponCameraStateFix())) SetWeaponCameraStateFix(true);
     } else Log("[weapcam] WeaponCameraStateFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+
+    // GamepadListHoverFix (a game bug fix: with a gamepad, a menu list moved to the row under the hidden cursor, e.g. a
+    // second lit row in Alchemy's Filters). One instruction in the game's code, start-up only; then live.
+    if (cfg.gamepadListHoverFix) {
+        if (!beforeGameCode) Log("[padhover] can only be installed at start-up (loaded late here), not installed");
+        else if (OPF_INSTALL("GamepadListHoverFix", ApplyGamepadListHoverFix())) SetGamepadListHoverFixEnabled(cfg.gamepadListHoverFix);
+    } else Log("[padhover] GamepadListHoverFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // BowZoomReturnFix (a game bug fix: the bow's zoom jumped back when Block was released after the zoom-in had finished).
+    // One instruction in the game's code, start-up only; then live.
+    if (cfg.bowZoomReturnFix) {
+        if (!beforeGameCode) Log("[bowzoom] can only be installed at start-up (loaded late here), not installed");
+        else if (OPF_INSTALL("BowZoomReturnFix", ApplyBowZoomReturnFix())) SetBowZoomReturnFixEnabled(cfg.bowZoomReturnFix);
+    } else Log("[bowzoom] BowZoomReturnFix off in OblivionPerfFix.ini (takes a restart to switch on)");
     // ArmsAfterSwimFix (S-100, issue #37; game bug; default 0 until a release): a 26-byte jump in the player controller's arm
     // pitch to a stub, written only before the game's code runs; installed off, then switched (live) by the key. Lab builds
     // install it always, for live A/B.
@@ -1405,6 +1618,29 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     if (sceneClockInstall) {
         if (OPF_INSTALL("SceneClockCarry", InstallSceneClockCarry(beforeGameCode))) SetSceneClockCarry(cfg.sceneClockCarry);
     } else Log("[sceneclock] SceneClockCarry off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // ListRowStaleHighlightFix (a game bug fix: a list entry put away while selected kept its highlight for its next item,
+    // e.g. stale lit rows in Alchemy's Filters reopened with a gamepad). One instruction in the engine's list row
+    // reset, start-up only; then live.
+    if (cfg.listRowStaleHighlightFix) {
+        if (!beforeGameCode) Log("[rowsel] can only be installed at start-up (loaded late here), not installed");
+        else if (OPF_INSTALL("ListRowStaleHighlightFix", ApplyListRowStaleHighlightFix())) SetListRowStaleHighlightFixEnabled(cfg.listRowStaleHighlightFix);
+    } else Log("[rowsel] ListRowStaleHighlightFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // NoMonitorCrashFix (#124; game bug): the window clamp's and the windowed resolution limit's reads of the monitor list get
+    // the index check the game left out; jumps written only before the game's code runs (the clamp runs once, early in start-up);
+    // installed off, then switched (live) by the key.
+    if (cfg.noMonitorCrashFix) {
+        if (!beforeGameCode) Log("[nomonitor] can only be installed at start-up (loaded late here), not installed");
+        else if (OPF_INSTALL("NoMonitorCrashFix", InstallNoMonitorCrashFix())) SetNoMonitorCrashFix(true);
+    } else Log("[nomonitor] NoMonitorCrashFix off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // CrimeBlockOverflowFix (S-149, #89; game bug; default 0 until a release): the three calls of the old engine's save / load
+    // that size, write and read the crime block, re-aimed only before the game's code runs; installed off, then switched
+    // (live) by the key. Lab builds install it always (the test key needs the game's behaviour too).
+    const bool crimeBlockInstall = cfg.crimeBlockOverflowFix != 0;
+    if (crimeBlockInstall) {
+        if (OPF_INSTALL("CrimeBlockOverflowFix", InstallCrimeBlockOverflowFix(beforeGameCode))) {
+            SetCrimeBlockOverflowFix(cfg.crimeBlockOverflowFix != 0);
+        }
+    } else Log("[crimeblock] CrimeBlockOverflowFix off in OblivionPerfFix.ini (takes a restart to switch on)");
     // CloudEmptyLayerFix (S-118; game bug; default 0 until a release): an entry jump in the engine's function that fills a
     // material's parameter block, written only before the game's code runs; installed off, then switched (live) by the key.
     // Lab builds install it always (live A/B).
@@ -1489,13 +1725,19 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     // MenuPrebuildLoad (S-051 P2): the player menu's Slate built behind loading screens (needs NpcCreationPacing's frame end)
     SetMenuOldHintDrop(cfg.menuOldHintDrop);        // MenuOldHintDrop (S-051): on the same detour
     SetMenuUnusedPageDrop(cfg.menuUnusedPageDrop);  // MenuUnusedPageDrop (S-051): on the same detour
-    if (cfg.menuPrebuildLoad || cfg.menuPageAhead || cfg.mapPageAhead || cfg.menuHintAhead || cfg.menuUnusedPageDrop || cfg.menuOldHintDrop) OPF_INSTALL("MenuPrebuildLoad", InstallMenuPrebuildLoad(beforeGameCode && g_pacingHooked, cfg.menuPrebuildLoad, false));
+    if (cfg.menuPrebuildLoad || cfg.menuPageAhead || cfg.mapPageAhead || cfg.menuHintAhead || cfg.charPageAhead || cfg.tabPageAhead || cfg.menuUnusedPageDrop || cfg.menuOldHintDrop) OPF_INSTALL("MenuPrebuildLoad", InstallMenuPrebuildLoad(beforeGameCode && g_pacingHooked, cfg.menuPrebuildLoad, false));
     // MenuPageAhead (S-051 stage 2): spare player-menu pages made behind loading screens (reads MenuPrebuildLoad's detour)
-    if ((cfg.menuPageAhead || cfg.mapPageAhead || cfg.menuHintAhead) &&
+    if ((cfg.menuPageAhead || cfg.mapPageAhead || cfg.menuHintAhead || cfg.charPageAhead || cfg.tabPageAhead) &&
         OPF_INSTALL("MenuPageAhead", InstallMenuPageAhead(beforeGameCode && g_pacingHooked, MenuPrebuildOwnsTake(), cfg.menuPageAhead))) {
         MenuPrebuildServePageAhead(true);
         SetMapPageAhead(cfg.mapPageAhead, cfg.mapPageAheadIdle, cfg.mapPageSlateAhead);  // MapPageAhead (S-051 2b): the map kind of the same hook
         SetMenuHintAhead(cfg.menuHintAhead);  // MenuHintAhead (S-051): the footer hints, same hook
+        // CharPageAhead (S-051): the Character page and its skill rows, same hook + two call sites (after HdrMenuRows, which reads one of them)
+        if (cfg.charPageAhead && OPF_INSTALL("CharPageAhead", InstallCharPageAhead(beforeGameCode, MenuPageAheadCreateAt())))
+            SetCharPageAhead(cfg.charPageAhead);
+        // TabPageAhead (S-051): the Magic or Inventory page between press and page change, same hook; the figure's refresh is another one's call (menu_figure.cpp)
+        if (cfg.tabPageAhead) InstallFigurePageLater(beforeGameCode && g_pacingHooked);
+        SetTabPageAhead(cfg.tabPageAhead);
     }
     // MapPopupSpread (mapspread; public 1.3.0): the map menu's icon build (its native tables are patched before the classes
     // register them, so start-up only; needs NpcCreationPacing's pairing hooks); then live. After the lab's menu probes.
@@ -1503,9 +1745,12 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     SetMapLocalListOnce(cfg.mapLocalListOnce);
     SetMapIconKeep(cfg.mapIconKeep);  // MapIconKeep (maponce): installed with MapPopupSpread when != 0
     // mapfirst (S-051): the spares before the session's first map opening (nothing patched; before MapIconBuildOnce's patches nearby)
-    if (cfg.mapPageAhead)
+    if (cfg.mapPageAhead || cfg.charPageAhead)
         if (const char* const no = MapMarkerCountInstall()) Log("[mapkeep] before the session's first map opening nothing is made ahead: %s not found", no);
     SetMapColdKeys(cfg.mapPlayerTurnReuse, cfg.mapIconAhead, cfg.mapHiddenListLater);  // mapcold (S-051): before the install
+    SetMapShownListParts(cfg.mapShownListParts);
+    // mapicondrop (S-051): the spare markers go when a setting changed, not when the settings page was only looked at
+    if (cfg.mapIconAhead && cfg.mapIconKeep && cfg.mapPopupSpread) OPF_INSTALL("MapIconAhead settings", InstallSettingsCount(beforeGameCode));
     OPF_INSTALL("MapPopupSpread", InstallMapPopupSpread(beforeGameCode, cfg.mapPopupSpread, g_pacingHooked));
     // MenuLoadKeep (menubuild): FSoftObjectPath::TryLoad's entry (start-up only), then live
     const bool loadKeepWanted = cfg.menuLoadKeep != 0;
@@ -1530,6 +1775,22 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     if (cfg.itemTileFast) {
         if (OPF_INSTALL("ItemTileFast", InstallItemTileFast(beforeGameCode))) SetItemTileFast(cfg.itemTileFast);
     } else Log("[tilefast] ItemTileFast off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // SettingsPagesSpread (setpages): entry detours of the settings pages' activation, row searches, a row's new value and the command setter
+    // (HdrMenuRows and FrameRateLimitAtStart find that setter by its callers and call it through its entry: not affected)
+    if (cfg.settingsPagesSpread) {
+        if (OPF_INSTALL("SettingsPagesSpread", InstallSettingsPages(beforeGameCode && g_pacingHooked))) SetSettingsPages(cfg.settingsPagesSpread);
+    } else Log("[setpages] SettingsPagesSpread off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // SlateCloseFast (setclose): three entry detours in the engine's Slate and garbage collector code, no menu knowledge; no other key hooks them.
+    // Lab builds install it with the key at 0 too: everything passes through, only the closing frames' timing lines are written
+    constexpr bool slateTimed = false;
+    if (cfg.slateCloseFast || slateTimed) {
+        if (OPF_INSTALL("SlateCloseFast", InstallSlateCloseFast(beforeGameCode && g_pacingHooked))) SetSlateCloseFast(cfg.slateCloseFast, cfg.slateCloseFastParts);
+    } else Log("[slateclose] SlateCloseFast off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // QualityCustomFix (a game bug fix): SetSettingRow's call of ApplyNewValue. SettingsPagesSpread puts a jump on ApplyNewValue's entry and
+    // checks that same call: either order works (each looks past the other), this one leaves its check as it was.
+    if (cfg.qualityCustomFix) {
+        if (OPF_INSTALL("QualityCustomFix", InstallQualityCustomFix(beforeGameCode))) SetQualityCustomFix(true);
+    } else Log("[qualitycustom] QualityCustomFix off in OblivionPerfFix.ini (takes a restart to switch on)");
     // MapIconBuildOnce (mapbuild4): the old interface update's entry, its open block's calls and the map marker build's
     // teardown / template / post call sites; start-up only, then live.
     if (cfg.mapIconBuildOnce) {
@@ -1547,6 +1808,10 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     if (mapPageWanted) {
         if (OPF_INSTALL("MapOpenPageFirst", InstallMapOpenPageFirst(beforeGameCode))) SetMapOpenPageFirst(cfg.mapOpenPageFirst);
     } else Log("[mappage] MapOpenPageFirst off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // PauseOpenPageFirst (pauseopen, S-051 / S-071): six call sites, one of them also MapIconBuildOnce's (either order works; after it here).
+    if (cfg.pauseOpenPageFirst) {
+        if (OPF_INSTALL("PauseOpenPageFirst", InstallPauseOpenPageFirst(beforeGameCode))) SetPauseOpenPageFirst(cfg.pauseOpenPageFirst);
+    } else Log("[pausepage] PauseOpenPageFirst off in OblivionPerfFix.ini (takes a restart to switch on)");
     // MapOpenSplit (mapopensplit, S-051 D5): the handler-call command's vtable slot and six entry detours (the UI context push
     // and pop, three view-model setters, the UMG player tick); needs NpcCreationPacing's pairing and frame hooks; start-up
     // only, then live.
@@ -1632,6 +1897,32 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     if (cfg.rayTracingBuildBatch) {
         if (OPF_INSTALL("RayTracingBuildBatch", InstallRayTracingBuildBatch(beforeGameCode))) SetRayTracingBuildBatch(true);
     } else Log("[rtbatch] RayTracingBuildBatch off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // FgCopySkip and NaniteReadbackTrim (S-046): two copies and a clear of AMD's frame generation plugin nobody reads; Nanite's page
+    // request list copied back only as far as it is used. Calls and jumps written only before the game's code runs. Lab builds
+    // install them always (live A/B from 0, the counter); public: only if on at start-up; then live.
+    const bool fgCopyInstall = cfg.fgCopySkip, naniteTrimInstall = cfg.naniteReadbackTrim > 0;
+    if (fgCopyInstall) {
+        if (OPF_INSTALL("FgCopySkip", InstallFgCopySkip(beforeGameCode))) SetFgCopySkip(cfg.fgCopySkip);
+    } else Log("[fgcopy] FgCopySkip off in OblivionPerfFix.ini (takes a restart to switch on)");
+    if (naniteTrimInstall) {
+        if (OPF_INSTALL("NaniteReadbackTrim", InstallNaniteReadbackTrim(beforeGameCode))) SetNaniteReadbackTrim(cfg.naniteReadbackTrim);
+    } else Log("[nanitereq] NaniteReadbackTrim off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // WaterRaySortGroups, RtDeadInstanceTrim and LightShaftZeroSkip (S-046): graphics card work without effect on the picture. Calls
+    // written only before the game's code runs and only if the key is on at start-up (lab builds too: 0 = nothing patched); then live.
+    if (cfg.waterRaySortGroups > 0) {
+        if (OPF_INSTALL("WaterRaySortGroups", InstallWaterRaySort(beforeGameCode))) SetWaterRaySort(true);
+    } else Log("[raysort] WaterRaySortGroups off in OblivionPerfFix.ini (takes a restart to switch on)");
+    if (cfg.rtDeadInstanceTrim > 0) {
+        if (OPF_INSTALL("RtDeadInstanceTrim", InstallRtDeadTrim(beforeGameCode))) SetRtDeadTrim(cfg.rtDeadInstanceTrim);
+    } else Log("[rtdead] RtDeadInstanceTrim off in OblivionPerfFix.ini (takes a restart to switch on)");
+    if (cfg.lightShaftZeroSkip > 0) {
+        if (OPF_INSTALL("LightShaftZeroSkip", InstallLightShaftSkip(beforeGameCode))) SetLightShaftSkip(cfg.lightShaftZeroSkip);
+    } else Log("[shafts] LightShaftZeroSkip off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // RayHitCloudShade (S-153 / S-157, game bug): three calls written only before the game's code runs and only if the key is on at
+    // start-up (0 = nothing patched), then live.
+    if (cfg.rayHitCloudShade > 0) {
+        if (OPF_INSTALL("RayHitCloudShade", InstallRayHitCloudShade(beforeGameCode))) SetRayHitCloudShade(true);
+    } else Log("[rayhitcloud] RayHitCloudShade off in OblivionPerfFix.ini (takes a restart to switch on)");
     // PhysAnimNoEmptyLock and RigTraceReuse (the Brindle Home corral's horses): entry detours written only before the game's
     // code runs (a late load logs them as not installed), installed only if on at start-up, then
     // live.
@@ -1747,6 +2038,11 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
             if (OPF_INSTALL("CreateAhead", InstallCreateAhead(beforeGameCode))) SetCreateAhead(cfg.createAhead, cfg.createAheadSlackMs);
         }
     }
+    // OldWindowNullShowSkip (S-156): the old engine loop's ShowWindow call on its never-created window; start-up
+    // install when != 0, then live. Before the lab ShowWindowProbe, which chains behind it (selftest_installorder.h).
+    if (cfg.oldWindowNullShowSkip)
+        OPF_INSTALL("OldWindowNullShowSkip", InstallOldWindowNullShowSkip(beforeGameCode, cfg.oldWindowNullShowSkip));
+    else Log("[oldwinshow] OldWindowNullShowSkip off in OblivionPerfFix.ini (takes a restart to switch on)");
     // OtFrameTrim (fightcost; public 1.3.0): the OT frame-start sleep's call and the node profiler timer's entry; start-up
     // install when != 0, then live 0..3.
     if (cfg.otFrameTrim) OPF_INSTALL("OtFrameTrim", InstallOtFrameTrim(beforeGameCode, cfg.otFrameTrim));
@@ -1756,8 +2052,11 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     else Log("[loosemiss] LooseMissCache off in OblivionPerfFix.ini (takes a restart to switch on)");
     // MenuFileCache (menufile, S-050 / S-051): the file get's one call of the menu XML loader (exe+0x66F9024); start-up
     // install when != 0, then live.
-    if (cfg.menuFileCache) OPF_INSTALL("MenuFileCache", InstallMenuFileCache(beforeGameCode, cfg.menuFileCache));
+    if (cfg.menuFileCache || cfg.oldRowsSlim)
+        OPF_INSTALL(cfg.menuFileCache ? "MenuFileCache" : "OldRowsSlim", InstallMenuFileCache(beforeGameCode, cfg.menuFileCache));
     else Log("[menufile] MenuFileCache off in OblivionPerfFix.ini (takes a restart to switch on)");
+    // OldRowsSlim (conts, S-051): works in that stub, patches nothing itself; so it must come after it (selftest_installorder.h).
+    if (cfg.oldRowsSlim) OPF_INSTALL("OldRowsSlim", InstallOldRowsSlim(cfg.oldRowsSlim));
     // LumenCardsNarrow (lumenfixa; public 1.3.0): the Lumen mapping upload narrowed to the changed instances (identical); start-up
     // install when != 0, then live. Before the lab's LumenCardsProbe: it reads the call the probe redirects.
     if (OPF_INSTALL("LumenCardsNarrow", InstallLumenCardsNarrow(beforeGameCode, cfg.lumenCardsNarrow))) g_lumenNarrowHooked = true;
@@ -1831,13 +2130,25 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     // watched from the start to keep the registry. Start-up when != 0, then live.
     // UnfreezeClothCarry (dlgclose3; S-050) uses the same hooks (installed when either key is on at start-up).
     OPF_INSTALL("UnfreezeClothSkip", InstallUnfreezeClothSkip(beforeGameCode, cfg.unfreezeClothSkip, cfg.unfreezeWalkProbe != 0,
-                                                              cfg.unfreezeClothCarry));
+                                                              cfg.unfreezeClothCarry, cfg.clothBuildFar != 0));
+    // ClothBuildFar (goblin; S-005): asked by the same entry hook; needs NpcCreationPacing (its create and frame-end hooks)
+    if (cfg.clothBuildFar && !g_pacingHooked) Log("[clothfar] ClothBuildFar: needs NpcCreationPacing: off");
+    SetClothBuildFar(cfg.clothBuildFar && g_pacingHooked);
     // InstanceBufferFloor: the GPU scene instance buffer at 192 MiB at its first large need (inside GpuSceneKeepCapacity's reserve;
     // no patch of its own; the lab build also patches lab SceneBufferFloorMiB and times the buffer's creations); start-up only.
     OPF_INSTALL("InstanceBufferFloor", InstallBufferFloor(beforeGameCode, cfg.instanceBufferFloor, g_gpuSceneHooked, g_iniPath.c_str()));
     // PairReleaseOnce (game bug fix): RunSession's and the drain's early release of a pairing session's buffer ids go to
     // counting stubs (each id released once, by the destructor); start-up only. Lab: also PairRaceProbe (own key).
     OPF_INSTALL("PairReleaseOnce", InstallPairRace(beforeGameCode, cfg.pairReleaseOnce, g_iniPath.c_str()));
+    // LoadingScreenKeepsMoving (S-115): eleven entry detours, so after every other fix (their pattern searches still see the
+    // game's own first bytes); it reads the frame generation watch and the RHI fence set up above. Start-up only.
+    // Default 0: nothing is searched for, hooked or patched.
+    {
+        int loadMove = cfg.loadingScreenKeepsMoving == 1 ? 1 : 0;
+        int loadMoveProbe = 0;
+        if (loadMove) OPF_INSTALL("LoadingScreenKeepsMoving", InstallLoadMove(beforeGameCode, loadMove, loadMoveProbe));
+        else Log("[loadmove] LoadingScreenKeepsMoving=0 in OblivionPerfFix.ini (takes a restart to switch on)");
+    }
 
     {
         // Start-up cost: the whole Init and its pattern searches (OBSE route: the game's main thread waits for it).
@@ -1867,7 +2178,10 @@ void Init(const char* loadedVia, bool proxyOk, LoadStage requested)
     // HangReport: the watchdog's frame clock (the engine's GFrameCounter, else NpcCreationPacing's frames)
     if (cfg.crashReport && cfg.hangReport) OPF_INSTALL("HangReport", InstallHangReport(cfg.hangReportSeconds, g_pacingHooked));
     else if (!cfg.hangReport) Log("[hang] HangReport off in OblivionPerfFix.ini (takes a restart to switch on)");
-    if (HANDLE t = CreateThread(nullptr, 0, MonitorThread, nullptr, 0, nullptr)) CloseHandle(t);
+    CustomIniWarnUnknown();  // OblivionPerfFixCustom.ini keys / sections this build has not read (typos, removed keys)
+    static Config atStart;  // MonitorThread's settings until its first look at the files
+    atStart = cfg;
+    if (HANDLE t = CreateThread(nullptr, 0, MonitorThread, &atStart, 0, nullptr)) CloseHandle(t);
 }
 
 }  // namespace
@@ -1902,7 +2216,7 @@ struct OBSEPluginVersionData {
 extern "C" {
 __declspec(dllexport) OBSEPluginVersionData OBSEPlugin_Version = {
     OBSEPluginVersionData::kVersion,
-    0x020002,  // plugin version 2.0.2
+    0x020100,  // plugin version 2.1.0
     "OblivionPerfFix",
     "OblivionPerfFix",
     // Addresses come from byte-pattern scans and we use no OBSE game structures,

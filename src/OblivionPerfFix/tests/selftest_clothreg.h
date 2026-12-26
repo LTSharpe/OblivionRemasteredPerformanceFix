@@ -13,6 +13,7 @@ uint32_t g_proxyOff = 0, g_regOff = 0;
 alignas(16) void* g_vt[8];
 alignas(16) void* g_otherVt[8];
 int g_builds = 0;
+void* (*g_figureProxy)(uint8_t* comp) = nullptr;
 void* const kProxy = reinterpret_cast<void*>(0x1234);
 void*& Proxy(uint8_t* c) { return *reinterpret_cast<void**>(c + g_proxyOff); }
 // ClothRegisterLite: a build runs the constraint rules through the fix's AddRules hook and makes a new proxy object.
@@ -88,6 +89,7 @@ void FakeRecreate(uint8_t* c)
     for (float& v : g_x) v = 1000.0f;  // the constructor's Update(0): the second start pose
     if (g_spoilAfterBuild) Put(cc, 0x1EC, int32_t{5});
     Proxy(c) = reinterpret_cast<void*>(0x50000 + 16 * ++g_serial);
+    if (g_figureProxy) Proxy(c) = g_figureProxy(c);  // MenuFigureKeepCloth's test (selftest_menufigure.h)
 }
 void FakeExecRecreate(uint8_t* c, void*, void*) { FakeRecreate(c); }
 void FakeExecSuspended(uint8_t* c, void*, void* r) { *static_cast<bool*>(r) = Proxy(c) == nullptr; }
@@ -160,6 +162,27 @@ uint64_t FakeKeptRefresh(void*, void*, void*, void*)
     for (int i = 0; i < g_keptRebuilds; ++i) reinterpret_cast<Exec>(g_info.execRecreateHook)(g_s.comp, g_frame, nullptr);
     return 0xBEEFull;
 }
+// AppearanceRefreshCloth (menucut): a fake character whose appearance refresh (vtable +0xAA8) runs the kept robe's Blueprint
+// rebuilds (FakeKeptRefresh), called through the fix's hook as RefreshAppearance's exec thunk calls it.
+alignas(16) void* g_apprVt[0xAA8 / 8 + 1];
+alignas(16) void* g_apprChar[8];
+uint32_t g_apprFlags = 0;
+int g_apprFlipAt = -1;            // review S3-1 (c): the key switched to 0 before this rebuild (inside the window)
+uint8_t* g_apprSecond = nullptr;  // review S3-1 (b): a second cloth component rebuilt twice in the same window
+bool g_apprNestRefresh = false;   // review S3-1 (a): a slot refresh (its own window) inside the appearance window
+void FakeApprRefresh(void* ch, uint32_t flags)
+{
+    using Exec = void (*)(uint8_t*, void*, void*);
+    g_apprFlags = flags | (ch == g_apprChar ? 0x100u : 0u);
+    if (g_apprNestRefresh) reinterpret_cast<uint64_t (*)(void*, void*, void*, void*)>(g_info.refreshHook)(nullptr, reinterpret_cast<void*>(2), nullptr, nullptr);
+    if (g_keptSetAsset) reinterpret_cast<void (*)(uint8_t*)>(g_info.setAssetHook)(g_s.comp);
+    for (int i = 0; i < g_keptRebuilds; ++i) {
+        if (i == g_apprFlipAt) opf::SetAppearanceRefreshCloth(0);
+        reinterpret_cast<Exec>(g_info.execRecreateHook)(g_s.comp, g_frame, nullptr);
+    }
+    if (g_apprSecond)
+        for (int i = 0; i < 2; ++i) reinterpret_cast<Exec>(g_info.execRecreateHook)(g_apprSecond, g_frame, nullptr);
+}
 int RefreshSlot(int comp, int cls, bool rebuild, uint64_t* ret)
 {
     uint8_t* c = g_comp[comp];
@@ -173,6 +196,10 @@ int RefreshSlot(int comp, int cls, bool rebuild, uint64_t* ret)
     *ret = reinterpret_cast<uint64_t (*)(void*, void*, void*, void*)>(g_info.refreshHook)(nullptr, reinterpret_cast<void*>(2), nullptr, nullptr);
     return g_builds - before;
 }
+
+}  // namespace clr
+#include "selftest_menufigure.h"
+namespace clr {
 
 inline void ClothRegSelfTest(const opf::GameModule& game)
 {
@@ -231,6 +258,7 @@ inline void ClothRegSelfTest(const opf::GameModule& game)
         };
         Check(inst && stubTo(ci.refreshCalls[0]) == ci.refreshHook && stubTo(ci.refreshCalls[1]) == ci.refreshHook,
               "cloth lite refresh: both calls redirected through a stub whose target is the hook");
+        mfg::SiteSelfTest(game);  // the refresh call AppearanceRefreshCloth and MenuFigureKeepCloth share (selftest_menufigure.h)
     }
     ClothRegisterTestSetup(reinterpret_cast<void*>(&FakeRecreate), reinterpret_cast<void*>(&FakeExecRecreate),
                            reinterpret_cast<void*>(&FakeExecSuspended), reinterpret_cast<void*>(&FakeExecEnabled),
@@ -451,6 +479,101 @@ inline void ClothRegSelfTest(const opf::GameModule& game)
             ClothKeepRecordTestSetup(nullptr, nullptr, 0);
             nextSwitch(&b);
             Check(b == 3, "keep cloth 2: record sites not found: nothing left out");
+            {   // AppearanceRefreshCloth (menucut): the kept robe's rebuilds inside RefreshAppearance's window
+                SetEquipRefreshKeepCloth(0);  // its own rules out of the way
+                AppearanceRefreshClothTestSetup();
+                FigureRefreshTestSite(nullptr, 0xAA8, true);  // the way of a call of RefreshAppearance's exec thunk (menu_figure.cpp)
+                const auto ah = &RunFigureRefresh;
+                g_apprVt[0xAA8 / 8] = reinterpret_cast<void*>(&FakeApprRefresh);
+                g_apprChar[0] = g_apprVt;
+                ClothKeepRecordTestSetup(reinterpret_cast<void*>(&FakeKeptAsset), reinterpret_cast<void*>(&FakeKeptPhys), 0x920);
+                *reinterpret_cast<int32_t*>(kc + 0x928) = 1;
+                auto apprRefresh = [&](int* builds, int* rules, bool reg = true) {
+                    *reinterpret_cast<void**>(kc) = g_vt;
+                    *reinterpret_cast<uint8_t**>(kc + 0x20) = g_actor[6];
+                    *reinterpret_cast<uint64_t*>(kc + 0x18) = 77;
+                    if (reg) kc[g_regOff] |= 1;
+                    else kc[g_regOff] &= ~1;
+                    if (!Proxy(kc)) Proxy(kc) = reinterpret_cast<void*>(0x70000);
+                    g_s = Script{kc, false, false, false, false};
+                    *reinterpret_cast<uint8_t**>(g_frame + 0x20) = code0;
+                    const int b0 = g_builds, r0 = g_rules;
+                    g_apprFlags = 0;
+                    ah(g_apprChar, 2);
+                    *builds = g_builds - b0;
+                    *rules = g_rules - r0;
+                };
+                SetAppearanceRefreshCloth(0);
+                apprRefresh(&b, &rr);
+                Check(b == 3 && rr == 3 && g_apprFlags == 0x102, "appearance cloth 0: the robe's 3 Blueprint rebuilds as in the game (3 rule sets), the character's refresh called with its flags");
+                SetAppearanceRefreshCloth(1);
+                ClothRegisterStats a0 = GetClothRegisterStats();
+                apprRefresh(&b, &rr);
+                ClothRegisterStats a1 = GetClothRegisterStats();
+                Check(b == 3 && rr == 1 && g_apprFlags == 0x102 && a1.completed == a0.completed + 1 && a1.liteBuilds == a0.liteBuilds + 3 &&
+                          a1.liteFallbacks == a0.liteFallbacks && g_rulesSawX == g_buildPose && Proxy(kc) != nullptr,
+                      "appearance cloth 1: the 3 rebuilds lite, the last completed in place (one rule set, the game's constraints)");
+                g_keptSetAsset = true;  // a new cloth asset first (SetSkinnedAssetAndUpdate's build), then the Blueprint's 3
+                a0 = GetClothRegisterStats();
+                apprRefresh(&b, &rr);
+                a1 = GetClothRegisterStats();
+                g_keptSetAsset = false;
+                Check(b == 4 && rr == 1 && a1.completed == a0.completed + 1 && a1.liteBuilds == a0.liteBuilds + 4,
+                      "appearance cloth 1: SetSkinnedAsset's build opens the entry too (4 lite builds, one rule set)");
+                apprRefresh(&b, &rr, false);
+                Check(b == 3 && rr == 3, "appearance cloth 1: an unregistered component's builds are the game's");
+                SetClothRegisterLite(0);
+                apprRefresh(&b, &rr);
+                Check(b == 3 && rr == 3, "appearance cloth 1, ClothRegisterLite off: the game's builds");
+                SetClothRegisterLite(3);
+                a0 = GetClothRegisterStats();
+                apprRefresh(&b, &rr);
+                Check(b == 3 && rr == 1 && GetClothRegisterStats().completed == a0.completed + 1, "appearance cloth 1: back on after ClothRegisterLite 0 -> 3");
+                {   // review S3-1 (b): a second registered cloth component in the same window: its own entry and completion
+                    uint8_t* const c2 = g_comp[15];  // unused by the other cases
+                    *reinterpret_cast<void**>(c2) = g_vt;
+                    *reinterpret_cast<uint8_t**>(c2 + 0x20) = g_actor[6];
+                    *reinterpret_cast<uint64_t*>(c2 + 0x18) = 78;
+                    c2[g_regOff] |= 1;
+                    if (!Proxy(c2)) Proxy(c2) = reinterpret_cast<void*>(0x70100);
+                    g_apprSecond = c2;
+                    a0 = GetClothRegisterStats();
+                    apprRefresh(&b, &rr);
+                    a1 = GetClothRegisterStats();
+                    g_apprSecond = nullptr;
+                    Check(b == 5 && rr == 2 && a1.completed == a0.completed + 2 && a1.liteBuilds == a0.liteBuilds + 5 && Proxy(c2) != nullptr,
+                          "appearance cloth 1: two components in one window: 3 + 2 lite builds, two rule sets, each completed");
+                }
+                {   // review S3-1 (c): key switched to 0 inside the window after the first rebuild: the open entry still completes
+                    g_apprFlipAt = 1;
+                    a0 = GetClothRegisterStats();
+                    apprRefresh(&b, &rr);
+                    a1 = GetClothRegisterStats();
+                    g_apprFlipAt = -1;
+                    Check(b == 3 && rr == 1 && a1.completed == a0.completed + 1 && a1.liteFallbacks == a0.liteFallbacks,
+                          "appearance cloth: key 1 -> 0 inside a window: the entry stays lite and is completed (one rule set)");
+                    apprRefresh(&b, &rr);
+                    Check(b == 3 && rr == 3, "appearance cloth: after the switch to 0 the game's builds");
+                    SetAppearanceRefreshCloth(1);
+                }
+                {   // review S3-1 (a): a slot refresh window inside the appearance window: the inner entry is completed at the
+                    // inner end, the outer rebuilds open a new entry (completed at the outer end); 6 builds, two rule sets
+                    SetClothRegisterRefresh(1);
+                    g_apprNestRefresh = true;
+                    a0 = GetClothRegisterStats();
+                    apprRefresh(&b, &rr);
+                    a1 = GetClothRegisterStats();
+                    g_apprNestRefresh = false;
+                    Check(b == 6 && rr == 2 && a1.completed == a0.completed + 2 && a1.liteFallbacks == a0.liteFallbacks,
+                          "appearance cloth: a nested slot-refresh window: inner entry completed there, outer rebuilds completed at the end");
+                }
+                SetAppearanceRefreshCloth(2);  // its lab value of before: gone
+                apprRefresh(&b, &rr);
+                apprRefresh(&b, &rr);
+                Check(b == 3 && rr == 1, "appearance cloth: 2 reads as 1");
+                SetAppearanceRefreshCloth(0);
+            }
+            mfg::KeepSelfTest(kc);  // MenuFigureKeepCloth (selftest_menufigure.h)
             (void)before;
             SetEquipRefreshKeepCloth(0);
             ClothRegisterRefreshTestSetup(reinterpret_cast<void*>(&FakeRefresh));
